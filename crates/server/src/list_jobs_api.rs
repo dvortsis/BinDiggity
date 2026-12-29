@@ -29,6 +29,9 @@ pub(crate) struct Opens<T> {
     /// shows. Without this field the list is dropped when nobody waits for it.
     #[serde(default)]
     pub opens: Option<bool>,
+    /// Opt-in collapsing of multi-volume archive parts in the returned file rows.
+    #[serde(default)]
+    pub collapse_archives: bool,
     #[serde(flatten)]
     pub request: T,
 }
@@ -90,6 +93,7 @@ fn listing(
         page: json!([limits.scope, limits.content_type]).to_string(),
         opens,
         counts: view == "counts",
+        pinned: false,
         whole: (!filtered && !within && phrase.is_none()).then(|| Whole {
             scope: limits.scope.clone(),
             content_type: limits.content_type,
@@ -170,6 +174,7 @@ pub(crate) fn threaded(request: &ThreadNodesRequest, opens: bool) -> Listing {
     };
     made.above = (0..request.path.len()).map(inside).collect();
     made.identity = inside(request.path.len());
+    made.pinned = true;
     // The catalog knows how many files a newsgroup has, but not how many there are in it from
     // one sender, for example.
     let newsgroup = (before.is_empty() && last.key == ThreadGroupKey::GroupName)
@@ -220,6 +225,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route("/api/v1/list-jobs", get(list))
         .route("/api/v1/list-jobs/setting", put(set_switch))
         .route("/api/v1/list-jobs/clear", post(clear_all))
+        .route("/api/v1/list-jobs/cancel-branch", post(cancel_branch))
         .route("/api/v1/list-jobs/{id}", get(show).delete(clear))
         .route("/api/v1/list-jobs/{id}/run-now", post(run_now))
         .route("/api/v1/list-jobs/{id}/cancel", post(cancel))
@@ -265,6 +271,15 @@ async fn cancel(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiRe
     if !s.catalog.cancel_list_job(number(&id)?) {
         return Err(UNKNOWN);
     }
+    changed(&s)
+}
+
+async fn cancel_branch(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<ThreadNodesRequest>,
+) -> ApiResult {
+    let listing = threaded(&req, false);
+    s.catalog.cancel_list_jobs_for_branch(&listing.identity);
     changed(&s)
 }
 

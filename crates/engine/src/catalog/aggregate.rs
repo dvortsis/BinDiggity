@@ -361,7 +361,9 @@ impl State {
         let mine = &self.jobs[at].listing;
         let (lane, tree) = (mine.lane.clone(), mine.tree.clone());
         let replaced: Vec<u64> = (self.jobs.iter())
-            .filter(|job| job.listing.lane == lane && job.listing.tree != tree)
+            .filter(|job| {
+                !job.listing.pinned && job.listing.lane == lane && job.listing.tree != tree
+            })
             .map(|job| job.id)
             .collect();
         for old in replaced {
@@ -387,7 +389,10 @@ impl State {
                 let beside = self.beside(id);
                 let queues = |job: &&Job| {
                     let running = self.running.get(&job.key);
-                    (job.id != id && Some(job.id) != beside && job.listing.tree != tree)
+                    (!job.listing.pinned
+                        && job.id != id
+                        && Some(job.id) != beside
+                        && job.listing.tree != tree)
                         && running.is_some_and(Running::queues)
                 };
                 let others: Vec<u64> = self.jobs.iter().filter(queues).map(|j| j.id).collect();
@@ -521,6 +526,27 @@ impl Aggregates {
         let found = self.shared.lock().end_job(id, Some(JobState::Cancelled));
         self.shared.changed.notify_all();
         found
+    }
+
+    pub fn cancel_branch(&self, identity: &str) -> Vec<u64> {
+        let mut state = self.shared.lock();
+        let ids: Vec<u64> = state
+            .jobs
+            .iter()
+            .filter(|job| {
+                job.listing.identity == identity
+                    || job.listing.above.iter().any(|above| above == identity)
+            })
+            .map(|job| job.id)
+            .collect();
+        for &id in &ids {
+            state.end_job(id, Some(JobState::Cancelled));
+        }
+        drop(state);
+        if !ids.is_empty() {
+            self.shared.changed.notify_all();
+        }
+        ids
     }
 
     pub fn clear_jobs(&self, id: Option<u64>) {
@@ -674,7 +700,10 @@ impl Aggregates {
         // A small list is ready before anyone could do something about it, and one that is only
         // brought up to date can be seen all the time. So these are no jobs.
         let listing = (asker.as_ref().and_then(Asker::listing)).filter(|listing| {
-            stale.is_none() && (rank == Rank::List || (rank == Rank::Beside && listing.counts))
+            stale.is_none()
+                && (rank == Rank::List
+                    || (rank == Rank::Beside && listing.counts)
+                    || (rank == Rank::Small && listing.pinned && listing.opens))
         });
         let cancelled = |job: &Job| job.key == key && job.state == JobState::Cancelled;
         if let Some(listing) = listing
@@ -949,7 +978,8 @@ fn run<T: Held + Send + Sync + 'static>(
             }
         }
         // Most lists are there in a moment, and nobody has to hear of those.
-        if job.is_older_than(state.listed_after) && !cancel.is_final() {
+        // Pinned user-initiated branch jobs always remain visible in Jobs (bounded by KEPT).
+        if (job.is_older_than(state.listed_after) || job.listing.pinned) && !cancel.is_final() {
             state.keep_ended(job);
         }
     }

@@ -2,6 +2,7 @@
 
 pub mod about_api;
 mod accounts_api;
+mod aliases_api;
 pub mod api;
 pub mod auth;
 pub mod automation;

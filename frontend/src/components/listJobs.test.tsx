@@ -217,7 +217,7 @@ it("opens a long newsgroup of the threaded view as a job, which goes on with its
   await press("Expand alt.binaries.example");
   await press("Expand alt.binaries.test");
   expect(asked(read, "alt.binaries.example")[0]).toBe(true);
-  expect(asked(read, "alt.binaries.test")[0], "ready in a moment").toBeUndefined();
+  expect(asked(read, "alt.binaries.test")[0], "all expanded branches register as jobs").toBe(true);
   const running = { about: inside, worked_secs: 58, done: 25, total: 100 };
   await put(job("7", running));
   const note = () => host.querySelector(".list-job-note")?.textContent;

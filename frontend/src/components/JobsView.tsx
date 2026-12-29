@@ -43,15 +43,16 @@ function JobRow({ job, first, onOpen }: { job: ListJobDto; first: boolean; onOpe
 
 function WorkRow({ work, stop, dismiss }: { work: WorkDto; stop: (id: DecimalId) => Promise<void>; dismiss: (id: DecimalId) => Promise<void> }) {
   const op = useOperation();
-  const { id, kind, label, state, stopping, done, total } = work, running = state === "running";
-  const name = running ? workName(kind, label) : WORK_LABELS[kind];
-  return <li className="job-row download-row" data-state={running ? "running" : state === "failed" ? "failed" : state === "stopped" ? "cancelled" : "succeeded"}>
-    <span className="job-kind-icon" aria-hidden="true">{running ? <SettingsIcon size={18} /> : state === "failed" ? <AlertIcon size={18} /> : <CheckIcon size={18} />}</span>
-    <div className="job-identity"><strong title={name}>{name}</strong><small><span title={formatUtc(work.started_at_utc)}>Started {relativeAge(work.started_at_utc)}</span></small></div>
-    <div className="job-progress">{running ? <><ProgressBar value={total ? done : undefined} max={total ?? 100} label={`Progress of ${name}`} />
+  const { id, kind, label, state, queue_position, stopping, done, total } = work;
+  const queued = state === "queued", running = state === "running", active = queued || running;
+  const name = active ? workName(kind, label) : WORK_LABELS[kind];
+  return <li className="job-row download-row" data-state={queued ? "queued" : running ? "running" : state === "failed" ? "failed" : state === "stopped" ? "cancelled" : "succeeded"}>
+    <span className="job-kind-icon" aria-hidden="true">{active ? <SettingsIcon size={18} /> : state === "failed" ? <AlertIcon size={18} /> : <CheckIcon size={18} />}</span>
+    <div className="job-identity"><strong title={name}>{name}</strong><small><span title={formatUtc(work.started_at_utc)}>{queued ? `Queued${queue_position ? ` (#${queue_position})` : ""}` : `Started ${relativeAge(work.started_at_utc)}`}</span></small></div>
+    <div className="job-progress">{active ? <><ProgressBar value={queued ? 0 : total ? done : undefined} max={total ?? 100} label={`Progress of ${name}`} />
       <span className="progress-line"><span>{stopping ? "Stopping…" : workProgress(work)}</span></span></> : <span>{workResult(work)}</span>}</div>
-    <div className="job-actions">{running ? <button type="button" aria-label={`Stop: ${name}`} disabled={stopping || op.busy} {...off(stopping && "It is being stopped")}
-      title={kind === "check_catalog" ? undefined : isBackup(kind) ? "The unfinished copy is deleted" : "What is done until then stays done"} onClick={() => void op.run(() => stop(id))}>Stop</button>
+    <div className="job-actions">{active ? <button type="button" aria-label={`${queued ? "Cancel" : "Stop"}: ${name}`} disabled={stopping || op.busy} {...off(stopping && "It is being stopped")}
+      title={queued ? "Remove from queue before it starts" : kind === "check_catalog" ? undefined : isBackup(kind) ? "The unfinished copy is deleted" : "What is done until then stays done"} onClick={() => void op.run(() => stop(id))}>{queued ? "Cancel" : "Stop"}</button>
       : <button type="button" className="icon-button" title="Clear from list" aria-label={`Clear from list: ${name}`} onClick={() => void dismiss(id)}><CloseIcon size={16} /></button>}</div>
     {op.error && <p role="alert" className="job-error">{op.error}</p>}</li>;
 }

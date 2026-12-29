@@ -66,6 +66,9 @@ pub struct Listing {
     pub opens: bool,
     /// The list is made of counts, which otherwise only stand beside one.
     pub counts: bool,
+    /// True when the job is explicitly owned by an open UI branch/expansion and must not be
+    /// cancelled by `Switch::Cancel` or lane replacement until collapsed or cancelled on Jobs.
+    pub pinned: bool,
     /// Set if nothing but newsgroups and the type of file limits the list. Then the number of
     /// its files is known before they are read.
     pub whole: Option<Whole>,
@@ -356,6 +359,12 @@ impl SqliteCatalog {
     /// opened again.
     pub fn cancel_list_job(&self, id: u64) -> bool {
         self.aggregates.cancel_job(id)
+    }
+
+    /// Cancels an expanded branch job and any open descendant branch jobs whose `above`
+    /// contains `identity`. Returns the IDs that were cancelled.
+    pub fn cancel_list_jobs_for_branch(&self, identity: &str) -> Vec<u64> {
+        self.aggregates.cancel_branch(identity)
     }
 
     /// Takes an ended job off the list, or all of them. The lists stay in memory.

@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { ApiError, errorText, type ApiClient } from "../api";
-import { DEFAULT_THREAD_LEVELS, THREAD_GROUP_KEYS, type DecimalId, type FileRowDto, type MemberExpr,
+import { DEFAULT_THREAD_LEVELS, THREAD_GROUP_KEYS, type CombinedGroupDto, type DecimalId, type FileRowDto, type MemberExpr,
   type ThreadGroupKey, type ThreadLevelSpec, type ThreadNodesRequest, type ThreadNodesResponse,
   type ThreadPathSegment, type ThreadSortBy } from "../contracts";
 import type { BrowseQuery } from "./BrowseQueryControls";
@@ -125,6 +125,8 @@ interface ThreadProps {
   allTypes?: boolean; onAllTypesChange?: (allTypes: boolean) => void;
   /** The branch that the tree begins with. */
   start?: { path?: ThreadPathSegment[] };
+  /** Opt-in collapsing of multi-volume archive parts inside leaf listings. */
+  collapseArchives?: boolean;
 }
 
 export function ThreadedBrowseView(props: ThreadProps) {
@@ -137,7 +139,8 @@ export function ThreadedBrowseView(props: ThreadProps) {
   const levels = props.onThreadLevelsChange ? props.threadLevels ?? localLevels : localLevels;
   const { query } = props;
   const request = { ...groupedFilter(query, allTypes ? null : query.ast.content_type), levels,
-    leaf_sort_keys: query.ast.sort_keys, page_size: query.ast.page_size };
+    leaf_sort_keys: query.ast.sort_keys, page_size: query.ast.page_size,
+    ...(props.collapseArchives ? { collapse_archives: true } : {}) };
   return <section className="threaded-browser panel" aria-label="Threaded browse">
     <div className="panel-toolbar"><Pipeline levels={levels} change={next => { setLevels(next); props.onThreadLevelsChange?.(next); }} />
     <GroupSort levels={levels} labels={labels} onChange={next => { setLevels(next); props.onThreadLevelsChange?.(next); }} />
@@ -155,8 +158,6 @@ const LIVE_ROWS = 2000;
 /** The most rows that the server gives at once. */
 const MOST_ROWS = 5000;
 interface Tree { pages: TreePages; expanded: Set<string>; stamp?: string }
-/** Small intermediate levels skip the queue. Leaves always report their file load. */
-const LONG_BRANCH = 20_000;
 /** Trees that are kept after the reader left them, such as the one from before a filter. */
 const KEPT_TREES = 6;
 /** The trees of each client by their requests, the latest one last, and what the latest one was grouped by. */
@@ -228,12 +229,9 @@ function ThreadTree(props: ThreadProps & { thumbnails: boolean; request: Omit<Th
   const mounted = useRef(true);
   /** The levels that were not complete when the tree was left. The next request opens them again. */
   const reopened = useRef(new Set(Object.entries(start.known?.pages ?? {}).flatMap(([key, { data }]) => data?.pending ? [key] : [])));
-  /** Whether a level takes long enough to be a job of its own. */
-  function isLong(path: ThreadPathSegment[]) {
-    if (!path.length || path.length === request.levels.length) return true;
-    const above = path.slice(0, -1), key = pathKey(path);
-    const node = store.current[pathKey(above)]?.data?.branches.find(node => branchId(above, node) === key);
-    return !node || node.file_count > LONG_BRANCH;
+  /** Every branch expansion registers as a job so progress and cancellation live in Jobs. */
+  function isLong(_path: ThreadPathSegment[]) {
+    return true;
   }
   const read = (path: ThreadPathSegment[], cursor: string | null, page_size = request.page_size, opens = false) =>
     client.queryThreadNodes({ ...request, page_size, path, cursor, ...(isLong(path) && { opens }) }, reading.current).then(next => {
@@ -379,7 +377,14 @@ function ThreadTree(props: ThreadProps & { thumbnails: boolean; request: Omit<Th
       refresh();
       for (const id of opened.current) if (!start.known.pages[id]) void load(JSON.parse(id) as ThreadPathSegment[]);
     } else void load([]);
-    return () => { stop.abort(); mounted.current = false; generation.current++; inFlight.current.clear(); };
+    return () => {
+      // Only abort the browser fetch on unmount; pinned server branch jobs keep running
+      // until the branch is explicitly collapsed or cancelled on the Jobs page.
+      stop.abort();
+      mounted.current = false;
+      generation.current++;
+      inFlight.current.clear();
+    };
     // The parent keys the tree by the complete request.
   }, [client]);
 
@@ -403,9 +408,70 @@ function ThreadTree(props: ThreadProps & { thumbnails: boolean; request: Omit<Th
 
   const rows = useMemo(() => treeRows(pages, expanded, endless), [pages, expanded, endless]);
   const places = useMemo(() => new Map(rows.map((row, index) => [row.id, index])), [rows]);
+  /** Manual combine state for sibling branches at the same combinable level. */
+  const [aliases, setAliases] = useState<CombinedGroupDto[]>([]);
+  const [combinePick, setCombinePick] = useState<{ parentId: string; key: ThreadGroupKey; values: Map<string, string> } | null>(null);
+  const [expandedArchives, setExpandedArchives] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    if (typeof client.listGroupAliases !== "function") return;
+    let active = true;
+    void client.listGroupAliases().then(res => { if (active) setAliases(res.groups ?? []); }, () => {});
+    return () => { active = false; };
+  }, [client, props.catalogTick]);
+
+  const COMBINABLE_KEYS = new Set<ThreadGroupKey>([
+    "group_name", "content_type", "extension", "sender", "subject_pattern",
+    "subject_start", "file_pattern", "set_number", "set_tag",
+    "aspect_ratio", "video_codec", "audio_codec",
+  ]);
+  const combinedMatch = (key: ThreadGroupKey, value: string | null): CombinedGroupDto | undefined => {
+    if (!value) return undefined;
+    return aliases.find(g => g.group_key === key && (g.canonical_key === value || g.display_label === value || g.members.includes(value)));
+  };
+  async function commitCombine(key: ThreadGroupKey, members: string[], label?: string) {
+    if (members.length < 2) return;
+    try {
+      await client.combineGroups({ group_key: key, members, canonical_key: members[0], display_label: label?.trim() || undefined });
+      setCombinePick(null);
+      const res = await client.listGroupAliases();
+      setAliases(res.groups ?? []);
+      props.onStatus?.(`Combined ${members.length} ${labels[key]} groups.`);
+      changed();
+    } catch (err) {
+      props.onStatus?.(errorText(err, "Could not combine groups."));
+    }
+  }
+  async function uncombineBranch(group: CombinedGroupDto) {
+    try {
+      await client.uncombineGroup({ group_key: group.group_key, canonical_key: group.canonical_key });
+      const res = await client.listGroupAliases();
+      setAliases(res.groups ?? []);
+      props.onStatus?.(`Uncombined ${group.display_label || group.canonical_key}.`);
+      changed();
+    } catch (err) {
+      props.onStatus?.(errorText(err, "Could not uncombine group."));
+    }
+  }
+
   function toggle(row: BranchRow) {
     const next = new Set(expanded);
-    if (!next.delete(row.id)) { next.add(row.id); if (!store.current[row.id]?.data) void load(row.path); }
+    if (!next.delete(row.id)) {
+      next.add(row.id);
+      if (!store.current[row.id]?.data) void load(row.path);
+    } else {
+      // Explicit collapse cancels this branch job and any open descendant branch jobs.
+      if (typeof client.cancelBranchJob === "function") {
+        void client.cancelBranchJob({ ...request, path: row.path, page_size: request.page_size }).catch(() => {});
+      }
+      const prefix = row.id.slice(0, -1) + ",";
+      setJobs(prev => {
+        const copy = { ...prev };
+        for (const k of Object.keys(copy)) {
+          if (k === row.id || k.startsWith(prefix)) delete copy[k];
+        }
+        return copy;
+      });
+    }
     setExpanded(next);
   }
   /** Reads what the reader is about to see. */
@@ -543,11 +609,28 @@ function ThreadTree(props: ThreadProps & { thumbnails: boolean; request: Omit<Th
     const filters = filtersOf(row);
     const predicate: MemberExpr | null = !filters ? null : filters.length === 1 ? filters[0] : { node: "and", value: filters };
     const byText = filters && row.path.some(part => part.key === "subject_pattern");
+    const combinable = COMBINABLE_KEYS.has(node.key) && node.value !== null && typeof client.combineGroups === "function";
+    const existingAlias = combinable ? combinedMatch(node.key, node.value) : undefined;
+    const parentId = row.parent?.id ?? "[]";
+    const pickingHere = combinePick?.parentId === parentId && combinePick.key === node.key;
+    const isPicked = pickingHere && node.value !== null && combinePick.values.has(node.value);
+    const togglePick = () => {
+      if (!node.value) return;
+      setCombinePick(prev => {
+        const base = prev && prev.parentId === parentId && prev.key === node.key
+          ? new Map(prev.values) : new Map<string, string>();
+        if (base.has(node.value!)) base.delete(node.value!);
+        else base.set(node.value!, nameOf(row));
+        return base.size ? { parentId, key: node.key, values: base } : null;
+      });
+    };
     return <div {...itemProps(row)} key={id} data-branch="" aria-label={label} aria-expanded={open} aria-selected={mark === "all"} data-selected={mark === "all" || undefined}
       aria-busy={props.selecting?.has(id) || undefined}
       onFocus={() => setFocused(id)} onContextMenu={e => openMenu(e, () => [
         ...openEntries(menus.openPart, partOf(row), beside(row)), "separator",
         menus.filter && predicate && !byText && { label: "Show only these", icon: FilterIcon, run: () => menus.filter?.(predicate) },
+        combinable && { label: isPicked ? "Remove from combine" : "Combine with…", icon: LayersIcon, run: togglePick },
+        existingAlias && { label: "Uncombine group", icon: CloseIcon, run: () => void uncombineBranch(existingAlias) },
         props.onDownloadBranch && { label: "Download branch…", icon: DownloadIcon, disabled: props.busy,
           run: () => props.onDownloadBranch?.(row.path, row.node.file_count, origin(row)) },
         { label: mark === "all" ? `Deselect ${files}` : `Select ${files}`,
@@ -556,7 +639,9 @@ function ThreadTree(props: ThreadProps & { thumbnails: boolean; request: Omit<Th
       <MarkBox mark={mark} label={"Select group " + label} title={`Select ${files}`} disabled={props.busy} onChange={on => selectBranch(row, on)} />
       <button type="button" className="thread-toggle" title={label} data-menu-label={open ? "Collapse" : "Expand"} aria-label={(open ? "Collapse " : "Expand ") + label} onClick={() => toggle(row)}>
         {open ? <ChevronDownIcon size={16} /> : <ChevronRightIcon size={16} />}<span>{nameOf(row)}</span>
-        <span className="item-count">{files}</span></button><span className="item-size">{!growing && totalSize(node)}</span>
+        <span className="item-count">{files}</span>
+        {existingAlias && <span className="pill" title={`Combined (${existingAlias.members.length} groups)`}>Combined</span>}
+        {isPicked && <span className="pill">Combine ✓</span>}</button><span className="item-size">{!growing && totalSize(node)}</span>
       <span className="item-date">{node.latest_post_date_utc !== null && formatDay(node.latest_post_date_utc)}</span>
       <CategoryActions {...props} onRefresh={changed} scope={request.scope} contentType={request.content_type} predicates={predicate ? [predicate] : []} label={label}
         branch={{ path: row.path, count: node.file_count, section: sectionOf(row) }} senders={node.key === "sender" && node.value ? [node.value] : undefined}
@@ -566,18 +651,47 @@ function ThreadTree(props: ThreadProps & { thumbnails: boolean; request: Omit<Th
     </div>;
   }
   function renderFile(row: FileRow) {
-    const { file, id, data } = row, name = fileName(file), selected = props.selected.has(file.file_id);
-    return <div {...itemProps(row)} key={id} aria-label={name} aria-selected={selected}
-      onFocus={() => { setFocused(id); props.onActiveItem?.(file); }}
-      onContextMenu={e => menus.file(e, file, {
-        thread: row.parent ? threadDownload(props.query.ast, request.levels, [file.file_id], new Map([[file.file_id, origin(row.parent)]])) : undefined,
-        sequence: data.files, around: around(row.parent), select: { selected, disabled: props.busy, toggle: () => toggleLeaf(row) } })}>
-      <input type="checkbox" disabled={props.busy} aria-label={"Select " + name} checked={selected} onChange={() => toggleLeaf(row)} />
-      {file.content_type === "photos" ? props.thumbnails && <PhotoThumbnail client={client} file={file} width={40} /> : <FileTypeIcon file={file} showIcons={props.showFileTypeIcons ?? true} />}
-      <button type="button" className="thread-toggle" title={name} onClick={() => props.onPreview(file, data.files)}><span>{name}</span></button><FileProblems file={file} />
-      <span className="item-size">{fileSize(file, statuses.get(file.file_id))}</span>
-      <span className="item-date">{file.post_date_utc !== null && relativeAge(file.post_date_utc)}</span>
-      <button type="button" className="icon-button" title="Details" aria-label={"Details for " + name} onClick={() => props.onInspect(file)}><InfoIcon size={16} /></button>
+    const { file, id, data } = row, name = fileName(file);
+    const archive = file.collapsed_archive;
+    const memberIds = archive ? archive.member_file_ids : [file.file_id];
+    const selected = memberIds.every(mid => props.selected.has(mid));
+    const toggleMembers = () => {
+      for (const mid of memberIds) {
+        if (props.selected.has(mid) === selected) {
+          if (row.parent) props.onLeafOrigin?.(mid, origin(row.parent));
+          props.onToggle(mid);
+        }
+      }
+    };
+    const isExpanded = archive ? expandedArchives.has(id) : false;
+    return <div key={id} style={{ display: "contents" }}>
+      <div {...itemProps(row)} aria-label={name} aria-selected={selected}
+        onFocus={() => { setFocused(id); props.onActiveItem?.(file); }}
+        onContextMenu={e => menus.file(e, file, {
+          thread: row.parent ? threadDownload(props.query.ast, request.levels, memberIds, new Map(memberIds.map(mid => [mid, origin(row.parent!)]))) : undefined,
+          sequence: data.files, around: around(row.parent), select: { selected, disabled: props.busy, toggle: toggleMembers } })}>
+        <input type="checkbox" disabled={props.busy} aria-label={"Select " + name} checked={selected} onChange={toggleMembers} />
+        {archive && <button type="button" className="icon-button" aria-label={isExpanded ? "Hide archive parts" : "Show archive parts"}
+          aria-expanded={isExpanded} onClick={() => setExpandedArchives(prev => { const next = new Set(prev); if (!next.delete(id)) next.add(id); return next; })}>
+          {isExpanded ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}</button>}
+        {file.content_type === "photos" ? props.thumbnails && <PhotoThumbnail client={client} file={file} width={40} /> : <FileTypeIcon file={file} showIcons={props.showFileTypeIcons ?? true} />}
+        <button type="button" className="thread-toggle" title={name} onClick={() => props.onPreview(file, data.files)}><span>{archive ? archive.base_name : name}</span></button>
+        {archive && <span className="pill" title={`${archive.present_count} parts collapsed`}>{plural(archive.present_count, "part")}</span>}
+        {archive && archive.missing_count > 0 && <span className="problem-badge" role="note"
+          title={`Missing parts: ${archive.missing_parts.join(", ")}`}>Missing {plural(archive.missing_count, "part")}: {archive.missing_parts.slice(0, 6).join(", ")}{archive.missing_parts.length > 6 ? "…" : ""}</span>}
+        {archive && archive.has_duplicates && <span className="problem-badge" role="note">Duplicate parts</span>}
+        {archive && archive.unknown_completeness && <span className="pill" role="note">Completeness unknown</span>}
+        <FileProblems file={file} />
+        <span className="item-size">{fileSize(file, statuses.get(file.file_id))}</span>
+        <span className="item-date">{file.post_date_utc !== null && relativeAge(file.post_date_utc)}</span>
+        <button type="button" className="icon-button" title="Details" aria-label={"Details for " + name} onClick={() => props.onInspect(file)}><InfoIcon size={16} /></button>
+      </div>
+      {archive && isExpanded && archive.members.map(member => <div key={`${id}:${member.file_id}`} className="thread-line" style={{ "--level": row.level } as CSSProperties}>
+        <FileTypeIcon file={member} showIcons={props.showFileTypeIcons ?? true} />
+        <button type="button" className="thread-toggle" onClick={() => props.onPreview(member, archive.members)}><span>{fileName(member)}</span></button>
+        <span className="item-size">{fileSize(member, statuses.get(member.file_id))}</span>
+        <span className="item-date">{member.post_date_utc !== null && relativeAge(member.post_date_utc)}</span>
+      </div>)}
     </div>;
   }
   function renderRow(row: TreeRow) {
@@ -610,6 +724,18 @@ function ThreadTree(props: ThreadProps & { thumbnails: boolean; request: Omit<Th
   return <div className="results-list" data-outgoing={outgoing || undefined}>
     {doing && <WorkingBar />}
     <p className="facet-total">{doing ? <Working since={since}>{doing}</Working> : data && rowsOf(data) ? plural(Math.max(data.total_distinct, rowsOf(data)), one, many) : "\u00a0"}</p>
+    {combinePick && <div className="tray-row" role="region" aria-label="Combine groups">
+      <span>Combine {combinePick.values.size} {labels[combinePick.key]} groups: {[...combinePick.values.values()].slice(0, 3).join(", ")}{combinePick.values.size > 3 ? "…" : ""}</span>
+      <div className="row-inline">
+        {combinePick.values.size >= 2 && <button type="button" className="primary-btn" onClick={() => {
+          const members = [...combinePick.values.keys()];
+          const chosen = window.prompt("Display name for combined group (optional):", [...combinePick.values.values()][0]);
+          if (chosen === null) return;
+          void commitCombine(combinePick.key, members, chosen);
+        }}>Combine {combinePick.values.size}</button>}
+        <button type="button" onClick={() => setCombinePick(null)}>Cancel</button>
+      </div>
+    </div>}
     <ListJobNote id={making?.id} onAgain={again} />
     <div ref={root} role="tree" aria-label="Threaded files" aria-multiselectable="true" inert={outgoing}>
       <LongList kind="threaded" items={rows} itemKey={row => row.id} render={renderRow} pinned={places.get(active ?? "") ?? -1} onNear={near} /></div>

@@ -25,6 +25,7 @@ import { ValueName } from "./GroupName";
 
 export interface BrowseQuery {
   clutter?: import("./clutter").ClutterFilter;
+  collapse_archives?: boolean;
   ast: QueryAst;
   phrase: string;
   branch: MemberExpr | null;
@@ -143,6 +144,8 @@ export interface QueryControlsProps {
   collapseDuplicates?: boolean;
   /** Absent when duplicate facts are unavailable. */
   onCollapseDuplicates?: (collapse: boolean) => void;
+  collapseArchives?: boolean;
+  onCollapseArchives?: (collapse: boolean) => void;
   /** Where the view controls go: beside the page title. Without it they stand above the filters. */
   viewControlsSlot?: HTMLElement | null;
   /** Without it, the controls stand where this component is. */
@@ -198,7 +201,7 @@ export function MenuChoices<T extends string>({ label, value, choices, onChange 
 
 export function QueryControls({ client, onClutterChange, query, onQueryChange, groups, hierarchy, presentation, onPresentationChange,
   thumbnailSize, onThumbnailSize, listThumbnails = "none", onListThumbnails, inspectorOpen, onToggleInspector, onSaveSearch,
-  categoriesOpen, onToggleCategories, collapseDuplicates = false, onCollapseDuplicates, viewControlsSlot, onPageSize,
+  categoriesOpen, onToggleCategories, collapseDuplicates = false, onCollapseDuplicates, collapseArchives = false, onCollapseArchives, viewControlsSlot, onPageSize,
   toolbar, refresh, showContentTabs = false, contentTypeCounts, countsState }: QueryControlsProps) {
   const { ast, phrase, branch } = query;
   const senderId = useId();
@@ -272,6 +275,7 @@ export function QueryControls({ client, onClutterChange, query, onQueryChange, g
   const ViewIcon = PRESENTATIONS.find(({ id }) => id === presentation)!.icon;
   const listPictures = presentation === "details" && !!onListThumbnails && hasPictures(ast.content_type);
   const canFold = ast.projection === "files" && !threaded && !!onCollapseDuplicates;
+  const canFoldArchives = ast.projection === "files" && !!onCollapseArchives;
   const chooseContentType = (content_type: ContentType) => { if (content_type !== ast.content_type) update({ content_type }, true); };
   const filterCount = selectors.length + Number(ast.hide_known_incomplete) + Number(!!query.clutter);
 
@@ -288,6 +292,10 @@ export function QueryControls({ client, onClutterChange, query, onQueryChange, g
       onChange={e => onCollapseDuplicates(e.target.checked)} />
       <label htmlFor={viewId + "fold"}>Fold identical files shown</label>
       <small id={viewId + "fold-help"}>Folds the same post and files with the same content. Files that only have similar names stay apart.</small></div>}
+    {canFoldArchives && <div className="setting"><input type="checkbox" id={viewId + "fold-archives"} aria-describedby={viewId + "fold-archives-help"} checked={collapseArchives}
+      onChange={e => onCollapseArchives(e.target.checked)} />
+      <label htmlFor={viewId + "fold-archives"}>Collapse archive parts</label>
+      <small id={viewId + "fold-archives-help"}>Combines multi-volume archive parts (.part01.rar, .r00, .001) into one row and flags missing parts.</small></div>}
   </>;
   const refreshButton = refresh && <button type="button" className="icon-button" aria-label="Refresh" aria-keyshortcuts="r" title="Refresh (r)" aria-busy={refresh.busy} onClick={refresh.refresh}><RefreshIcon /></button>;
   const detailsButton = <button type="button" className="icon-button" aria-label="Details" aria-keyshortcuts="i" aria-expanded={inspectorOpen}
@@ -299,7 +307,7 @@ export function QueryControls({ client, onClutterChange, query, onQueryChange, g
     <button type="button" className="pill save-search" title="Save this search" onClick={onSaveSearch}><BookmarkIcon size={16} /><span>Save search</span></button>
     {pageSize}
     {/* Before the toggles, so that they stay under the pointer when this button goes away. */}
-    {(thumbnails || listPictures || canFold) && <><button type="button" className="icon-button view-options-button" popoverTarget={viewId} aria-label="View options"
+    {(thumbnails || listPictures || canFold || canFoldArchives) && <><button type="button" className="icon-button view-options-button" popoverTarget={viewId} aria-label="View options"
       title="View options"><SlidersIcon /></button>
     <section popover="auto" id={viewId} className="panel browse-popover" aria-label="View options"><h3>View options</h3>{viewOptions}</section></>}
     <div className="view-toggles" role="group" aria-label="Presentation">{PRESENTATIONS.map(({ id, label, icon: Icon }) =>

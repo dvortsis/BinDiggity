@@ -31,8 +31,8 @@ use std::{
 
 /// Threaded view offers more levels.
 pub const MAX_LEVELS: usize = 2;
-/// Scanning and holding more files than this takes too long and too much memory.
-const MAX_FILES: usize = 10_000_000;
+/// Bound in-memory grouped-list sorting to avoid unbounded OOM on extreme catalogs.
+const MAX_FILES: usize = 25_000_000;
 /// A list that takes longer shows its newest files first, and the caller asks again.
 const LIST_WAIT: AggregateWait = AggregateWait {
     small: Duration::from_secs(2),
@@ -214,9 +214,11 @@ struct Level {
     senders: HashMap<String, (String, Option<String>)>,
     key: ThreadGroupKey,
     aliases: Arc<super::aliases::AliasMap>,
-    /// By a digest of parent and value. Most values occur once, and those of a level that
-    /// joins such groups are not worth holding.
-    found: HashMap<[u8; 16], u32>,
+    /// Exact interned maps by parent, avoiding cryptographic hashing and hash collisions.
+    /// Split by kind so value lookups borrow `&str` with zero allocation on hit.
+    found_value: HashMap<u32, HashMap<Box<str>, u32>>,
+    found_set: HashMap<(u32, i64), u32>,
+    found_none: HashMap<u32, u32>,
     groups: Vec<Group>,
 }
 
@@ -226,7 +228,9 @@ impl Level {
             key,
             aliases,
             senders: Default::default(),
-            found: HashMap::new(),
+            found_value: HashMap::new(),
+            found_set: HashMap::new(),
+            found_none: HashMap::new(),
             groups: Vec::new(),
         }
     }
@@ -252,26 +256,40 @@ impl Level {
             (Some(ak), Some(v)) => Some(self.aliases.canonical(ak, v)),
             _ => raw_value,
         };
-        let mut hash = blake3::Hasher::new();
-        hash.update(&parent.to_le_bytes());
-        match set {
-            Some(set) => hash.update(b"s").update(&set.to_le_bytes()),
-            None => match value {
-                Some(value) => hash.update(b"v").update(value.as_bytes()),
-                None => hash.update(b"n"),
-            },
-        };
-        let mut digest = [0; 16];
-        digest.copy_from_slice(&hash.finalize().as_bytes()[..16]);
         let groups = &mut self.groups;
-        let index = *self.found.entry(digest).or_insert_with(|| {
-            groups.push(Group {
-                parent,
-                set,
-                ..Group::default()
-            });
-            groups.len() as u32 - 1
-        });
+        let index = match (set, value) {
+            (Some(set_id), _) => *self.found_set.entry((parent, set_id)).or_insert_with(|| {
+                groups.push(Group {
+                    parent,
+                    set: Some(set_id),
+                    ..Group::default()
+                });
+                groups.len() as u32 - 1
+            }),
+            (None, Some(v)) => {
+                let by_val = self.found_value.entry(parent).or_default();
+                if let Some(&idx) = by_val.get(v) {
+                    idx
+                } else {
+                    let idx = groups.len() as u32;
+                    groups.push(Group {
+                        parent,
+                        set: None,
+                        ..Group::default()
+                    });
+                    by_val.insert(Box::from(v), idx);
+                    idx
+                }
+            }
+            (None, None) => *self.found_none.entry(parent).or_insert_with(|| {
+                groups.push(Group {
+                    parent,
+                    set: None,
+                    ..Group::default()
+                });
+                groups.len() as u32 - 1
+            }),
+        };
         // Explicit alias display label wins over inferred variant labels.
         if let (Some(ak), Some(canon)) = (alias_key, value)
             && let Some(explicit) = self.aliases.label(ak, canon)
@@ -321,7 +339,9 @@ impl Level {
     /// Joins the groups of one file that have the same parent. Returns the new number of each group.
     fn join_singles(&mut self) -> Vec<u32> {
         let old = std::mem::take(&mut self.groups);
-        self.found = HashMap::new();
+        self.found_value = HashMap::new();
+        self.found_set = HashMap::new();
+        self.found_none = HashMap::new();
         let mut singles: HashMap<u32, u32> = HashMap::new();
         old.into_iter()
             .map(|group| {
@@ -1176,6 +1196,209 @@ impl SqliteCatalog {
         ids.retain(|id| kept.contains(id));
         Ok(Some(ids.into_iter().map(FileId).collect()))
     }
+
+    /// Streams all file IDs matching `req` (and optional `options` / `group` path) into a
+    /// durable staging manifest in chunks of 2,000, with no 100k hard cap.
+    ///
+    /// Rejects stale `(catalog_revision, policy_generation, alias_generation)` expectations
+    /// with [`ContractError::StaleRevision`] before starting and again before finalizing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_selection_manifest_from_query(
+        &self,
+        action_kind: &str,
+        req: FileBrowseRequest<'_>,
+        options: Option<&GroupedOptions>,
+        group: &[String],
+        expected_catalog_revision: Option<i64>,
+        expected_policy_generation: Option<i64>,
+        expected_alias_generation: Option<i64>,
+        should_stop: impl Fn() -> bool,
+        on_progress: impl Fn(u64, Option<u64>),
+    ) -> Result<SelectionFromQueryResult, ContractError> {
+        if let Some(opts) = options {
+            check(opts)?;
+        }
+        let (spec, start_meta, start_alias_gen) = {
+            let reader = self.checkout_reader()?;
+            let tx = reader.unchecked_transaction().map_err(persistence)?;
+            let (mut spec, _, meta) = self.browse_spec(&tx, &req)?;
+            let alias_gen = super::aliases::read_alias_generation(&tx)?;
+            if let Some(exp) = expected_catalog_revision
+                && exp != meta.catalog_revision
+            {
+                return Err(ContractError::StaleRevision);
+            }
+            if let Some(exp) = expected_policy_generation
+                && exp != meta.policy_generation
+            {
+                return Err(ContractError::StaleRevision);
+            }
+            if let Some(exp) = expected_alias_generation
+                && exp != alias_gen
+            {
+                return Err(ContractError::StaleRevision);
+            }
+            if let Some(opts) = options {
+                limit(&mut spec, opts);
+            }
+            (spec, meta, alias_gen)
+        };
+
+        let manifest_id = self.begin_staging_manifest(
+            action_kind,
+            start_meta.catalog_revision,
+            start_meta.policy_generation,
+        )?;
+
+        let result = (|| -> Result<SelectionFromQueryResult, ContractError> {
+            const CHUNK: usize = 2_000;
+            let mut hasher = blake3::Hasher::new();
+            let mut total_files = 0u64;
+            let mut known_bytes = 0u64;
+            let mut unknown_size_count = 0u64;
+
+            // If targeting a specific grouped-list heading path, resolve from the cached/built
+            // grouped list sections without the MAX_SET_FILES cap.
+            if let Some(opts) = options
+                && !group.is_empty()
+                && !opts.levels.is_empty()
+            {
+                let (spec_g, _, found) = self.grouped_list(&req, opts, false)?;
+                let Some(Found { list, .. }) = found else {
+                    return Err(ContractError::InvalidQuery(
+                        "grouped list is still being built; wait for it to finish and try again"
+                            .into(),
+                    ));
+                };
+                let mut candidate_ids: Vec<i64> = Vec::new();
+                for section in &list.sections {
+                    if list.path(section, group.len() - 1) == group {
+                        candidate_ids.extend_from_slice(&list.ids[section.start..section.end]);
+                    }
+                    if should_stop() {
+                        return Err(ContractError::Persistence("selection cancelled".into()));
+                    }
+                }
+                let reader = self.checkout_reader()?;
+                for chunk in candidate_ids.chunks(CHUNK) {
+                    if should_stop() {
+                        return Err(ContractError::Persistence("selection cancelled".into()));
+                    }
+                    let kept = spec_g.keep(&reader, chunk)?;
+                    let mut batch: Vec<i64> = chunk
+                        .iter()
+                        .copied()
+                        .filter(|id| kept.contains(id))
+                        .collect();
+                    batch.sort_unstable();
+                    batch.dedup();
+                    if !batch.is_empty() {
+                        let inserted = self.append_manifest_batch(manifest_id, &batch)?;
+                        for &id in &batch {
+                            hasher.update(&id.to_le_bytes());
+                        }
+                        let mut stmt = reader
+                            .prepare_cached("SELECT known_bytes FROM files WHERE file_id=?1")
+                            .map_err(persistence)?;
+                        for &id in &batch {
+                            let bytes: Option<i64> =
+                                stmt.query_row([id], |r| r.get(0)).ok().flatten();
+                            match bytes {
+                                Some(b) if b >= 0 => {
+                                    known_bytes = known_bytes.saturating_add(b as u64)
+                                }
+                                _ => unknown_size_count += 1,
+                            }
+                        }
+                        total_files += inserted as u64;
+                        on_progress(total_files, None);
+                    }
+                }
+            } else {
+                let reader = self.checkout_reader()?;
+                let tx = reader.unchecked_transaction().map_err(persistence)?;
+                let (pop, source) = spec.cheapest(&tx)?;
+                let sql = format!(
+                    "{} SELECT f.file_id, f.known_bytes FROM {source} f ORDER BY f.file_id",
+                    pop.sql
+                );
+                let mut stmt = tx.prepare(&sql).map_err(persistence)?;
+                let mut rows = stmt
+                    .query(params_from_iter(&pop.args))
+                    .map_err(persistence)?;
+                let mut batch: Vec<i64> = Vec::with_capacity(CHUNK);
+                while let Some(row) = rows.next().map_err(persistence)? {
+                    if should_stop() {
+                        return Err(ContractError::Persistence("selection cancelled".into()));
+                    }
+                    let id: i64 = row.get(0).map_err(persistence)?;
+                    let bytes: Option<i64> = row.get(1).map_err(persistence)?;
+                    hasher.update(&id.to_le_bytes());
+                    match bytes {
+                        Some(b) if b >= 0 => known_bytes = known_bytes.saturating_add(b as u64),
+                        _ => unknown_size_count += 1,
+                    }
+                    batch.push(id);
+                    if batch.len() >= CHUNK {
+                        let inserted = self.append_manifest_batch(manifest_id, &batch)?;
+                        total_files += inserted as u64;
+                        batch.clear();
+                        on_progress(total_files, None);
+                    }
+                }
+                if !batch.is_empty() {
+                    let inserted = self.append_manifest_batch(manifest_id, &batch)?;
+                    total_files += inserted as u64;
+                    on_progress(total_files, None);
+                }
+            }
+
+            // Revalidate policy and alias generations before finalizing.
+            {
+                let reader = self.checkout_reader()?;
+                let current_meta = publication(&reader).map_err(persistence)?;
+                let current_alias_gen = super::aliases::read_alias_generation(&reader)?;
+                if current_meta.policy_generation != start_meta.policy_generation
+                    || current_alias_gen != start_alias_gen
+                {
+                    return Err(ContractError::StaleRevision);
+                }
+            }
+            let digest_hex = hasher.finalize().to_hex().to_string();
+            let final_meta =
+                self.finalize_staging_manifest(manifest_id, &digest_hex, total_files as i64)?;
+            Ok(SelectionFromQueryResult {
+                manifest_id,
+                digest_hex,
+                total_files,
+                known_bytes,
+                unknown_size_count,
+                meta: final_meta,
+                alias_generation: start_alias_gen,
+            })
+        })();
+
+        if let Err(err) = &result {
+            let state = if should_stop() { "cancelled" } else { "failed" };
+            let _ = self.abort_staging_manifest(manifest_id, state);
+            if matches!(err, ContractError::StaleRevision) {
+                return Err(ContractError::StaleRevision);
+            }
+        }
+        result
+    }
+}
+
+/// Summary returned after building a durable selection manifest from a query.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SelectionFromQueryResult {
+    pub manifest_id: i64,
+    pub digest_hex: String,
+    pub total_files: u64,
+    pub known_bytes: u64,
+    pub unknown_size_count: u64,
+    pub meta: QueryPublicationMeta,
+    pub alias_generation: i64,
 }
 
 /// Limits a list to the groups that the user chose.

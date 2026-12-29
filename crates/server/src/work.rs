@@ -45,6 +45,7 @@ pub(crate) enum Kind {
     RemoveGroup,
     QueueDownloads,
     IdentifyFiles,
+    BuildSelection,
     Prune,
     CheckCatalog,
     BackUpSettings,
@@ -57,11 +58,29 @@ impl Kind {
         use Kind::*;
         matches!(self, CountDelete | CountBlock | CountPrune | CountGroup)
     }
+
+    /// Mutating catalog/download actions serialize one at a time in the queue so
+    /// conflicting large actions never race each other.
+    fn is_mutating(self) -> bool {
+        use Kind::*;
+        matches!(
+            self,
+            DeleteFiles
+                | DeleteCopies
+                | DeleteDownloads
+                | DeleteBlockedCopies
+                | RemoveGroup
+                | QueueDownloads
+                | IdentifyFiles
+                | Prune
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Phase {
+    Queued,
     Running,
     Done,
     /// The user stopped it. What it did until then stays done.
@@ -98,15 +117,20 @@ impl Work {
         self.progress.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn view(&self) -> Value {
+    fn view_with_position(&self, queue_position: Option<usize>) -> Value {
         let progress = self.progress();
         json!({
             "id": self.id.to_string(), "kind": self.kind, "label": self.label,
             "started_at_utc": self.started_at_utc, "state": progress.phase,
-            "stopping": progress.phase == Phase::Running && self.is_stopped(),
+            "queue_position": queue_position,
+            "stopping": matches!(progress.phase, Phase::Running | Phase::Queued) && self.is_stopped(),
             "done": progress.done, "total": progress.total,
             "result": progress.result, "error": progress.error,
         })
+    }
+
+    fn view(&self) -> Value {
+        self.view_with_position(None)
     }
 
     fn stop(&self) {
@@ -224,6 +248,16 @@ impl Works {
     fn begin(&self, kind: Kind, label: Option<String>) -> Arc<Work> {
         let label = label.unwrap_or_default();
         let now_instant = Instant::now();
+        let mut list = self.list();
+        let active_mutating = kind.is_mutating()
+            && list.iter().any(|w| {
+                w.kind.is_mutating() && matches!(w.progress().phase, Phase::Running | Phase::Queued)
+            });
+        let initial_phase = if active_mutating {
+            Phase::Queued
+        } else {
+            Phase::Running
+        };
         let work = Arc::new(Work {
             id: self.next.fetch_add(1, Ordering::Relaxed),
             kind,
@@ -233,7 +267,7 @@ impl Works {
             stopping: Arc::default(),
             listed: AtomicBool::new(false),
             progress: Mutex::new(Progress {
-                phase: Phase::Running,
+                phase: initial_phase,
                 done: 0,
                 total: None,
                 result: None,
@@ -242,8 +276,8 @@ impl Works {
                 asked: now_instant,
             }),
         });
-        let mut list = self.list();
-        let ended = |work: &Arc<Work>| work.progress().phase != Phase::Running;
+        let ended =
+            |work: &Arc<Work>| !matches!(work.progress().phase, Phase::Running | Phase::Queued);
         let mut surplus = (list.iter().filter(|work| ended(work)).count() + 1).saturating_sub(KEPT);
         list.retain(|work| {
             let drop = surplus > 0 && ended(work);
@@ -254,10 +288,54 @@ impl Works {
         work
     }
 
+    /// 1-based queue position for a `Phase::Queued` work item.
+    fn queue_position(&self, id: u64) -> Option<usize> {
+        let list = self.list();
+        let mut pos = 0usize;
+        for w in list.iter() {
+            if w.progress().phase == Phase::Queued {
+                pos += 1;
+                if w.id == id {
+                    return Some(pos);
+                }
+            }
+        }
+        None
+    }
+
+    /// Atomically verifies `id` is the head of the mutating queue, no other mutating
+    /// work is running, and `id` has not been stopped; transitions it to `Phase::Running`
+    /// under the same lock to prevent TOCTOU races.
+    fn try_claim_mutating(&self, id: u64) -> bool {
+        let list = self.list();
+        for w in list.iter() {
+            if !w.kind.is_mutating() {
+                continue;
+            }
+            let phase = w.progress().phase;
+            if phase == Phase::Running && w.id != id {
+                return false;
+            }
+            if phase == Phase::Queued {
+                if w.id != id {
+                    return false;
+                }
+                if w.is_stopped() {
+                    return false;
+                }
+                w.progress().phase = Phase::Running;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Whether something goes on that changes the catalog.
     pub(crate) fn are_changing(&self) -> bool {
         let list = self.list();
-        (list.iter()).any(|work| !work.kind.is_count() && work.progress().phase == Phase::Running)
+        (list.iter()).any(|work| {
+            !work.kind.is_count() && matches!(work.progress().phase, Phase::Running | Phase::Queued)
+        })
     }
 
     /// The application ends.
@@ -270,8 +348,9 @@ impl Works {
     /// Waits until everything that was told to stop has done so.
     pub(crate) async fn have_ended(&self, within: Duration) -> bool {
         let started = Instant::now();
-        let running = |work: &Arc<Work>| work.progress().phase == Phase::Running;
-        while self.list().iter().any(running) {
+        let active =
+            |work: &Arc<Work>| matches!(work.progress().phase, Phase::Running | Phase::Queued);
+        while self.list().iter().any(active) {
             if started.elapsed() > within {
                 return false;
             }
@@ -322,6 +401,22 @@ fn start(
     // Not on the runtime's blocking threads, which it waits for without a limit when it stops.
     std::thread::spawn(move || {
         let mut end = End(&state, &own, Some(sender));
+        // If queued behind another mutating job, wait here until our turn or until stopped.
+        if own.kind.is_mutating() && own.progress().phase == Phase::Queued {
+            loop {
+                if own.is_stopped() {
+                    end.with(Ok(json!({ "stopped": true })));
+                    return;
+                }
+                if state.works.try_claim_mutating(own.id) {
+                    if own.listed.load(Ordering::Acquire) {
+                        state.events.publish("work_updated", own.view());
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
         let result = job(&state, &own);
         end.with(result);
     });
@@ -451,21 +546,30 @@ const UNKNOWN: ApiError = ApiError::Missing("this work is no longer known");
 pub(crate) async fn list(State(s): State<Arc<AppState>>) -> ApiResult {
     let works: Vec<_> = s.works.list().clone();
     let shown = (works.iter()).filter(|work| work.listed.load(Ordering::Acquire));
-    Ok(json_ok(
-        json!({ "work": shown.map(|work| work.view()).collect::<Vec<_>>() }),
-    ))
+    Ok(json_ok(json!({
+        "work": shown
+            .map(|work| work.view_with_position(s.works.queue_position(work.id)))
+            .collect::<Vec<_>>()
+    })))
 }
 
 async fn show(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
     let work = s.works.get(&id).ok_or(UNKNOWN)?;
     work.progress().asked = Instant::now();
-    Ok(json_ok(json!({ "work": work.view() })))
+    Ok(json_ok(json!({
+        "work": work.view_with_position(s.works.queue_position(work.id))
+    })))
 }
 
 pub(crate) async fn stop(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
     let work = s.works.get(&id).ok_or(UNKNOWN)?;
     work.stop();
-    let view = work.view();
+    let view = if work.progress().phase == Phase::Queued {
+        work.progress().phase = Phase::Stopped;
+        work.view()
+    } else {
+        work.view_with_position(s.works.queue_position(work.id))
+    };
     s.events.publish("work_updated", view.clone());
     Ok(json_ok(json!({ "work": view })))
 }
@@ -473,13 +577,54 @@ pub(crate) async fn stop(State(s): State<Arc<AppState>>, Path(id): Path<String>)
 /// Takes work off the list. A count that still goes on ends.
 pub(crate) async fn dismiss(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
     let work = s.works.get(&id).ok_or(UNKNOWN)?;
-    if work.progress().phase == Phase::Running {
+    let phase = work.progress().phase;
+    if phase == Phase::Running {
         if !work.kind.is_count() {
             return Err(crate::api::invalid("stop it first").into());
         }
         work.stop();
+    } else if phase == Phase::Queued {
+        work.stop();
+        work.progress().phase = Phase::Stopped;
     }
     s.works.forget(work.id);
     s.events.publish("work_removed", json!({ "id": id }));
     Ok(json_ok(json!({ "removed": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mutating_works_serialize_in_fifo_order_and_queued_stop_skips_execution() {
+        let works = Works::default();
+        let w1 = works.begin(Kind::DeleteFiles, Some("first".into()));
+        let w2 = works.begin(Kind::QueueDownloads, Some("second".into()));
+        let w3 = works.begin(Kind::DeleteCopies, Some("third".into()));
+
+        assert_eq!(w1.progress().phase, Phase::Running);
+        assert_eq!(w2.progress().phase, Phase::Queued);
+        assert_eq!(w3.progress().phase, Phase::Queued);
+        assert_eq!(works.queue_position(w2.id), Some(1));
+        assert_eq!(works.queue_position(w3.id), Some(2));
+        assert!(!works.try_claim_mutating(w2.id));
+        assert!(!works.try_claim_mutating(w3.id));
+
+        // Stop w2 while queued: it must not claim or run, and w3 moves to position 1.
+        w2.stop();
+        w2.progress().phase = Phase::Stopped;
+        assert!(!works.try_claim_mutating(w2.id));
+        assert_eq!(works.queue_position(w3.id), Some(1));
+        // Still blocked while w1 runs.
+        assert!(!works.try_claim_mutating(w3.id));
+
+        // Finish w1: w3 can now atomically claim Running.
+        w1.progress().phase = Phase::Done;
+        assert!(works.try_claim_mutating(w3.id));
+        assert_eq!(w3.progress().phase, Phase::Running);
+        assert_eq!(works.queue_position(w3.id), None);
+        // Second claim attempt returns false because w3 is already Running.
+        assert!(!works.try_claim_mutating(w3.id));
+    }
 }

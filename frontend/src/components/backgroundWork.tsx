@@ -29,7 +29,7 @@ export const WORK_LABELS: Record<WorkKind, string> = {
   count_delete: "Counting files", count_block: "Counting files", count_prune: "Counting old posts", count_group: "Counting files",
   delete_files: "Deleting files", delete_copies: "Deleting downloaded copies", delete_downloads: "Deleting downloads", delete_blocked_copies: "Deleting downloads of blocked files",
   remove_group: "Removing",
-  identify_files: "Looking into files", queue_downloads: "Adding downloads to the queue", prune: "Removing old posts", check_catalog: "Checking the catalog",
+  identify_files: "Looking into files", build_selection: "Preparing large selection", queue_downloads: "Adding downloads to the queue", prune: "Removing old posts", check_catalog: "Checking the catalog",
   back_up_settings: "Backing up the settings", back_up_catalog: "Backing up the full catalog",
 };
 
@@ -71,6 +71,8 @@ export function workResult({ kind, label, state, result, error }: Pick<WorkDto, 
       parts.push(stopped ? `${label} is only partly removed. Remove it again to go on.` : failed ? `${label} is still here.` : `Removed ${label}.`, failed); break;
     case "prune":
       parts.push(`Removed ${plural(n("deleted_files"), "file")} and ${plural(n("deleted_articles"), "post")} from the catalog.`); break;
+    case "build_selection":
+      parts.push(`Prepared ${plural(n("total_files"), "file")} for action.`); break;
     case "identify_files": parts.push(checkResult(r)); break;
     case "check_catalog":
       parts.push(!stopped && `The catalog is ${r.integrity_ok ? "in order" : "damaged. Restore a backup"}. ${formatBytes(n("freed_bytes"))} freed.`); break;
@@ -85,7 +87,8 @@ export function workResult({ kind, label, state, result, error }: Pick<WorkDto, 
 
 export const isBackup = (kind: WorkKind) => kind === "back_up_settings" || kind === "back_up_catalog";
 
-export function workProgress({ kind, done, total }: WorkDto) {
+export function workProgress({ kind, state, queue_position, done, total }: WorkDto) {
+  if (state === "queued") return queue_position ? `Waiting in queue (#${queue_position})` : "Waiting in queue";
   if (kind === "back_up_settings") return "";
   if (kind === "back_up_catalog") return total !== null ? `${formatBytes(done)} of ${formatBytes(total)} copied. You can keep working.` : done ? "Everything is copied. Checking the copy…" : "Starting…";
   if (total !== null) return `${done.toLocaleString()} of ${plural(total, kind === "delete_copies" || kind === "delete_blocked_copies" ? "copy" : "file", kind === "delete_copies" || kind === "delete_blocked_copies" ? "copies" : "files")}`;

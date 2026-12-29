@@ -246,7 +246,7 @@ export function SettingsView(props: SettingsProps) {
   const qol = props.qol ?? local;
   return <SectionTabs label="Settings" tabs={tabs} value={tab} change={setTab}>
     {tab === "Appearance" && <Appearance {...props}/>}
-    {tab === "Browsing" && <BrowsingSettings qol={qol} clicks={props.clicks} onChange={props.onClicksChange} views={props.views} onViewsChange={props.onViewsChange} />}
+    {tab === "Browsing" && <BrowsingSettings client={props.client} qol={qol} clicks={props.clicks} onChange={props.onClicksChange} views={props.views} onViewsChange={props.onViewsChange} />}
     {tab === "Providers" && <Providers {...props} qol={qol}/>}
     {tab === "Automation" && <Automation {...props} qol={qol}/>}
     {tab === "Storage" && <StorageBackupPanel {...props} qol={qol}/>}

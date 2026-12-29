@@ -311,6 +311,26 @@ export class ApiClient {
     return this.request("POST", `/api/v1/list-jobs/${encodeURIComponent(id)}/cancel`, {});
   }
 
+  /** Cancels an expanded threaded branch job and any open descendant branch jobs. */
+  cancelBranchJob(request: ThreadNodesRequest): Promise<ListJobsDto> {
+    return this.request("POST", "/api/v1/list-jobs/cancel-branch", request);
+  }
+
+  listGroupAliases(groupKey?: string): Promise<import("./contracts").GroupAliasesResponse> {
+    const query = groupKey ? `?group_key=${encodeURIComponent(groupKey)}` : "";
+    return this.request("GET", `/api/v1/group-aliases${query}`);
+  }
+
+  combineGroups(body: { group_key: string; members: string[]; canonical_key?: string; display_label?: string }):
+    Promise<{ group: import("./contracts").CombinedGroupDto; alias_generation: number }> {
+    return this.request("POST", "/api/v1/group-aliases/combine", body);
+  }
+
+  uncombineGroup(body: { group_key: string; member_key?: string; canonical_key?: string }):
+    Promise<{ removed: number; alias_generation: number }> {
+    return this.request("POST", "/api/v1/group-aliases/uncombine", body);
+  }
+
   /** Takes one job that has ended off the list, or all of them. */
   clearListJobs(id?: DecimalId): Promise<ListJobsDto> {
     return id === undefined ? this.request("POST", "/api/v1/list-jobs/clear", {}) : this.request("DELETE", `/api/v1/list-jobs/${encodeURIComponent(id)}`);
@@ -357,7 +377,7 @@ export class ApiClient {
    * then goes on as a job when its page is left. Without it, the server drops what nobody waits for. This holds for groups,
    * branches and counts, too.
    */
-  queryCatalog(payload: CatalogQuery & { cursor?: string | null; opens?: boolean }, signal?: AbortSignal): Promise<QueryResponse> {
+  queryCatalog(payload: CatalogQuery & { cursor?: string | null; opens?: boolean; collapse_archives?: boolean }, signal?: AbortSignal): Promise<QueryResponse> {
     return this.requestList("/api/v1/query", {
       ast: payload.ast,
       search_phrase: payload.search_phrase || null,
@@ -365,6 +385,7 @@ export class ApiClient {
       cursor: payload.cursor ?? null,
       max_crosspost_groups: payload.max_crosspost_groups,
       opens: payload.opens,
+      ...(payload.collapse_archives ? { collapse_archives: true } : {}),
     }, signal);
   }
 
@@ -386,9 +407,9 @@ export class ApiClient {
   }
 
   /** Files under the headings of their groups. */
-  queryGrouped(query: CatalogQuery & { cursor?: string | null; opens?: boolean },
+  queryGrouped(query: CatalogQuery & { cursor?: string | null; opens?: boolean; collapse_archives?: boolean },
     options: GroupedListOptions, signal?: AbortSignal): Promise<QueryResponse> {
-    return this.requestList("/api/v1/query/grouped", { query: { ...query, search_phrase: query.search_phrase || null }, ...options }, signal);
+    return this.requestList("/api/v1/query/grouped", { query: { ...query, search_phrase: query.search_phrase || null, ...(query.collapse_archives ? { collapse_archives: true } : {}) }, ...options }, signal);
   }
 
   /** Every file of one group, in the order of the list. */
@@ -411,6 +432,34 @@ export class ApiClient {
 
   createSelection(action_kind: ActionKind, file_ids: DecimalId[]): Promise<SelectionResponse> {
     return this.request("POST", "/api/v1/selections", { action_kind, file_ids });
+  }
+
+  createSelectionFromQuery(body: {
+    action_kind: ActionKind;
+    query: CatalogQuery;
+    options?: GroupedListOptions;
+    group?: string[];
+    expected_catalog_revision?: number;
+    expected_policy_generation?: number;
+    expected_alias_generation?: number;
+    label?: string;
+  }): Promise<(SelectionResponse & { total_files: number; alias_generation: number }) | HandedOver> {
+    return this.request("POST", "/api/v1/selection-manifests/from-query", {
+      ...body,
+      query: { ...body.query, search_phrase: body.query.search_phrase || null },
+    });
+  }
+
+  getSelectionManifestStatus(manifestId: DecimalId): Promise<{
+    manifest_id: DecimalId;
+    state: string;
+    action_kind: string;
+    catalog_revision: number;
+    policy_generation: number;
+    total_files: number | null;
+    progress_done: number;
+  }> {
+    return this.request("GET", `/api/v1/selection-manifests/${encodeURIComponent(manifestId)}/status`);
   }
 
   executeSelectionManifest(manifestId: DecimalId, options: { confirmed: boolean; set_id?: DecimalId }):

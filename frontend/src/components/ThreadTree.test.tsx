@@ -238,5 +238,5 @@ it("marks a group at once, while its files are read and everything else stays us
   expect([count(), box("b").checked]).toEqual(["3 selected", false]);
   await act(async () => box("huge").click());
   expect(files).toHaveBeenCalledTimes(4);
-  expect(status).toHaveBeenLastCalledWith(expect.stringContaining("too many to select at once"));
+  expect(status).toHaveBeenLastCalledWith(expect.stringContaining("Large group (100,001 files)"));
 });

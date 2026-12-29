@@ -117,7 +117,7 @@ async function firstPageRetries<T>(read: () => Promise<T>, firstPage: boolean, s
 /** One page of the list that a query describes, in groups or without. `opens` is as for `queryCatalog`. */
 function readPage(client: ApiClient, query: BrowseQuery, cursor: string | null, folds: Folds, page_size: number, signal?: AbortSignal, opens?: boolean): Promise<QueryResponse> {
   const request = catalogQuery(query);
-  const payload = { ...request, ast: { ...request.ast, page_size }, cursor, ...(opens !== undefined && { opens }) };
+  const payload = { ...request, ast: { ...request.ast, page_size }, cursor, ...(opens !== undefined && { opens }), ...(query.collapse_archives ? { collapse_archives: true } : {}) };
   return isGrouped(query) ? client.queryGrouped(payload, groupedOptions(query, folds), signal) : client.queryCatalog(payload, signal);
 }
 

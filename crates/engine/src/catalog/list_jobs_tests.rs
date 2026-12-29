@@ -31,6 +31,7 @@ fn listing(name: u8, opens: bool) -> Listing {
         page: name.to_string(),
         opens,
         counts: false,
+        pinned: false,
         whole: None,
     }
 }
@@ -521,5 +522,55 @@ fn a_single_nzb_leaf_can_be_cancelled_and_reopened() {
     );
     assert!(page.next_cursor.is_none() && page.total_is_exact);
     assert!(!read(false, AggregateWait::NONE).0.pending);
+    fx.cleanup();
+}
+
+#[test]
+fn pinned_branch_jobs_survive_switch_cancel_and_lane_replacement_until_collapsed() {
+    let (fx, _, _) = catalog(8);
+    let cat = &fx.catalog;
+    cat.set_list_job_switch(Switch::Cancel).unwrap();
+    let parent = Listing {
+        pinned: true,
+        identity: "1".into(),
+        tree: "tree".into(),
+        above: vec![],
+        lane: "lane".into(),
+        page: "page".into(),
+        ..listing(1, true)
+    };
+    let child = Listing {
+        pinned: true,
+        identity: "2".into(),
+        tree: "tree".into(),
+        above: vec!["1".into()],
+        lane: "lane".into(),
+        page: "page".into(),
+        ..listing(2, true)
+    };
+    let other_lane = Listing {
+        pinned: false,
+        identity: "3".into(),
+        tree: "other".into(),
+        above: vec![],
+        lane: "lane".into(),
+        page: "page2".into(),
+        ..listing(3, true)
+    };
+    let (_p_end, p_wait) = mpsc::channel();
+    let (_c_end, c_wait) = mpsc::channel();
+    let (_o_end, o_wait) = mpsc::channel();
+    assert!(!ask(cat, parent, Duration::ZERO, Some(p_wait)));
+    settle(cat, &[(1, Running)]);
+    assert!(!ask(cat, child, Duration::ZERO, Some(c_wait)));
+    // Opening a branch inside a running parent prioritizes the child and pauses the parent.
+    settle(cat, &[(2, Running), (1, Paused)]);
+    // Opening a job in the same lane under Switch::Cancel must NOT cancel pinned branch jobs.
+    assert!(!ask(cat, other_lane, Duration::ZERO, Some(o_wait)));
+    settle(cat, &[(2, Running), (1, Paused), (3, Waiting)]);
+    // Collapsing the parent cancels both parent and open descendant.
+    let cancelled = cat.cancel_list_jobs_for_branch("1");
+    assert_eq!(cancelled.len(), 2);
+    settle(cat, &[(3, Running), (1, Cancelled), (2, Cancelled)]);
     fx.cleanup();
 }

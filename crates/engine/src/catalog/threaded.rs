@@ -929,7 +929,9 @@ impl SqliteCatalog {
                     self.aggregates
                         .get(key, Rank::List, meta.clone(), patience, move |db| {
                             let current = publication(db).map_err(persistence)?;
-                            if current.policy_generation != generation {
+                            if current.policy_generation != generation
+                                || super::aliases::read_alias_generation(db)? != alias_gen
+                            {
                                 return Err(ContractError::StaleRevision);
                             }
                             if let Some(c) = &cursor {

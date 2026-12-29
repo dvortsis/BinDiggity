@@ -60,10 +60,13 @@ export function CompletenessBadge({ file }: { file: Pick<FileRowDto, "completene
 }
 
 /** What stands in the way of a file: missing parts, or a provider that no longer has it. Nothing for a good file. */
-export function FileProblems({ file }: { file: Pick<FileRowDto, "completeness" | "availability"> }) {
+export function FileProblems({ file }: { file: Pick<FileRowDto, "completeness" | "availability" | "collapsed_archive"> }) {
   const gone = file.availability !== "available" && file.availability !== "unknown";
+  const archive = file.collapsed_archive;
   return <>{file.completeness === "known_incomplete" && <CompletenessBadge file={file} />}
-    {gone && <span className="badge badge-warning status-badge">{sentence(file.availability)}</span>}</>;
+    {gone && <span className="badge badge-warning status-badge">{sentence(file.availability)}</span>}
+    {archive && archive.missing_count > 0 && <span className="badge badge-warning status-badge"
+      title={`Missing parts: ${archive.missing_parts.join(", ")}`}>Missing {archive.missing_count} {archive.missing_count === 1 ? "part" : "parts"}</span>}</>;
 }
 const sentence = (value: string) => value.charAt(0).toUpperCase() + value.slice(1).replaceAll("_", " ");
 

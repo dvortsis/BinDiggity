@@ -139,11 +139,11 @@ const COLUMNS: { id: string; label: string; field?: AttributeKey; first?: SortKe
   { id: "status", label: "Status", field: "completeness", first: "asc" }, { id: "actions", label: "Actions" },
 ];
 const VIEW_KEY = "bindiggity.browseView";
-function savedView(): { size: number; collapse: boolean; rows: ListThumbnails } {
+function savedView(): { size: number; collapse: boolean; collapseArchives: boolean; rows: ListThumbnails } {
   try {
-    const { size, collapse, rows } = JSON.parse(localStorage.getItem(VIEW_KEY) ?? "{}") as { size?: unknown; collapse?: unknown; rows?: unknown };
-    return { size: typeof size === "number" && size >= 160 && size <= 340 ? size : 236, collapse: collapse === true, rows: isListThumbnails(rows) ? rows : "none" };
-  } catch { return { size: 236, collapse: false, rows: "none" }; }
+    const { size, collapse, collapseArchives, rows } = JSON.parse(localStorage.getItem(VIEW_KEY) ?? "{}") as { size?: unknown; collapse?: unknown; collapseArchives?: unknown; rows?: unknown };
+    return { size: typeof size === "number" && size >= 160 && size <= 340 ? size : 236, collapse: collapse === true, collapseArchives: collapseArchives === true, rows: isListThumbnails(rows) ? rows : "none" };
+  } catch { return { size: 236, collapse: false, collapseArchives: false, rows: "none" }; }
 }
 const MEDIA_ICONS: Record<ContentType, typeof ImageIcon> = { photos: ImageIcon, videos: VideoIcon, archives: ArchiveIcon, nzb: NzbIcon, unidentified: FileIcon };
 
@@ -204,10 +204,10 @@ export function BrowseView(props: BrowseViewProps) {
   useEffect(() => { if (props.threadLevels) setLevels(props.threadLevels); }, [props.threadLevels]);
   const { start } = props;
   const [allTypes, setAllTypes] = useState(!!start?.allTypes);
-  const [{ size, collapse, rows }, setView] = useState(savedView);
+  const [{ size, collapse, collapseArchives, rows }, setView] = useState(savedView);
   useEffect(() => {
-    try { localStorage.setItem(VIEW_KEY, JSON.stringify({ size, collapse, rows })); } catch { /* Storage may be disabled. */ }
-  }, [size, collapse, rows]);
+    try { localStorage.setItem(VIEW_KEY, JSON.stringify({ size, collapse, collapseArchives, rows })); } catch { /* Storage may be disabled. */ }
+  }, [size, collapse, collapseArchives, rows]);
   const [categoriesOpen, setCategoriesOpen] = useState(!!start?.counts);
   const started = useRef(start);
   if (started.current !== start) {
@@ -244,7 +244,11 @@ export function BrowseView(props: BrowseViewProps) {
       thumbnailSize={size} onThumbnailSize={size => setView(view => ({ ...view, size }))}
       listThumbnails={rows} onListThumbnails={rows => setView(view => ({ ...view, rows }))}
       categoriesOpen={categoriesOpen} onToggleCategories={() => setCategoriesOpen(!categoriesOpen)}
-      collapseDuplicates={collapse} onCollapseDuplicates={typeof props.client.getFileStatuses === "function" ? collapse => setView(view => ({ ...view, collapse })) : undefined} />}
+      collapseDuplicates={collapse} onCollapseDuplicates={typeof props.client.getFileStatuses === "function" ? collapse => setView(view => ({ ...view, collapse })) : undefined}
+      collapseArchives={collapseArchives} onCollapseArchives={next => {
+        setView(view => ({ ...view, collapseArchives: next }));
+        props.onQueryChange({ ...query, collapse_archives: next });
+      }} />}
     <div {...panel}>
       <CategoryFacetsPanel {...props} open={categoriesOpen} startDimension={start?.counts} snapshot={snapshot} onUndoNotice={props.onUndoNotice ?? undo.onUndoNotice} />
       {/* The tree reads itself again when rules change, without starting anew. */}
@@ -255,7 +259,7 @@ export function BrowseView(props: BrowseViewProps) {
           lastSelectionScope.current = selectionScope; props.onSelectionChange?.(projection, ids);
           reported.current = { scope: selectionScope, ids };
           if (ids !== before) delete covered.current[depth];
-        }} collapse={collapse} size={size} rows={hasPictures(query.ast.content_type) ? rows : "none"} manifest={manifest} onManifest={setManifest}
+        }} collapse={collapse} collapseArchives={collapseArchives} size={size} rows={hasPictures(query.ast.content_type) ? rows : "none"} manifest={manifest} onManifest={setManifest}
         initialSelection={merged.current?.key === snapshot ? [merged.current.id] : before ?? (lastSelectionScope.current === selectionScope ? [...(props.initialSelection ?? [])] : [])}
         onMerged={(id, meta) => {
           // The results only start anew, and need the selection back, when a rule names one of the sets.
@@ -268,6 +272,7 @@ export function BrowseView(props: BrowseViewProps) {
 
 function Results(props: BrowseViewProps & {
   collapse: boolean;
+  collapseArchives: boolean;
   size: number;
   /** The pictures in the rows of the list view. */
   rows: ListThumbnails;
@@ -487,7 +492,7 @@ function Results(props: BrowseViewProps & {
   /** Selects or clears a whole group. `shown` holds its files when all of them are in the list, and otherwise the server names them. */
   function selectGroup(key: string, count: number, shown: readonly DecimalId[] | null, read: () => Promise<DecimalId[]>, on: boolean, origin?: ThreadOrigin) {
     if (!shown && count > MOST_FILES) {
-      props.onStatus(`This group has more than ${MOST_FILES.toLocaleString()} files, which is too many to select at once. Open it and select a part of it.`);
+      props.onStatus(`Large group (${count.toLocaleString()} files): use Download branch… or Download… to queue the action in Jobs.`);
       return;
     }
     setSelecting(old => { const next = new Map(old); next.delete(key); if (!shown) next.set(key, on); return next; });
@@ -559,8 +564,14 @@ function Results(props: BrowseViewProps & {
     const members = selectionProjection === "sets" && selected.length && result
       ? await resolveSelectionFiles(client, query, result.meta, selected, kind, current) : selected;
     const ids = [...new Set([...members, ...singletons])];
-    if (!ids.length) throw new Error("No files match the selection.");
-    return ids;
+    // Expand collapsed archive representatives so actions apply to all physical parts.
+    const expanded = ids.flatMap(id => {
+      const match = items.find((row): row is FileRowDto => "file_id" in row && row.file_id === id);
+      return match?.collapsed_archive ? match.collapsed_archive.member_file_ids : [id];
+    });
+    const finalIds = [...new Set(expanded)];
+    if (!finalIds.length) throw new Error("No files match the selection.");
+    return finalIds;
   }
   function collectSelected() {
     menus.collect?.({ files: () => selectedFiles("download_entire_set"), count: selectionProjection === "files" ? selected.length : null,
@@ -685,7 +696,15 @@ function Results(props: BrowseViewProps & {
     const size = file ? fileSize(file, statuses.get(file.file_id)) : plural(set!.eligible_count, "file");
     const partial = set && set.matching_count < set.eligible_count ? `${set.matching_count.toLocaleString()} of ${set.eligible_count.toLocaleString()} match` : null;
     // Only a problem is worth a badge. Nearly every file is complete and available.
-    const problems = file ? <><FileProblems file={file} />{evidenceBadges}</> : partial && <span className="badge badge-info">{partial}</span>;
+    const archive = file?.collapsed_archive;
+    const archiveBadges = archive ? <>
+      <span className="pill" title={`${archive.present_count} archive parts collapsed`}>{plural(archive.present_count, "part")}</span>
+      {archive.missing_count > 0 && <span className="badge badge-warning status-badge" role="note"
+        title={`Missing parts: ${archive.missing_parts.join(", ")}`}>Missing {plural(archive.missing_count, "part")}</span>}
+      {archive.has_duplicates && <span className="badge badge-warning status-badge" role="note">Duplicate parts</span>}
+      {archive.unknown_completeness && <span className="badge status-badge tone-neutral" role="note">Completeness unknown</span>}
+    </> : null;
+    const problems = file ? <><FileProblems file={file} />{archiveBadges}{evidenceBadges}</> : partial && <span className="badge badge-info">{partial}</span>;
     const title = file ? <button type="button" className="file-title" aria-label={`Preview ${name}`} title={name}
       onClick={event => click(event, item)}>{name}</button> : <span className="set-title" title={name}>{name}</span>;
     const actions = <div className="card-actions">
@@ -767,9 +786,33 @@ function Results(props: BrowseViewProps & {
     }}><ChevronUpIcon size={16} />{waiting.count === null ? "Show new files" : waiting.count === Infinity ? "New " + noun[1] : plural(waiting.count, "new " + noun[0])}</button>}</div>
     {(error || selectError || asideError) && <p role="alert">{error || selectError || asideError}</p>}
     {presentation === "threaded" ? <ThreadedBrowseView {...props} busy={busy || checking} selecting={selecting} selected={selectedIds} onToggle={toggle} known={known}
+      collapseArchives={props.collapseArchives}
       onDownloadBranch={(path, count, origin) => {
-        if (count > MOST_FILES) props.onStatus("This branch is too large to download at once. Open it and choose a smaller branch.");
-        else void aside(() => freeze("download_matching", { path, origin }));
+        if (count > MOST_FILES && typeof client.createSelectionFromQuery === "function") {
+          void aside(async () => {
+            const label = origin.label ?? `Branch (${count.toLocaleString()} files)`;
+            const created = await client.createSelectionFromQuery({
+              action_kind: "download_matching",
+              query: { ast: { ...query.ast, ...(props.allTypes ? {} : {}) }, search_phrase: query.phrase || null, branch: query.branch },
+              options: {
+                levels: [],
+                within: path,
+                evaluated_at_utc_secs: Math.floor(Date.now() / 1000),
+                timezone_offset_secs: -new Date().getTimezoneOffset() * 60,
+              },
+              expected_catalog_revision: result?.meta.catalog_revision,
+              expected_policy_generation: result?.meta.policy_generation,
+              label,
+            });
+            if ("work" in created) {
+              props.onStatus(`Queued large selection (${count.toLocaleString()} files) in Jobs.`);
+            } else {
+              props.onManifest({ ...created, kind: "download_matching", count: created.total_files });
+            }
+          });
+        } else {
+          void aside(() => freeze("download_matching", { path, origin }));
+        }
       }}
       onLeafOrigin={(id, origin) => origins.set(id, origin)}
       onSelectBranch={(path, count, shown, on, origin) => selectGroup(JSON.stringify(path), count, shown, () => filesOfBranch(client, query, props.allTypes ? null : query.ast.content_type, path), on, origin)}

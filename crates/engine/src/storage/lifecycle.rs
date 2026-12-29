@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) const BACKUPS_DIR: &str = "backups";
 const TIER_A_FORMAT_VERSION: u32 = 1;
-const MAX_RESTORABLE_SCHEMA_VERSION: i64 = 25;
+const MAX_RESTORABLE_SCHEMA_VERSION: i64 = 26;
 /// From this version on, NZB files have a type of their own.
 const NZB_TYPE_SCHEMA_VERSION: i64 = 22;
 const BACKUP_PAGES_PER_STEP: i32 = 256;

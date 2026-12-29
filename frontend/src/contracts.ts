@@ -153,6 +153,18 @@ export interface QueryPublicationMeta {
   policy_generation: number;
 }
 
+export interface CollapsedArchiveDto {
+  base_name: string;
+  pattern: string;
+  member_file_ids: DecimalId[];
+  present_count: number;
+  missing_parts: number[];
+  missing_count: number;
+  has_duplicates: boolean;
+  unknown_completeness: boolean;
+  members: FileRowDto[];
+}
+
 export interface FileRowDto {
   file_id: DecimalId;
   is_singleton?: boolean;
@@ -171,6 +183,8 @@ export interface FileRowDto {
   posted_bytes?: number | null;
   completeness: string;
   availability: string;
+  /** Present when `collapse_archives` is enabled and this row represents multiple volume parts. */
+  collapsed_archive?: CollapsedArchiveDto;
 }
 
 export interface SetRowDto {
@@ -446,7 +460,7 @@ export interface ContentFactsDto {
 export type CheckResultDto = Record<"checked" | "nzb" | "archives" | "named" | "photos" | "videos" | "pieces" | "unknown" | "missing" | "unreadable" | "blocked" | "kept" | "failed", number>;
 
 export type WorkKind = "count_delete" | "count_block" | "count_prune" | "count_group" | "delete_files" | "delete_copies" |
-  "delete_downloads" | "delete_blocked_copies" | "remove_group" | "queue_downloads" | "identify_files" | "prune" | "check_catalog" | "back_up_settings" | "back_up_catalog";
+  "delete_downloads" | "delete_blocked_copies" | "remove_group" | "queue_downloads" | "identify_files" | "build_selection" | "prune" | "check_catalog" | "back_up_settings" | "back_up_catalog";
 /** Something long that the server does by itself, while the page goes on. */
 export interface WorkDto {
   id: DecimalId;
@@ -454,7 +468,9 @@ export interface WorkDto {
   /** What the page called the thing that it is about, or nothing. */
   label: string;
   started_at_utc: number;
-  state: "running" | "done" | "stopped" | "failed";
+  state: "queued" | "running" | "done" | "stopped" | "failed";
+  /** 1-based position while `state === "queued"`. */
+  queue_position?: number | null;
   /** It was told to stop, and ends after its current step. */
   stopping: boolean;
   done: number;
@@ -462,6 +478,19 @@ export interface WorkDto {
   /** What the request would have been answered with. Long lists in it are given by their length. */
   result: Record<string, unknown> | null;
   error: string | null;
+}
+
+export interface CombinedGroupDto {
+  group_key: string;
+  canonical_key: string;
+  display_label: string | null;
+  members: string[];
+  created_at_utc: number;
+}
+
+export interface GroupAliasesResponse {
+  alias_generation: number;
+  groups: CombinedGroupDto[];
 }
 /** The answer to a request that takes long. The row above the footer shows how it goes on. */
 export interface HandedOver { work: WorkDto }
@@ -633,6 +662,7 @@ export interface ThreadNodesRequest extends GroupedQueryFilter {
   leaf_sort_keys: SortKey[];
   cursor?: string | null;
   page_size?: number | null;
+  collapse_archives?: boolean;
 }
 
 export interface ThreadNodesResponse extends CountState {

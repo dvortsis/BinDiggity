@@ -327,6 +327,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .merge(crate::library_api::routes())
                 .merge(crate::download_queue::routes())
                 .merge(crate::work::routes())
+                .merge(crate::aliases_api::routes())
                 .merge(list_jobs_api::routes())
                 .route_layer(axum::middleware::from_fn_with_state(
                     state.clone(),
@@ -516,6 +517,14 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/v1/files/{id}", get(single_file))
         .route("/api/v1/jobs/{id}/retry", post(retry_job))
         .route("/api/v1/selections/{id}/execute", post(execute_selection))
+        .route(
+            "/api/v1/selection-manifests/from-query",
+            post(create_selection_from_query_handler),
+        )
+        .route(
+            "/api/v1/selection-manifests/{id}/status",
+            get(selection_manifest_status_handler),
+        )
         .route("/api/v1/groups", get(groups_handler).post(create_group))
         .route("/api/v1/policies", get(policies).post(create_policy))
         .route("/api/v1/policies/{id}/toggle", post(toggle_policy))
@@ -852,6 +861,81 @@ fn serialize_file_row(r: &CatalogFileRow) -> Value {
     })
 }
 
+/// Opt-in collapsing of multi-volume archive parts within one release context
+/// (`normalized_sender` + `subject_pattern`). When disabled, rows are returned untouched.
+fn collapse_archive_json_rows(rows: Vec<Value>) -> Vec<Value> {
+    if rows.len() < 2 {
+        return rows;
+    }
+    let contexts: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let sender = row["normalized_sender"].as_str().unwrap_or("");
+            let pattern = row["subject_pattern"].as_str().unwrap_or("");
+            format!("{sender}\x1f{pattern}")
+        })
+        .collect();
+    let names: Vec<&str> = rows
+        .iter()
+        .map(|row| row["display_filename"].as_str().unwrap_or(""))
+        .collect();
+    let inputs: Vec<(&str, &str)> = contexts
+        .iter()
+        .map(String::as_str)
+        .zip(names.iter().copied())
+        .collect();
+    let collapsed = bindiggity_engine::grouping::collapse_archive_parts(&inputs);
+    if collapsed.is_empty() {
+        return rows;
+    }
+    let mut by_rep = std::collections::HashMap::new();
+    let mut absorbed = vec![false; rows.len()];
+    for group in collapsed {
+        for &idx in &group.member_indices {
+            if idx != group.representative_index {
+                absorbed[idx] = true;
+            }
+        }
+        by_rep.insert(group.representative_index, group);
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    for (idx, mut row) in rows.iter().cloned().enumerate() {
+        if absorbed[idx] {
+            continue;
+        }
+        if let Some(group) = by_rep.remove(&idx) {
+            let member_file_ids: Vec<Value> = group
+                .member_indices
+                .iter()
+                .filter_map(|&m| rows[m].get("file_id").cloned())
+                .collect();
+            let members: Vec<Value> = group
+                .member_indices
+                .iter()
+                .map(|&m| rows[m].clone())
+                .collect();
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert(
+                    "collapsed_archive".into(),
+                    json!({
+                        "base_name": group.base_name,
+                        "pattern": group.pattern,
+                        "member_file_ids": member_file_ids,
+                        "present_count": group.present_count,
+                        "missing_parts": group.missing_parts,
+                        "missing_count": group.missing_count,
+                        "has_duplicates": group.has_duplicates,
+                        "unknown_completeness": group.unknown_completeness,
+                        "members": members,
+                    }),
+                );
+            }
+        }
+        out.push(row);
+    }
+    out
+}
+
 fn parse_cursor(raw: Option<&str>) -> Result<(u64, Option<(i64, i64)>), Response> {
     let Some(s) = raw.filter(|v| !v.is_empty()) else {
         return Ok((0, None));
@@ -896,6 +980,8 @@ enum QueryPayload {
         cursor: Option<String>,
         #[serde(default)]
         opens: Option<bool>,
+        #[serde(default)]
+        collapse_archives: bool,
     },
     Plain {
         #[serde(default)]
@@ -942,6 +1028,15 @@ impl QueryPayload {
             Self::Plain { .. } => None,
         }
     }
+
+    fn collapse_archives(&self) -> bool {
+        match self {
+            Self::WithInputs {
+                collapse_archives, ..
+            } => *collapse_archives,
+            Self::Plain { .. } => false,
+        }
+    }
 }
 
 fn summary_fields(summary: PopulationSummary) -> Value {
@@ -958,13 +1053,17 @@ fn summary_fields(summary: PopulationSummary) -> Value {
     })
 }
 
-fn browse_page(state: &AppState, req: FileBrowseRequest<'_>) -> Response {
+fn browse_page(state: &AppState, req: FileBrowseRequest<'_>, collapse_archives: bool) -> Response {
     match state.catalog.browse_files(req, AggregateWait::default()) {
         Ok(page) => {
             let mut body = summary_fields(page.summary);
             body["meta"] = json!(page.meta);
             body["next_cursor"] = json!(page.next_cursor);
-            body["items"] = page.items.iter().map(serialize_file_row).collect();
+            let mut items: Vec<Value> = page.items.iter().map(serialize_file_row).collect();
+            if collapse_archives {
+                items = collapse_archive_json_rows(items);
+            }
+            body["items"] = Value::Array(items);
             json_ok(body)
         }
         Err(err) => contract_err_response(err),
@@ -1073,10 +1172,11 @@ async fn query_handler(
         return auth_error_response(err);
     }
     let opens = payload.opens();
+    let collapse_archives = payload.collapse_archives();
     let request = payload.request();
     let ast = request.ast;
     if SqliteCatalog::browses_by_position(ast) {
-        return browse_page(&state, request);
+        return browse_page(&state, request, collapse_archives);
     }
     if SqliteCatalog::browses_sets_by_position(ast) {
         let listing = opens.map(|opens| list_jobs_api::sets(&request, opens));
@@ -1136,7 +1236,10 @@ async fn query_handler(
                     .into_iter()
                     .map(|(key, buckets)| json!({ "key": key, "buckets": buckets }))
                     .collect();
-                let items: Vec<Value> = page.items.iter().map(serialize_file_row).collect();
+                let mut items: Vec<Value> = page.items.iter().map(serialize_file_row).collect();
+                if collapse_archives {
+                    items = collapse_archive_json_rows(items);
+                }
                 json_ok(json!({
                     "meta": page.meta,
                     "total_distinct": page.total_distinct,
@@ -1201,6 +1304,77 @@ async fn create_selection_handler(
         })),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct SelectionFromQueryPayload {
+    action_kind: String,
+    query: QueryPayload,
+    #[serde(default)]
+    options: Option<GroupedOptions>,
+    #[serde(default)]
+    group: Vec<String>,
+    #[serde(default)]
+    expected_catalog_revision: Option<i64>,
+    #[serde(default)]
+    expected_policy_generation: Option<i64>,
+    #[serde(default)]
+    expected_alias_generation: Option<i64>,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+async fn create_selection_from_query_handler(
+    State(s): State<Arc<AppState>>,
+    Json(payload): Json<SelectionFromQueryPayload>,
+) -> ApiResult {
+    let label = payload.label.clone();
+    let job = move |s: &Arc<AppState>, work: &Work| -> Result<Value, ApiError> {
+        let req = FileBrowseRequest {
+            cursor: None,
+            ..payload.query.request()
+        };
+        let built = s.catalog.build_selection_manifest_from_query(
+            &payload.action_kind,
+            req,
+            payload.options.as_ref(),
+            &payload.group,
+            payload.expected_catalog_revision,
+            payload.expected_policy_generation,
+            payload.expected_alias_generation,
+            || work.is_stopped(),
+            |done, total| work.report(s, done, total),
+        )?;
+        Ok(json!({
+            "manifest_id": built.manifest_id.to_string(),
+            "digest_hex": built.digest_hex,
+            "total_files": built.total_files,
+            "known_bytes": built.known_bytes,
+            "unknown_size_count": built.unknown_size_count,
+            "meta": built.meta,
+            "alias_generation": built.alias_generation,
+        }))
+    };
+    work::run(&s, StatusCode::CREATED, Kind::BuildSelection, label, job).await
+}
+
+async fn selection_manifest_status_handler(
+    State(s): State<Arc<AppState>>,
+    Path(id): Path<ManifestId>,
+) -> ApiResult {
+    let status = s
+        .catalog
+        .manifest_status(id.get())?
+        .ok_or(ApiError::Missing("unknown selection manifest"))?;
+    Ok(json_ok(json!({
+        "manifest_id": id,
+        "state": status.state,
+        "action_kind": status.action_kind,
+        "catalog_revision": status.catalog_revision,
+        "policy_generation": status.policy_generation,
+        "total_files": status.total_files,
+        "progress_done": status.progress_done,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -1563,31 +1737,150 @@ async fn downloads_enqueue_handler(
             manifest_id,
             thread,
         } => {
-            let files = match state
-                .catalog
-                .list_selection_manifest_items(manifest_id.get())
-            {
-                Ok(files) => files,
+            if offline {
+                let files = match state
+                    .catalog
+                    .list_selection_manifest_items(manifest_id.get())
+                {
+                    Ok(files) => files,
+                    Err(err) => return contract_err_response(err),
+                };
+                if files.is_empty() {
+                    return json_error(
+                        StatusCode::NOT_FOUND,
+                        "manifest_not_found",
+                        "empty or unknown manifest",
+                    );
+                }
+                let requests: Vec<DownloadRequest> = files
+                    .into_iter()
+                    .map(|file_id| DownloadRequest {
+                        file_id,
+                        dest_rel_path: None,
+                        repair: false,
+                    })
+                    .collect();
+                return match with_destinations(&state, requests, thread.as_ref(), || true) {
+                    Ok(requests) if requests.iter().any(|request| request.repair) => json_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "repair is not available in offline mode",
+                    ),
+                    Ok(requests) => publish_offline_downloads(&state, requests)
+                        .await
+                        .unwrap_or_else(IntoResponse::into_response),
+                    Err(err) => err.into_response(),
+                };
+            }
+            // Stream large manifests in keyset batches inside the queued worker so >100k
+            // manifests never allocate a giant Vec synchronously on the HTTP thread.
+            let status = match state.catalog.manifest_status(manifest_id.get()) {
+                Ok(Some(status)) => status,
+                Ok(None) => {
+                    return json_error(
+                        StatusCode::NOT_FOUND,
+                        "manifest_not_found",
+                        "empty or unknown manifest",
+                    );
+                }
                 Err(err) => return contract_err_response(err),
             };
-            if files.is_empty() {
+            if status.state != "ready" {
+                return json_error(
+                    StatusCode::CONFLICT,
+                    "manifest_not_ready",
+                    "selection manifest is not ready yet",
+                );
+            }
+            if status.total_files == Some(0) {
                 return json_error(
                     StatusCode::NOT_FOUND,
                     "manifest_not_found",
                     "empty or unknown manifest",
                 );
             }
-            let requests = files.into_iter().map(|file_id| DownloadRequest {
-                file_id,
-                dest_rel_path: None,
-                repair: false,
-            });
-            (requests.collect(), thread)
+            let expected_total = status.total_files.map(|n| n.max(0) as u64);
+            let queue = move |s: &Arc<AppState>, work: &Work| -> Result<Value, ApiError> {
+                const BATCH: usize = 5_000;
+                let mut after = 0i64;
+                let mut done = 0u64;
+                let mut total_files = 0usize;
+                let mut missing_files = 0usize;
+                let mut jobs = Vec::new();
+                let mut already_downloaded = Vec::new();
+                let mut stopped = false;
+                let mut first_batch = true;
+                work.report(s, 0, expected_total);
+                loop {
+                    if work.is_stopped() {
+                        stopped = true;
+                        break;
+                    }
+                    let files = s.catalog.list_selection_manifest_items_after(
+                        manifest_id.get(),
+                        after,
+                        BATCH,
+                    )?;
+                    if files.is_empty() {
+                        if first_batch {
+                            return Err(ApiError::Missing("empty or unknown manifest"));
+                        }
+                        break;
+                    }
+                    first_batch = false;
+                    after = files.last().unwrap().get();
+                    total_files += files.len();
+                    let requests: Vec<DownloadRequest> = files
+                        .into_iter()
+                        .map(|file_id| DownloadRequest {
+                            file_id,
+                            dest_rel_path: None,
+                            repair: false,
+                        })
+                        .collect();
+                    let prepared =
+                        with_destinations(s, requests, thread.as_ref(), || !work.is_stopped())?;
+                    if work.is_stopped() {
+                        stopped = true;
+                        break;
+                    }
+                    let outcome = enqueue_downloads(s, prepared, 0, work)?;
+                    if let Some(arr) = outcome["jobs"].as_array() {
+                        jobs.extend(arr.iter().cloned());
+                    }
+                    if let Some(arr) = outcome["already_downloaded"].as_array() {
+                        already_downloaded.extend(arr.iter().cloned());
+                    }
+                    missing_files += outcome["missing_files"].as_u64().unwrap_or(0) as usize;
+                    done += total_files.saturating_sub(done as usize) as u64;
+                    work.report(s, done, expected_total.or(Some(done)));
+                    if outcome["stopped"] == true {
+                        stopped = true;
+                        break;
+                    }
+                }
+                Ok(json!({
+                    "jobs": jobs,
+                    "already_downloaded": already_downloaded,
+                    "missing_files": missing_files,
+                    "total_files": total_files,
+                    "stopped": stopped,
+                }))
+            };
+            return work::run(
+                &state,
+                StatusCode::CREATED,
+                Kind::QueueDownloads,
+                None,
+                queue,
+            )
+            .await
+            .unwrap_or_else(IntoResponse::into_response);
         }
     };
     let result = if offline {
         // Without a network they come from the cache, right away.
-        match with_destinations(&state, requests, thread, || true) {
+        match with_destinations(&state, requests, thread.as_ref(), || true) {
             Ok(requests) if requests.iter().any(|request| request.repair) => {
                 Err(invalid("repair is not available in offline mode").into())
             }
@@ -1598,7 +1891,7 @@ async fn downloads_enqueue_handler(
         let queue = move |s: &Arc<AppState>, work: &Work| {
             let total = requests.len() as u64;
             work.report(s, 0, Some(total));
-            let requests = with_destinations(s, requests, thread, || !work.is_stopped())?;
+            let requests = with_destinations(s, requests, thread.as_ref(), || !work.is_stopped())?;
             enqueue_downloads(s, requests, 0, work)
         };
         work::run(
@@ -1618,7 +1911,7 @@ async fn downloads_enqueue_handler(
 fn with_destinations(
     state: &AppState,
     mut requests: Vec<DownloadRequest>,
-    thread: Option<ThreadDownload>,
+    thread: Option<&ThreadDownload>,
     go_on: impl Fn() -> bool,
 ) -> Result<Vec<DownloadRequest>, ApiError> {
     let mut automatic = Vec::new();
@@ -3052,6 +3345,7 @@ async fn query_facets(
     Json(Opens {
         opens,
         request: req,
+        ..
     }): Json<Opens<FacetQueryRequest>>,
 ) -> ApiResult {
     off_the_runtime(move || {
@@ -3096,11 +3390,15 @@ async fn query_grouped(
     Json(req): Json<GroupedRequest>,
 ) -> ApiResult {
     let opens = req.query.opens();
+    let collapse_archives = req.query.collapse_archives();
     let request = req.query.request();
     let listing = opens.map(|opens| list_jobs_api::grouped(&request, &req.options, opens));
     Ok(json_ok(list_jobs_api::with_job(listing, || {
         let page = s.catalog.browse_grouped(request, &req.options)?;
-        let items: Vec<Value> = page.items.iter().map(serialize_file_row).collect();
+        let mut items: Vec<Value> = page.items.iter().map(serialize_file_row).collect();
+        if collapse_archives {
+            items = collapse_archive_json_rows(items);
+        }
         Ok(json!({
             "meta": page.meta,
             "items": items,
@@ -3136,6 +3434,7 @@ async fn thread_nodes(
     State(s): State<Arc<AppState>>,
     Json(Opens {
         opens,
+        collapse_archives,
         request: req,
     }): Json<Opens<ThreadNodesRequest>>,
 ) -> ApiResult {
@@ -3143,10 +3442,18 @@ async fn thread_nodes(
         .or_else(|| (req.path.len() == req.levels.len()).then_some(true))
         .map(|opens| list_jobs_api::threaded(&req, opens));
     Ok(json_ok(list_jobs_api::with_job(listing, || {
-        Ok(json!(
+        let mut body = json!(
             s.catalog
                 .browse_thread_nodes(&req, AggregateWait::default())?
-        ))
+        );
+        if collapse_archives
+            && body["kind"] == "files"
+            && let Some(files) = body.get_mut("files").and_then(Value::as_array_mut)
+        {
+            let owned = std::mem::take(files);
+            *files = collapse_archive_json_rows(owned);
+        }
+        Ok(body)
     })?))
 }
 
