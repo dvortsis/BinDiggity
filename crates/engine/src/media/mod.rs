@@ -464,7 +464,7 @@ impl MediaCoordinator {
             .unwrap()
             .purge(|(id, _)| ids.contains(&id));
         if let Some(store) = self.thumb_store() {
-            store.remove_files(ids);
+            store.revoke_files(ids);
         }
         if let Some(engine) = self.playback_engine() {
             engine.drop_unused_copies();
@@ -906,7 +906,7 @@ impl MediaCoordinator {
                     // A block that came meanwhile has already emptied the store. This runs even
                     // when nobody waits for the thumbnail any more.
                     if let Err(err) = metrics.check_access(&catalog, file_id) {
-                        store.remove_files([file_id]);
+                        store.revoke_files([file_id]);
                         return Err(err);
                     }
                 }

@@ -227,6 +227,7 @@ dependencies = [
  "blake3",
  "image",
  "libc",
+ "rusqlite",
  "serde",
  "serde_json",
  "tao",

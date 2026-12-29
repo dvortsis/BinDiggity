@@ -16,6 +16,8 @@ pub(crate) struct Directory {
     pub path: PathBuf,
     #[cfg(windows)]
     _parent: Option<Arc<Directory>>,
+    #[cfg(windows)]
+    pub(super) separate: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -46,6 +48,7 @@ impl Directory {
                 features: Features::ALL,
                 path: path.to_owned(),
                 _parent: None,
+                separate: false,
             })
         }
         #[cfg(unix)]
@@ -63,6 +66,22 @@ impl Directory {
         }
     }
 
+    #[cfg(windows)]
+    pub(super) fn checked_path(&self) -> Result<PathBuf, ContractError> {
+        self.file.metadata().map_err(unsafe_path)?;
+        if !self.separate {
+            return Ok(self.path.clone());
+        }
+        // Resolve both handles with volume GUIDs. Use the pinned GUID path for
+        // the operation itself so a subsequent drive-letter swap cannot redirect it.
+        let pinned = guid_path(&self.file)?;
+        let current = Self::open(&self.path)?;
+        if guid_path(&current.file)? != pinned {
+            return Err(unsafe_path("Managed directory changed drives"));
+        }
+        Ok(pinned)
+    }
+
     pub fn child(
         self: &std::sync::Arc<Self>,
         name: &str,
@@ -71,11 +90,13 @@ impl Directory {
         validate_leaf(name)?;
         #[cfg(windows)]
         {
-            let path = self.path.join(name);
+            let path = self.checked_path()?.join(name);
             if create {
                 allow_existing(super::windows_acl::create(&path))?;
             }
             let mut child = Self::open(&path)?;
+            child.path = self.path.join(name);
+            child.separate = self.separate;
             child.features = self.features;
             child._parent = Some(self.clone());
             Ok(Arc::new(child))
@@ -141,7 +162,7 @@ impl Directory {
                     opts.write(true).create(true);
                 }
             }
-            opts.open(self.path.join(name))
+            opts.open(self.checked_path()?.join(name))
         };
         #[cfg(unix)]
         let result = {
@@ -246,7 +267,10 @@ impl Directory {
         validate_leaf(temporary)?;
         validate_leaf(destination)?;
         #[cfg(windows)]
-        std::fs::rename(self.path.join(temporary), self.path.join(destination)).map_err(persist)?;
+        {
+            let path = self.checked_path()?;
+            std::fs::rename(path.join(temporary), path.join(destination)).map_err(persist)?;
+        }
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
@@ -271,7 +295,7 @@ impl Directory {
         validate_leaf(name)?;
         #[cfg(windows)]
         {
-            Ok(std::fs::remove_file(self.path.join(name)))
+            Ok(std::fs::remove_file(self.checked_path()?.join(name)))
         }
         #[cfg(unix)]
         {
@@ -318,4 +342,41 @@ fn check_type(file: &File, directory: bool) -> Result<(), ContractError> {
     } else {
         Err(unsafe_path("unexpected file type"))
     }
+}
+
+#[cfg(windows)]
+fn guid_path(file: &File) -> Result<PathBuf, ContractError> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_GUID};
+    let mut buffer = vec![0u16; 32768];
+    // SAFETY: file stays open and buffer holds the supplied number of UTF-16 units.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            VOLUME_NAME_GUID,
+        )
+    } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Err(unsafe_path(io::Error::last_os_error()));
+    }
+    Ok(std::ffi::OsString::from_wide(&buffer[..len]).into())
+}
+
+#[cfg(windows)]
+#[test]
+fn separate_directory_rejects_replaced_path() {
+    let base = crate::catalog::test_support::unique_temp_dir("replaced_path");
+    let other = base.join("replacement");
+    std::fs::create_dir_all(&other).unwrap();
+    let mut dir = Directory::open(&base).unwrap();
+    dir.separate = true;
+    dir.path = other.clone();
+    let dir = Arc::new(dir);
+    assert!(dir.child("folder", true).is_err());
+    assert!(dir.leaf("file", OpenMode::New).is_err());
+    assert_eq!(std::fs::read_dir(other).unwrap().count(), 0);
+    drop(dir);
+    let _ = std::fs::remove_dir_all(base);
 }

@@ -674,6 +674,53 @@ mod locations_tests {
         root.request_location(cat, role, Some(&pick), false, false)
             .unwrap();
     }
+    #[cfg(windows)]
+    #[test]
+    fn startup_watch_follows_both_separate_folders() {
+        let (base, mut root, cat) = setup();
+        let watch = root.drive_watch().unwrap();
+        assert_eq!(watch.folders.read().unwrap().len(), 1);
+        for role in [Role::Downloads, Role::Cache] {
+            request(&root, &cat, role, &base);
+        }
+        root.apply_locations(&cat).unwrap();
+        assert!(!watch.is_gone());
+        {
+            let folders = watch.folders.read().unwrap();
+            assert_eq!(folders.len(), 3);
+            assert!(Arc::ptr_eq(&folders[1], &root.layout.downloads.directory));
+            assert!(Arc::ptr_eq(&folders[2], &root.layout.cache.directory));
+        }
+        drop((watch, root, cat));
+        let _ = fs::remove_dir_all(base);
+    }
+    #[test]
+    fn startup_finishes_published_downloads_switch_after_commit_failure() {
+        let (base, mut root, cat) = setup();
+        request(&root, &cat, Role::Downloads, &base);
+        cat.lock().unwrap().conn.commit_hook(Some(|| true)).unwrap();
+        assert!(root.apply_locations(&cat).is_err());
+        drop((root, cat));
+        let mut root = Arc::new(PrivateRootManager::open(&base.join("data")).unwrap());
+        let cat = SqliteCatalog::open(&root.path().join("catalog")).unwrap();
+        assert!(root.downloads_is_separate());
+        assert!(root.check_downloads_identity(&cat).is_err());
+        root.apply_locations(&cat).unwrap();
+        root.check_downloads_identity(&cat).unwrap();
+        let config = fs::read_to_string(root.path().join("config/storage-locations.json")).unwrap();
+        assert!(!config.contains("downloads_switch"));
+        cat.lock()
+            .unwrap()
+            .conn
+            .execute(
+                "DELETE FROM settings WHERE key='storage_downloads_identity'",
+                [],
+            )
+            .unwrap();
+        assert!(root.apply_locations(&cat).is_err());
+        drop((root, cat));
+        let _ = fs::remove_dir_all(base);
+    }
     #[test]
     fn restore_refuses_a_snapshot_from_before_a_switch() {
         let (base, mut root, cat) = setup();

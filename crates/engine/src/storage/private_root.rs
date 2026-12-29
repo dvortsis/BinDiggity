@@ -30,6 +30,8 @@ pub struct PrivateRootManager {
     pub(super) directory: Arc<Directory>,
     pub(super) layout: super::locations::StorageLayout,
     pub(super) changes: std::sync::Mutex<()>,
+    #[cfg(windows)]
+    watch: super::DriveWatch,
     _lock: File,
     pub(super) runtime: Arc<Directory>,
     pub(super) credentials: std::sync::Mutex<()>,
@@ -165,6 +167,8 @@ impl PrivateRootManager {
             path,
             uuid,
             directory,
+            #[cfg(windows)]
+            watch: Default::default(),
             _lock: lock,
             runtime,
             credentials: Default::default(),
@@ -204,10 +208,22 @@ impl PrivateRootManager {
     /// Tells later whether the drive is still there.
     #[cfg(windows)]
     pub fn drive_watch(&self) -> std::io::Result<super::DriveWatch> {
-        Ok(super::DriveWatch {
-            folder: self.directory.file.try_clone()?,
-            path: self.path.clone(),
-        })
+        self.refresh_drive_watch().map_err(std::io::Error::other)?;
+        Ok(self.watch.clone())
+    }
+
+    // Both desktop entry points subscribe before apply_locations runs.
+    #[cfg(windows)]
+    pub(super) fn refresh_drive_watch(&self) -> Result<(), ContractError> {
+        let mut folders = vec![self.directory.clone()];
+        if self.downloads_is_separate() {
+            folders.push(self.layout.downloads.directory.clone());
+        }
+        if self.cache_is_separate() {
+            folders.push(self.layout.cache.directory.clone());
+        }
+        *self.watch.folders.write().map_err(persist)? = folders;
+        Ok(())
     }
 }
 

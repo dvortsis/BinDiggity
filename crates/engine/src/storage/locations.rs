@@ -60,11 +60,20 @@ struct Target {
     volume_serial: u64,
     accept_no_permissions: bool,
 }
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DownloadsSwitch {
+    previous: Option<String>,
+    target: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     version: u8,
     root_uuid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    downloads_switch: Option<DownloadsSwitch>,
     downloads: Option<Target>,
     cache: Option<Target>,
     #[serde(default)]
@@ -84,6 +93,7 @@ impl Config {
             read(dir.child("config", false)?.as_ref(), CONFIG)?.unwrap_or_else(|| Self {
                 version: 1,
                 root_uuid: id.into(),
+                downloads_switch: None,
                 downloads: None,
                 cache: None,
                 pending: Default::default(),
@@ -177,7 +187,11 @@ struct Probe {
 }
 impl Probe {
     fn matches(&self, guid: &str, serial: u64) -> bool {
-        self.volume_serial == serial || (!guid.is_empty() && self.volume_guid == guid)
+        if !self.volume_guid.is_empty() && !guid.is_empty() {
+            self.volume_guid.eq_ignore_ascii_case(guid)
+        } else {
+            self.volume_serial == serial
+        }
     }
     #[cfg(windows)]
     fn of(path: &Path) -> Result<Self> {
@@ -243,7 +257,8 @@ fn open_parent(path: &Path, accept: bool) -> Result<Arc<Directory>> {
     // Keep the chosen parent pinned for the lifetime of the managed child.
     #[cfg(windows)]
     let mut dir = {
-        let parent_handle = Directory::open(parent)?;
+        let mut parent_handle = Directory::open(parent)?;
+        parent_handle.separate = true;
         contained(path)?;
         Arc::new(parent_handle)
     };
@@ -364,7 +379,10 @@ impl Blocking {
 pub fn blocking(cat: &SqliteCatalog) -> Result<Blocking> {
     // Each aggregate sees the same SQLite snapshot. A partial and its operation
     // are one blocker, even when the user has cleared it from the queue.
-    cat.lock()?.conn.query_row(
+    blockers(&cat.lock()?.conn)
+}
+fn blockers(conn: &rusqlite::Connection) -> Result<Blocking> {
+    conn.query_row(
         "WITH saved AS (
             SELECT count(*), coalesce(sum(byte_size),0) FROM local_copies
             WHERE managed_rel_path GLOB 'downloads/*'
@@ -639,16 +657,7 @@ impl PrivateRootManager {
         }))
     }
     pub fn check_downloads_identity(&self, cat: &SqliteCatalog) -> Result<()> {
-        let recorded: Option<String> = cat
-            .lock()?
-            .conn
-            .query_row(
-                "SELECT effective_value_json FROM settings WHERE key='storage_downloads_identity'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(persist)?;
+        let recorded = recorded_identity(&cat.lock()?.conn)?;
         if recorded != identity(&self.layout.downloads)? {
             return Err(invalid(
                 "The restored catalog belongs to a different Downloads folder. Restore the matching catalog and storage-locations.json before starting BinDiggity.",
@@ -658,13 +667,22 @@ impl PrivateRootManager {
     }
     /// Requires unique ownership of the engine lock and no live workers.
     pub fn apply_locations(self: &mut Arc<Self>, cat: &SqliteCatalog) -> Result<()> {
-        self.check_downloads_identity(cat)?;
         if Arc::get_mut(self).is_none() {
             return Err(invalid(
                 "Storage changes require exclusive startup ownership",
             ));
         }
         let mut cfg = self.config()?;
+        // Only exclusive startup may finish a switch. Snapshot validation always
+        // uses the strict, read-only identity check.
+        if let Some(intent) = cfg.downloads_switch.take() {
+            if identity(&self.layout.downloads)? != intent.target {
+                return Err(invalid("Downloads switch target changed"));
+            }
+            finish_switch(cat, &intent, || Ok(()))?;
+            cfg.save(&self.directory)?;
+        }
+        self.check_downloads_identity(cat)?;
         for r in [Role::Downloads, Role::Cache] {
             let Some(target) = cfg.pending.remove(&r) else {
                 continue;
@@ -702,23 +720,15 @@ impl PrivateRootManager {
                     cfg.pending_error.remove(&r);
                     let this = Arc::get_mut(self).ok_or_else(|| invalid("Storage is in use"))?;
                     if r == Role::Downloads {
-                        let mut db = cat.lock()?;
-                        let tx = db.conn.transaction().map_err(persist)?;
-                        if let Some(id) = identity(&next)? {
-                            tx.execute(
-                                "INSERT OR REPLACE INTO settings(key,effective_value_json,updated_at_utc)
-                                 VALUES('storage_downloads_identity',?,unixepoch())",
-                                [id],
-                            ).map_err(persist)?;
-                        } else {
-                            tx.execute(
-                                "DELETE FROM settings WHERE key='storage_downloads_identity'",
-                                [],
-                            )
-                            .map_err(persist)?;
-                        }
+                        // Publish the target and recovery record in one atomic rename.
+                        let intent = DownloadsSwitch {
+                            previous: identity(&this.layout.downloads)?,
+                            target: identity(&next)?,
+                        };
+                        cfg.downloads_switch = Some(intent.clone());
+                        finish_switch(cat, &intent, || cfg.save(&this.directory))?;
+                        cfg.downloads_switch = None;
                         cfg.save(&this.directory)?;
-                        tx.commit().map_err(persist)?;
                         this.layout.downloads = next;
                     } else {
                         cfg.save(&this.directory)?;
@@ -727,6 +737,8 @@ impl PrivateRootManager {
                 }
             }
         }
+        #[cfg(windows)]
+        self.refresh_drive_watch()?;
         self.check_downloads_identity(cat)
     }
 }
@@ -735,4 +747,68 @@ fn identity(dir: &ManagedDirectory) -> Result<Option<String>> {
         .as_ref()
         .map(|t| serde_json::to_string(&t.marker).map_err(persist))
         .transpose()
+}
+
+fn recorded_identity(conn: &rusqlite::Connection) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT effective_value_json FROM settings WHERE key='storage_downloads_identity'",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(persist)
+}
+
+fn finish_switch(
+    cat: &SqliteCatalog,
+    intent: &DownloadsSwitch,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let mut db = cat.lock()?;
+    let tx = db
+        .conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(persist)?;
+    let recorded = recorded_identity(&tx)?;
+    if recorded == intent.target {
+        return publish();
+    }
+    if recorded != intent.previous {
+        return Err(invalid(
+            "Catalog does not match the interrupted Downloads switch",
+        ));
+    }
+    blockers(&tx)?.ensure_empty()?;
+    if let Some(id) = &intent.target {
+        tx.execute(
+            "INSERT OR REPLACE INTO settings(key,effective_value_json,updated_at_utc)
+                    VALUES('storage_downloads_identity',?,unixepoch())",
+            [id],
+        )
+        .map_err(persist)?;
+    } else {
+        tx.execute(
+            "DELETE FROM settings WHERE key='storage_downloads_identity'",
+            [],
+        )
+        .map_err(persist)?;
+    }
+    publish()?;
+    tx.commit().map_err(persist)
+}
+
+#[test]
+fn volume_guid_takes_precedence_over_serial() {
+    let mut p = Probe {
+        volume_guid: "A".into(),
+        volume_serial: 7,
+        file_system: String::new(),
+        has_permissions: true,
+    };
+    assert!(!p.matches("B", 7));
+    assert!(p.matches("A", 8));
+    assert!(p.matches("", 7));
+    p.volume_guid.clear();
+    assert!(p.matches("B", 7));
+    assert!(!p.matches("", 8));
 }

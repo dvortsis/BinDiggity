@@ -519,11 +519,20 @@ pub fn save_storage(args: Vec<OsString>) -> AppResult<()> {
     Ok(())
 }
 pub(crate) fn consume_storage(root: &PrivateRootManager, cat: &SqliteCatalog) -> AppResult<()> {
-    consume_file(root, cat, &installer_dir()?.join("pending-storage.json"))
+    if let Some(warning) = consume_file(root, cat, &installer_dir()?.join("pending-storage.json"))?
+    {
+        message(&warning, MB_ICONWARNING);
+    }
+    Ok(())
 }
-fn consume_file(root: &PrivateRootManager, cat: &SqliteCatalog, path: &Path) -> AppResult<()> {
+fn consume_file(
+    root: &PrivateRootManager,
+    cat: &SqliteCatalog,
+    path: &Path,
+) -> AppResult<Option<String>> {
+    let mut warning = None;
     if !path.try_exists()? {
-        return Ok(());
+        return Ok(None);
     }
     if !root
         .path()
@@ -572,10 +581,18 @@ fn consume_file(root: &PrivateRootManager, cat: &SqliteCatalog, path: &Path) -> 
             }
             choices.push(p);
         }
-        root.install_locations(cat, &choices)?;
+        match root.install_locations(cat, &choices) {
+            Ok(()) => {}
+            Err(e @ (ContractError::InvalidQuery(_) | ContractError::PrivateRootInvalid(_))) => {
+                warning = Some(format!(
+                    "Installer storage choices were rejected. Current folders are unchanged. {e} Review storage in Settings."
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
     fs::remove_file(path)?;
-    Ok(())
+    Ok(warning)
 }
 
 #[cfg(test)]
@@ -638,6 +655,40 @@ mod tests {
             false
         );
         drop((cat, root));
+        let _ = fs::remove_dir_all(base);
+    }
+    #[test]
+    fn rejected_installer_downloads_are_consumed_once() {
+        let base = temporary(&std::env::temp_dir());
+        let file = base.join("pending-storage.json");
+        let choice = InstallerStorage {
+            version: 1,
+            downloads: Some(base.clone()),
+            cache: None,
+        };
+        fs::write(&file, serde_json::to_vec(&choice).unwrap()).unwrap();
+        let data = base.join("data");
+        let catalog = data.join("catalog");
+        let mut root = std::sync::Arc::new(PrivateRootManager::open(&data).unwrap());
+        let cat = SqliteCatalog::open(&catalog).unwrap();
+        rusqlite::Connection::open(catalog.join("catalog.db")).unwrap().execute_batch(
+            "INSERT INTO files(file_id,content_type,completeness,availability,created_revision)
+             VALUES(1,'photos','structurally_complete','available',1);
+             INSERT INTO local_copies(file_id,managed_rel_path,blake3_hex,byte_size,state,verified_at_utc)
+             VALUES(1,'downloads/saved.jpg','abc',3,'finalized',0);"
+        ).unwrap();
+        let warning = consume_file(&root, &cat, &file).unwrap().unwrap();
+        assert!(warning.contains("1 saved downloads") && warning.contains("Settings"));
+        assert!(!file.exists());
+        root.apply_locations(&cat).unwrap();
+        assert!(!root.downloads_is_separate() && !root.cache_is_separate());
+        drop((root, cat));
+        let mut root = std::sync::Arc::new(PrivateRootManager::open(&data).unwrap());
+        let cat = SqliteCatalog::open(&catalog).unwrap();
+        assert!(consume_file(&root, &cat, &file).unwrap().is_none());
+        root.apply_locations(&cat).unwrap();
+        assert_eq!(root.downloads_path(), data.join("downloads"));
+        drop((root, cat));
         let _ = fs::remove_dir_all(base);
     }
     fn temporary(base: &Path) -> PathBuf {

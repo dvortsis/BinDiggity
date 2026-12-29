@@ -175,14 +175,7 @@ pub fn watch_drive(
 ) -> AppResult<Arc<bindiggity_engine::storage::DriveWatch>> {
     use std::time::Duration;
     let watch = Arc::new(root.drive_watch()?);
-    let text = format!(
-        "The drive with the data folder {} is gone. Mount or connect it again, then start \
-         BinDiggity.",
-        root.path()
-            .display()
-            .to_string()
-            .trim_start_matches(r"\\?\")
-    );
+    let text = "A drive used for data, Downloads or Cache is unavailable. Reconnect the original drive and restart BinDiggity.".to_owned();
     thread::spawn({
         let watch = watch.clone();
         move || {

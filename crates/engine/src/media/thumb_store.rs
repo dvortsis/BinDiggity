@@ -14,7 +14,7 @@ use std::sync::{
     Arc, Mutex, MutexGuard,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const FOLDER: &str = "thumbs";
 /// Raise this when the worker makes different pictures. Older ones are then removed.
@@ -87,6 +87,8 @@ fn parse(name: &str) -> Option<(Key, u64, bool)> {
 #[derive(Default)]
 struct Index {
     entries: BTreeMap<Key, Entry>,
+    /// A revoked entry remains inaccessible until unlink succeeds.
+    retries: BTreeMap<Key, (Instant, Duration)>,
     /// Longest unused first.
     order: BTreeMap<u64, Key>,
     next_turn: u64,
@@ -104,6 +106,7 @@ impl Index {
     }
 
     fn forget(&mut self, key: Key) {
+        self.retries.remove(&key);
         if let Some(old) = self.entries.remove(&key) {
             self.order.remove(&old.turn);
             self.bytes -= old.bytes;
@@ -154,6 +157,9 @@ impl ThumbStore {
             edge,
         };
         self.with_index(|index| {
+            if index.retries.contains_key(&key) {
+                return None;
+            }
             let mut entry = *index.entries.get(&key)?;
             let bytes = (entry.evidence == evidence)
                 .then(|| self.read(key, &entry))
@@ -199,15 +205,33 @@ impl ThumbStore {
         }
     }
 
-    pub fn remove_files(&self, file_ids: impl IntoIterator<Item = FileId>) {
+    pub fn revoke_files(&self, file_ids: impl IntoIterator<Item = FileId>) {
         let mut file_ids = file_ids.into_iter().peekable();
         if file_ids.peek().is_none() {
             return;
         }
         self.with_index(|index| {
-            let keys: Vec<_> = file_ids.flat_map(|id| index.of_file(id)).collect();
-            self.delete(index, &keys);
+            let keys: BTreeSet<_> = file_ids
+                .flat_map(|id| index.of_file(id))
+                .filter(|key| !index.retries.contains_key(key))
+                .collect();
+            self.revoke(index, &keys.into_iter().collect::<Vec<_>>());
         });
+    }
+
+    fn revoke(&self, index: &mut Index, keys: &[Key]) {
+        self.delete(index, keys);
+        for key in keys {
+            if index.entries.contains_key(key) {
+                let delay = index
+                    .retries
+                    .get(key)
+                    .map_or(Duration::from_secs(1), |(_, last)| {
+                        (*last * 2).min(Duration::from_secs(60))
+                    });
+                index.retries.insert(*key, (Instant::now() + delay, delay));
+            }
+        }
     }
 
     pub fn files(&self) -> BTreeSet<FileId> {
@@ -284,6 +308,15 @@ impl ThumbStore {
             self.make_room(&mut index, 0);
             index
         });
+        if !index.retries.is_empty() {
+            let now = Instant::now();
+            let due: Vec<_> = index
+                .retries
+                .iter()
+                .filter_map(|(&key, &(at, _))| (at <= now).then_some(key))
+                .collect();
+            self.revoke(index, &due);
+        }
         work(index)
     }
 
@@ -329,6 +362,9 @@ impl ThumbStore {
             })
             .and_then(|()| {
                 self.with_index(|index| {
+                    if index.retries.contains_key(&key) {
+                        return Err(persist("thumbnail revocation pending"));
+                    }
                     if let Some(old) = index.entries.get(&key)
                         && leaf(key, old) != name
                     {
@@ -355,6 +391,7 @@ impl ThumbStore {
         let keys: Vec<_> = index
             .order
             .values()
+            .filter(|key| !index.retries.contains_key(key))
             .take_while(|key| {
                 let entry = &index.entries[key];
                 let expired = now.duration_since(entry.used).unwrap_or_default() > MAX_UNUSED;
@@ -528,6 +565,47 @@ mod tests {
     }
 
     #[test]
+    fn revoked_thumbnail_retries_until_unlinked() {
+        let f = Fixture::new("thumbs_retry");
+        let store = f.store(1000);
+        let key = Key {
+            file_id: 1,
+            edge: 256,
+        };
+        store.put(FileId(1), 256, 9, &jpeg(40));
+        let path = f.root.cache_path().join("thumbs/01").join(&f.files()[0]);
+        // A directory at the leaf forces unlink to fail on both Windows and Unix.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        store.revoke_files([FileId(1)]);
+        let due = |seconds| {
+            let mut guard = store.index.lock().unwrap();
+            let retry = guard.as_mut().unwrap().retries.get_mut(&key).unwrap();
+            assert_eq!(retry.1, Duration::from_secs(seconds));
+            retry.0 = Instant::now();
+        };
+        due(1);
+        assert_eq!(store.usage(), (1, 40));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, jpeg(40)).unwrap();
+        assert!(store.get(FileId(1), 256, 9).is_none());
+        assert!(path.exists());
+        due(2);
+        assert_eq!(store.usage(), (0, 0));
+        assert!(!path.exists());
+        assert!(
+            store
+                .index
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .retries
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn thumbnails_survive_a_restart_and_leave_with_their_file() {
         let f = Fixture::new("thumbs_restart");
         let store = f.store(1000);
@@ -544,7 +622,7 @@ mod tests {
         assert_eq!(store.usage(), (3, 128));
         assert_eq!(store.get(FileId(1), 256, 9), Some(jpeg(40)));
         assert_eq!(store.get(FileId(1), 512, 9), Some(png));
-        store.remove_files([FileId(1), FileId(404)]);
+        store.revoke_files([FileId(1), FileId(404)]);
         assert_eq!(store.get(FileId(1), 256, 9), None);
         assert_eq!(store.usage(), (1, 50));
         assert_eq!(f.files(), ["257-256-0000000000000009-v1.jpg"]);
@@ -554,7 +632,7 @@ mod tests {
 
         // Files are removed even when nothing was read since the start.
         store.put(FileId(3), 256, 9, &jpeg(40));
-        f.store(1000).remove_files([FileId(3)]);
+        f.store(1000).revoke_files([FileId(3)]);
         assert!(f.files().is_empty());
     }
 

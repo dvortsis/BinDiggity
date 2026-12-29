@@ -155,7 +155,7 @@ fn link(
     #[cfg(windows)]
     {
         let handle = dest.file.try_clone().map_err(persist)?.into();
-        publish_anchored_to_dir_handle(&source.path, source_leaf, &handle, dest_leaf)
+        publish_anchored_to_dir_handle(&source.checked_path()?, source_leaf, &handle, dest_leaf)
     }
 }
 
@@ -174,7 +174,12 @@ fn move_new(
     #[cfg(windows)]
     {
         let handle = dest.file.try_clone().map_err(persist)?.into();
-        ntfs_hardlink::move_anchored_to_dir_handle(&source.path, source_leaf, &handle, dest_leaf)?;
+        ntfs_hardlink::move_anchored_to_dir_handle(
+            &source.checked_path()?,
+            source_leaf,
+            &handle,
+            dest_leaf,
+        )?;
     }
     source.sync()?;
     dest.sync()

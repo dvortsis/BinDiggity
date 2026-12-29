@@ -26,8 +26,9 @@ mod windows {
         fs::{File, OpenOptions},
         io,
         os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
-        path::{Component, Path, PathBuf, Prefix},
+        path::{Component, Path, Prefix},
         ptr::null_mut,
+        sync::{Arc, RwLock},
     };
     use windows_sys::Win32::Foundation::ERROR_NOT_READY;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -39,18 +40,23 @@ mod windows {
     const SUPPORTS_HARD_LINKS: u32 = 0x0040_0000;
     const DRIVE_REMOTE: u32 = 4;
 
-    /// Notices that the drive of the data folder was dismounted or unplugged.
+    /// Watches the data folder and all active managed folders across startup switches.
     ///
     /// Windows never repairs an open file whose drive went away, not even when the same drive
     /// comes back, so only a new start helps.
+    #[derive(Clone, Default)]
     pub struct DriveWatch {
-        pub(in crate::storage) folder: File,
-        pub(in crate::storage) path: PathBuf,
+        pub(in crate::storage) folders: Arc<RwLock<Vec<Arc<crate::storage::Directory>>>>,
     }
 
     impl DriveWatch {
         pub fn is_gone(&self) -> bool {
-            self.folder.metadata().is_err() || std::fs::symlink_metadata(&self.path).is_err()
+            self.folders.read().map_or(true, |folders| {
+                folders.iter().any(|folder| {
+                    folder.checked_path().is_err()
+                        || std::fs::symlink_metadata(&folder.path).is_err()
+                })
+            })
         }
     }
 
