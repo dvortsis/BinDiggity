@@ -64,6 +64,8 @@ struct Plan {
     rules: Vec<Rule>,
     selector: Option<MemberExpr>,
     path: Vec<(Grouping, Option<String>, Option<SetId>)>,
+    /// Persistent manual group aliases captured in the same snapshot transaction as `rules`.
+    aliases: Arc<crate::catalog::aliases::AliasMap>,
     /// Whether the request sees tags at all.
     tagged: bool,
     now: i64,
@@ -319,6 +321,7 @@ impl Plan {
             let sql = format!("{} ORDER BY 1", denied("logical_file"));
             all(db, &sql, [])?
         };
+        let aliases = Arc::new(crate::catalog::aliases::AliasMap::load(db)?);
         let hidden_members = pairs(
             db,
             &format!(
@@ -347,6 +350,7 @@ impl Plan {
             rules,
             selector: spec.selector.clone(),
             path: spec.path.clone(),
+            aliases,
             tagged: spec.mode != PopulationMode::QueryV1,
             now: spec.now,
             offset: spec.offset,
@@ -527,23 +531,77 @@ impl IndexedList<'_> {
             if view.at.is_empty() {
                 return Ok(view);
             }
+            let alias_key = key
+                .alias_key()
+                .filter(|ak| plan.aliases.has_aliases_for(ak));
             let coded = self.coded(&view, *key)?;
             let fits: Vec<bool> = match &coded.values {
                 Values::Texts(texts) if *key == Grouping::Attribute(AttributeKey::Sender) => {
-                    let wanted = value.as_deref().map(crate::catalog::senders::key);
+                    let wanted_canon = value.as_deref().map(|v| {
+                        let base = crate::catalog::senders::key(v);
+                        match alias_key {
+                            Some(ak) => plan.aliases.canonical(ak, &base).to_owned(),
+                            None => base,
+                        }
+                    });
                     (0..texts.count())
-                        .map(|i| Some(crate::catalog::senders::key(texts.text(i))) == wanted)
+                        .map(|i| {
+                            let base = crate::catalog::senders::key(texts.text(i));
+                            let canon = match alias_key {
+                                Some(ak) => plan.aliases.canonical(ak, &base),
+                                None => base.as_str(),
+                            };
+                            Some(canon) == wanted_canon.as_deref()
+                        })
                         .collect()
                 }
-                Values::Texts(texts) => (0..texts.count())
-                    .map(|place| Some(texts.text(place)) == value.as_deref())
-                    .collect(),
-                Values::Own(values) => (values.iter())
-                    .map(|own| Some(&**own) == value.as_deref())
-                    .collect(),
-                Values::Lists(lists) => (lists.iter())
-                    .map(|list| value.as_ref().is_some_and(|value| list.contains(value)))
-                    .collect(),
+                Values::Texts(texts) => {
+                    let wanted_canon = value.as_deref().map(|v| match alias_key {
+                        Some(ak) => plan.aliases.canonical(ak, v),
+                        None => v,
+                    });
+                    (0..texts.count())
+                        .map(|place| {
+                            let raw = texts.text(place);
+                            let canon = match alias_key {
+                                Some(ak) => plan.aliases.canonical(ak, raw),
+                                None => raw,
+                            };
+                            Some(canon) == wanted_canon
+                        })
+                        .collect()
+                }
+                Values::Own(values) => {
+                    let wanted_canon = value.as_deref().map(|v| match alias_key {
+                        Some(ak) => plan.aliases.canonical(ak, v),
+                        None => v,
+                    });
+                    (values.iter())
+                        .map(|own| {
+                            let canon = match alias_key {
+                                Some(ak) => plan.aliases.canonical(ak, own),
+                                None => &**own,
+                            };
+                            Some(canon) == wanted_canon
+                        })
+                        .collect()
+                }
+                Values::Lists(lists) => {
+                    let wanted_canon = value.as_deref().map(|v| match alias_key {
+                        Some(ak) => plan.aliases.canonical(ak, v),
+                        None => v,
+                    });
+                    (lists.iter())
+                        .map(|list| {
+                            wanted_canon.is_some_and(|wanted| {
+                                list.iter().any(|item| match alias_key {
+                                    Some(ak) => plan.aliases.canonical(ak, item) == wanted,
+                                    None => item == wanted,
+                                })
+                            })
+                        })
+                        .collect()
+                }
                 Values::Sets(sets) => (sets.iter())
                     .map(|sets| set.is_some_and(|set| sets.contains(&set.get())))
                     .collect(),
@@ -1058,6 +1116,9 @@ impl IndexedList<'_> {
             }
             let date = |row: usize| view.part.date.get(view.at[row] as usize);
             for (&key, found) in keys.iter().zip(&mut found) {
+                let alias_key = key
+                    .alias_key()
+                    .filter(|ak| self.plan.aliases.has_aliases_for(ak));
                 let coded = self.coded(view, key)?;
                 let newsgroups = key == Grouping::Attribute(AttributeKey::GroupName);
                 // The groups of each value in this block, found when the first file has it.
@@ -1072,17 +1133,41 @@ impl IndexedList<'_> {
                             Values::Texts(texts) => {
                                 let raw = texts.text(code as usize);
                                 let text = if key == Grouping::Attribute(AttributeKey::Sender) {
-                                    names.observe(raw)
+                                    let base = names.observe(raw);
+                                    match alias_key {
+                                        Some(ak) => self.plan.aliases.canonical(ak, base),
+                                        None => base,
+                                    }
                                 } else {
-                                    raw
+                                    match alias_key {
+                                        Some(ak) => self.plan.aliases.canonical(ak, raw),
+                                        None => raw,
+                                    }
                                 };
                                 vec![found.place(Some(text))]
                             }
-                            Values::Own(values) => vec![found.place(Some(&values[code as usize]))],
+                            Values::Own(values) => {
+                                let raw = &values[code as usize];
+                                let text = match alias_key {
+                                    Some(ak) => self.plan.aliases.canonical(ak, raw),
+                                    None => raw,
+                                };
+                                vec![found.place(Some(text))]
+                            }
                             Values::Lists(lists) => {
                                 let mut texts = lists[code as usize].clone();
                                 if newsgroups {
                                     texts = self.plan.newsgroups.keep(texts);
+                                }
+                                if let Some(ak) = alias_key {
+                                    for t in &mut texts {
+                                        let c = self.plan.aliases.canonical(ak, t);
+                                        if c != t.as_str() {
+                                            *t = c.to_owned();
+                                        }
+                                    }
+                                    texts.sort();
+                                    texts.dedup();
                                 }
                                 if texts.is_empty() {
                                     vec![found.place(None)]
@@ -1106,10 +1191,22 @@ impl IndexedList<'_> {
         })?;
         let mut buckets = Vec::new();
         for (&key, found) in keys.iter().zip(found) {
+            let alias_key = key
+                .alias_key()
+                .filter(|ak| self.plan.aliases.has_aliases_for(ak));
             let mut level = found.buckets(self.db, key, (self.plan.now, self.plan.offset))?;
             if key == Grouping::Attribute(AttributeKey::Sender) {
                 for bucket in &mut level {
-                    bucket.label = names.label(&bucket.label).to_owned();
+                    bucket.label = alias_key
+                        .and_then(|ak| self.plan.aliases.label(ak, &bucket.label))
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| names.label(&bucket.label).to_owned());
+                }
+            } else if let Some(ak) = alias_key {
+                for bucket in &mut level {
+                    if let Some(label) = self.plan.aliases.label(ak, &bucket.label) {
+                        bucket.label = label.to_owned();
+                    }
                 }
             }
             buckets.push(level);

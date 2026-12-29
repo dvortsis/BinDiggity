@@ -213,6 +213,7 @@ fn joins_singles(key: ThreadGroupKey) -> bool {
 struct Level {
     senders: HashMap<String, (String, Option<String>)>,
     key: ThreadGroupKey,
+    aliases: Arc<super::aliases::AliasMap>,
     /// By a digest of parent and value. Most values occur once, and those of a level that
     /// joins such groups are not worth holding.
     found: HashMap<[u8; 16], u32>,
@@ -220,9 +221,10 @@ struct Level {
 }
 
 impl Level {
-    fn new(key: ThreadGroupKey) -> Self {
+    fn new(key: ThreadGroupKey, aliases: Arc<super::aliases::AliasMap>) -> Self {
         Self {
             key,
+            aliases,
             senders: Default::default(),
             found: HashMap::new(),
             groups: Vec::new(),
@@ -242,7 +244,14 @@ impl Level {
         } else {
             None
         };
-        let value = sender.map(|(key, _)| key.as_str()).or(value);
+        let alias_key = Grouping::from(self.key)
+            .alias_key()
+            .filter(|ak| self.aliases.has_aliases_for(ak));
+        let raw_value = sender.map(|(key, _)| key.as_str()).or(value);
+        let value = match (alias_key, raw_value) {
+            (Some(ak), Some(v)) => Some(self.aliases.canonical(ak, v)),
+            _ => raw_value,
+        };
         let mut hash = blake3::Hasher::new();
         hash.update(&parent.to_le_bytes());
         match set {
@@ -263,14 +272,23 @@ impl Level {
             });
             groups.len() as u32 - 1
         });
-        // Indexed lists call place once per distinct code and parent. Capture
-        // all aliases here, before the per-file tally or singleton folding.
-        if let Some((key, label)) = sender {
+        // Explicit alias display label wins over inferred variant labels.
+        if let (Some(ak), Some(canon)) = (alias_key, value)
+            && let Some(explicit) = self.aliases.label(ak, canon)
+        {
+            groups[index as usize].value = Some(explicit.into());
+        } else if let Some((key, label)) = sender {
             // Choose only among names seen under this parent.
+            let canon = match alias_key {
+                Some(ak) => self.aliases.canonical(ak, key),
+                None => key.as_str(),
+            };
             let value = &mut groups[index as usize].value;
             match (value.as_deref(), label.as_deref()) {
-                (None, name) => *value = Some(name.unwrap_or(key).into()),
-                (Some(old), Some(name)) if old == key || name < old => *value = Some(name.into()),
+                (None, name) => *value = Some(name.unwrap_or(canon).into()),
+                (Some(old), Some(name)) if old == key || old == canon || name < old => {
+                    *value = Some(name.into())
+                }
                 _ => {}
             }
         }
@@ -448,8 +466,12 @@ fn build_all(
     if let Some((_, descending, nulls_first)) = number_order(sort)
         && let Some(list) = spec.listed(db, index)?
     {
+        let aliases = Arc::new(super::aliases::AliasMap::load(db)?);
         let by = sort.first().map(|key| key.field);
-        let mut found: Vec<Level> = levels.iter().map(|l| Level::new(l.key)).collect();
+        let mut found: Vec<Level> = levels
+            .iter()
+            .map(|l| Level::new(l.key, Arc::clone(&aliases)))
+            .collect();
         let mut files: Vec<Row> = Vec::new();
         let keys: Vec<Grouping> = levels.iter().map(|l| l.key.into()).collect();
         let in_sets = levels
@@ -533,7 +555,11 @@ fn build(
     let newsgroups = (levels.iter().any(|l| l.key == ThreadGroupKey::GroupName))
         .then(|| pop.newsgroups.read(db))
         .transpose()?;
-    let mut found: Vec<Level> = levels.iter().map(|l| Level::new(l.key)).collect();
+    let aliases = Arc::new(super::aliases::AliasMap::load(db)?);
+    let mut found: Vec<Level> = levels
+        .iter()
+        .map(|l| Level::new(l.key, Arc::clone(&aliases)))
+        .collect();
     let mut files: Vec<Row> = Vec::new();
     let mut stmt = db.prepare(&sql).map_err(persistence)?;
     let mut rows = stmt
@@ -882,18 +908,21 @@ impl SqliteCatalog {
         look: bool,
     ) -> Result<(PopulationSpec, QueryPublicationMeta, Option<Found>), ContractError> {
         check(options)?;
-        let (mut spec, size, meta) = {
+        let (mut spec, size, meta, alias_gen) = {
             let reader = self.checkout_reader()?;
-            self.browse_spec(&reader, req)?
+            let (spec, size, meta) = self.browse_spec(&reader, req)?;
+            let alias_gen = super::aliases::read_alias_generation(&reader)?;
+            (spec, size, meta, alias_gen)
         };
         limit(&mut spec, options);
-        let detail = format!("{:?}|{:?}", options.levels, req.ast.sort_keys);
+        let detail = format!("{:?}|{:?}|a={alias_gen}", options.levels, req.ast.sort_keys);
         let key = spec.key("grouped-list", &detail, meta.policy_generation);
         let (owned, levels, sort) = (
             spec.clone(),
             options.levels.clone(),
             req.ast.sort_keys.clone(),
         );
+        let generation = meta.policy_generation;
         for key in &sort {
             // Rejects what cannot be sorted by before the work begins.
             let _ = group_scalar(key.field);
@@ -911,8 +940,16 @@ impl SqliteCatalog {
         let found = self
             .aggregates
             .get(key, rank, meta.clone(), wait, move |db| {
+                let current = publication(db).map_err(persistence)?;
+                if current.policy_generation != generation
+                    || super::aliases::read_alias_generation(db)? != alias_gen
+                {
+                    return Err(ContractError::StaleRevision);
+                }
+                let mut fresh_spec = owned.clone();
+                fresh_spec.rules = crate::policies::inline_rules(db)?;
                 let sizer = Sizer::hurried(db, &sizes)?;
-                build_all(db, &index, &owned, &levels, &sort, sizer)
+                build_all(db, &index, &fresh_spec, &levels, &sort, sizer)
             })?;
         let found = match found {
             Some(found) => Some(Found {

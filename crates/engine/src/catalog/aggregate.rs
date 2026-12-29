@@ -807,35 +807,17 @@ fn note(asker: Option<&Asker>, job: u64) {
 }
 
 /// Whether the work has to end now. A job that lets another one go first waits here.
-fn goes_on(shared: &Shared, key: &Key, cancel: &Cancel) -> bool {
+fn goes_on(_shared: &Shared, _key: &Key, cancel: &Cancel) -> bool {
     if cancel.is_set() {
         return false;
     }
     if !cancel.pause.load(Ordering::Relaxed) {
         return true;
     }
-    let since = Instant::now();
-    let mut state = shared.lock();
-    state.place(key, false, JobState::Paused);
-    shared.changed.notify_all();
-    loop {
-        if cancel.is_set() {
-            return false;
-        }
-        if !state.closed && state.may_begin(key) {
-            state.place(key, true, JobState::Running);
-            return true;
-        }
-        if since.elapsed() > PAUSED_AT_MOST || state.paused_before(key) >= MOST_PAUSED {
-            cancel.again.store(true, Ordering::Relaxed);
-            return false;
-        }
-        state = shared
-            .changed
-            .wait_timeout(state, Duration::from_millis(50))
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
-    }
+    // Interrupt the active SQLite query so `run()` drops its read transaction and
+    // releases any WAL pin immediately before waiting in `JobState::Paused`.
+    cancel.again.store(true, Ordering::Relaxed);
+    false
 }
 
 fn run<T: Held + Send + Sync + 'static>(
@@ -895,7 +877,11 @@ fn run<T: Held + Send + Sync + 'static>(
             progress.expect(files);
         }
         let value = progress.during(|| compute(&tx))?;
-        Ok((value, meta, started.elapsed()))
+        // L9: if compute restarted its transaction (e.g. while waiting for the file
+        // index to catch up), capture the actual final publication metadata so the
+        // returned result never wears a stale snapshot stamp.
+        let final_meta = publication(&tx).unwrap_or(meta);
+        Ok((value, final_meta, started.elapsed()))
     };
     let result = loop {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&attempt));
@@ -905,10 +891,42 @@ fn run<T: Held + Send + Sync + 'static>(
         if !cancel.again.load(Ordering::Relaxed) {
             break result;
         }
+        let paused = cancel.pause.load(Ordering::Relaxed);
         let mut state = shared.lock();
-        state.place(&key, false, JobState::Waiting);
+        state.place(
+            &key,
+            false,
+            if paused {
+                JobState::Paused
+            } else {
+                JobState::Waiting
+            },
+        );
         if let Some(work) = state.running.get_mut(&key) {
             work.connected = false;
+        }
+        shared.changed.notify_all();
+        if paused {
+            // Wait with NO open SQLite connection or transaction so WAL checkpoints
+            // are never pinned while this job is paused.
+            let since = Instant::now();
+            while !cancel.is_final() && cancel.pause.load(Ordering::Relaxed) {
+                if !state.closed && state.may_begin(&key) {
+                    cancel.pause.store(false, Ordering::Relaxed);
+                    break;
+                }
+                if since.elapsed() > PAUSED_AT_MOST || state.paused_before(&key) >= MOST_PAUSED {
+                    cancel.pause.store(false, Ordering::Relaxed);
+                    state.place(&key, false, JobState::Waiting);
+                    shared.changed.notify_all();
+                    break;
+                }
+                state = shared
+                    .changed
+                    .wait_timeout(state, Duration::from_millis(50))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
         }
         drop(state);
         shared.changed.notify_all();

@@ -20,6 +20,7 @@
 mod build;
 mod columns;
 mod list;
+mod mask;
 mod part;
 #[cfg(test)]
 mod tests;

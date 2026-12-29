@@ -735,7 +735,7 @@ fn a_catalog_of_the_version_before_keeps_its_lists() {
     let cat = SqliteCatalog::open(&dir).unwrap();
     assert_eq!(
         count(&cat, "SELECT max(version) FROM schema_migrations"),
-        25
+        26
     );
     let files = count(&fx.catalog, "SELECT count(*) FROM files");
     assert_eq!(count(&cat, "SELECT count(*) FROM files"), files);
@@ -974,5 +974,127 @@ fn sender_branches_and_filters_agree_across_existing_spellings() {
         .find(|b| b.value.as_deref() == Some("alice@example.com"))
         .unwrap();
     assert_eq!(alice_bucket.count, 7);
+    fx.cleanup();
+}
+
+#[test]
+fn manual_group_aliases_match_sql_without_double_counting_crossposts() {
+    use crate::catalog::{
+        AggregateWait,
+        threaded::{
+            ThreadGroupKey, ThreadLevelSpec, ThreadNodesRequest, ThreadPathSegment, ThreadSortBy,
+        },
+    };
+    let (fx, groups, _) = catalog(20);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        &format!(
+            "UPDATE files SET content_type=CASE WHEN file_id IN (1, 2) THEN 'photos' ELSE 'videos' END,
+                known_bytes=file_id*100, post_date_utc=1700000000+file_id,
+                normalized_sender=CASE file_id WHEN 1 THEN 'Alice <alice@example.com>' ELSE 'Bob <bob@example.com>' END;
+             DELETE FROM file_groups;
+             INSERT INTO file_groups(group_id, kind, file_id, post_date_utc) VALUES
+                ({g1}, 0, 1, 1700000001),
+                ({g1}, 0, 2, 1700000002),
+                ({g2}, 0, 2, 1700000002);
+             INSERT OR IGNORE INTO senders(normalized_sender) SELECT normalized_sender FROM files;",
+            g1 = groups[0].get(),
+            g2 = groups[1].get(),
+        ),
+    );
+    let g1_name: String = cat
+        .with_reader(|db| {
+            db.query_row(
+                "SELECT group_name FROM newsgroups WHERE group_id=?1",
+                [groups[0].get()],
+                |r| r.get(0),
+            )
+            .map_err(|e| ContractError::Persistence(e.to_string()))
+        })
+        .unwrap();
+    let g2_name: String = cat
+        .with_reader(|db| {
+            db.query_row(
+                "SELECT group_name FROM newsgroups WHERE group_id=?1",
+                [groups[1].get()],
+                |r| r.get(0),
+            )
+            .map_err(|e| ContractError::Persistence(e.to_string()))
+        })
+        .unwrap();
+    store_all(cat);
+
+    // Combine both senders and both crossposted newsgroups.
+    cat.combine_groups(
+        "sender",
+        &["alice@example.com".into(), "bob@example.com".into()],
+        Some("alice@example.com"),
+        Some("Alice & Bob"),
+    )
+    .unwrap();
+    cat.combine_groups(
+        "group_name",
+        &[g1_name.clone(), g2_name],
+        Some(&g1_name),
+        Some("All Alias Groups"),
+    )
+    .unwrap();
+
+    let req = |key| ThreadNodesRequest {
+        scope: QueryScope::FollowedGroups,
+        content_type: Some(ContentType::Photos),
+        member_selector: None,
+        search_phrase: None,
+        max_crosspost_groups: None,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 1_700_000_100,
+        timezone_offset_secs: 0,
+        levels: vec![ThreadLevelSpec {
+            key,
+            sort_by: ThreadSortBy::Count,
+            direction: SortDirection::Desc,
+        }],
+        path: vec![],
+        within: vec![],
+        leaf_sort_keys: vec![],
+        cursor: None,
+        page_size: Some(50),
+    };
+
+    // Sender combine: 1 branch with 2 unique files (300 bytes).
+    let sender_idx = cat
+        .query_thread_nodes(&req(ThreadGroupKey::Sender), &[])
+        .unwrap();
+    assert_eq!(sender_idx.branches.len(), 1);
+    assert_eq!(sender_idx.branches[0].file_count, 2);
+    assert_eq!(sender_idx.branches[0].label, "Alice & Bob");
+
+    // Crossposted group combine: 1 branch with 2 unique files (NOT 3!).
+    let group_idx = cat
+        .query_thread_nodes(&req(ThreadGroupKey::GroupName), &[])
+        .unwrap();
+    assert_eq!(group_idx.branches.len(), 1);
+    assert_eq!(group_idx.branches[0].file_count, 2);
+    assert_eq!(group_idx.branches[0].label, "All Alias Groups");
+
+    // Drill-down inside combined sender must return BOTH alice and bob's files via reverse expansion.
+    let mut drill = req(ThreadGroupKey::Sender);
+    drill.path.push(ThreadPathSegment {
+        key: ThreadGroupKey::Sender,
+        value: Some("alice@example.com".into()),
+        set_id: None,
+    });
+    let drilled = cat
+        .browse_thread_nodes(&drill, AggregateWait::default())
+        .unwrap();
+    assert_eq!(drilled.files.len(), 2);
+
+    // Confirm browse_thread_nodes on GroupName also skips the sum shortcut and reports 2.
+    let group_browse = cat
+        .browse_thread_nodes(&req(ThreadGroupKey::GroupName), AggregateWait::default())
+        .unwrap();
+    assert_eq!(group_browse.branches.len(), 1);
+    assert_eq!(group_browse.branches[0].file_count, 2);
     fx.cleanup();
 }

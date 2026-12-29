@@ -1,4 +1,5 @@
 mod aggregate;
+pub mod aliases;
 mod asker;
 mod auto_grouping;
 mod browse;
@@ -15,6 +16,7 @@ mod crawl_coverage;
 mod crawl_ingest;
 pub mod directory;
 mod directory_list;
+pub mod exact_tally;
 pub mod facets;
 mod file_index;
 mod grouped;
@@ -51,6 +53,7 @@ pub mod published_cut;
 mod read;
 mod rejoin;
 mod repository;
+pub mod resources;
 mod retention;
 pub(crate) mod senders;
 mod set_browse;
@@ -90,8 +93,8 @@ pub(crate) use rejoin::REJOIN_KEY;
 pub use rejoin::{RejoinLimit, RejoinStep};
 pub use repository::{
     CATALOG_BUSY, CheckpointMetrics, CrawlCandidate, DedicatedReader, FileSegmentRef, LocalCopyRow,
-    NewsgroupRow, PooledReader, ProviderDeleteOutcome, ProviderEndpointInput, ProviderEndpointRow,
-    SelectionStats, SqliteCatalog, Write,
+    ManifestStatus, NewsgroupRow, PooledReader, ProviderDeleteOutcome, ProviderEndpointInput,
+    ProviderEndpointRow, SelectionStats, SqliteCatalog, Write,
 };
 pub(crate) use repository::{
     allocate_file_id, file_id_floor, list_nzb_newsgroup, preserve_file_id_floor,

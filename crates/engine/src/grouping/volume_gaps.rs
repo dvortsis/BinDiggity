@@ -2,6 +2,34 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Parsed multi-volume archive part info for one filename.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedVolumePart<'a> {
+    pub base_name: &'a str,
+    pub pattern: &'static str,
+    /// `None` for legacy unnumbered `.rar` starter paired with `.rNN` volumes.
+    pub part_number: Option<u32>,
+}
+
+/// One collapsed multi-volume archive group calling out missing parts and duplicates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollapsedArchive {
+    pub base_name: String,
+    pub pattern: String,
+    /// Index of the representative file in the caller's input slice.
+    pub representative_index: usize,
+    /// Indices of all physical files collapsed into this archive (in input order).
+    pub member_indices: Vec<usize>,
+    pub present_count: usize,
+    pub has_duplicates: bool,
+    pub first_part: Option<u32>,
+    pub last_part: Option<u32>,
+    pub missing_parts: Vec<u32>,
+    pub missing_count: usize,
+    /// True when the span exceeds 2,000 positions or completeness cannot be proved.
+    pub unknown_completeness: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeGap {
     pub base_name: String,
@@ -38,6 +66,113 @@ fn volume(name: &str) -> Option<(&str, &'static str, u32)> {
     } else {
         None
     }
+}
+
+/// Parses a filename as a multi-volume archive part (including legacy `.rar` starters).
+pub fn parse_volume_part<'a>(name: &'a str, lower: &'a str) -> Option<ParsedVolumePart<'a>> {
+    if let Some((base, pattern, part)) = volume(lower)
+        && !base.is_empty()
+    {
+        return Some(ParsedVolumePart {
+            base_name: &name[..base.len()],
+            pattern,
+            part_number: Some(part),
+        });
+    }
+    if let Some((base, suffix)) = lower.rsplit_once('.')
+        && suffix == "rar"
+        && !base.is_empty()
+        && !base.contains(".part")
+    {
+        return Some(ParsedVolumePart {
+            base_name: &name[..base.len()],
+            pattern: "rar_r",
+            part_number: None,
+        });
+    }
+    None
+}
+
+/// Collapses multi-volume archive parts within one release context (e.g. sender + set).
+/// Input items are `(release_context_key, filename)`. Only groups with at least 2 physical
+/// files sharing `(release_context_key, base_lower, pattern)` are collapsed. Complete
+/// sequences AND incomplete sequences are collapsed, with missing observed-range parts
+/// and duplicate ordinals explicitly flagged.
+pub fn collapse_archive_parts(items: &[(&str, &str)]) -> Vec<CollapsedArchive> {
+    struct Acc<'a> {
+        base_name: &'a str,
+        pattern: &'static str,
+        indices: Vec<usize>,
+        present: BTreeSet<u32>,
+        numbered_seen: usize,
+        has_legacy_starter: bool,
+    }
+    let mut groups: BTreeMap<(&str, String, &'static str), Acc<'_>> = BTreeMap::new();
+    let lowers: Vec<String> = items
+        .iter()
+        .map(|(_, name)| name.to_ascii_lowercase())
+        .collect();
+    for (idx, ((ctx, name), lower)) in items.iter().zip(&lowers).enumerate() {
+        let Some(parsed) = parse_volume_part(name, lower) else {
+            continue;
+        };
+        let key = (*ctx, parsed.base_name.to_ascii_lowercase(), parsed.pattern);
+        let acc = groups.entry(key).or_insert_with(|| Acc {
+            base_name: parsed.base_name,
+            pattern: parsed.pattern,
+            indices: Vec::new(),
+            present: BTreeSet::new(),
+            numbered_seen: 0,
+            has_legacy_starter: false,
+        });
+        acc.indices.push(idx);
+        match parsed.part_number {
+            Some(n) => {
+                acc.numbered_seen += 1;
+                acc.present.insert(n);
+            }
+            None => acc.has_legacy_starter = true,
+        }
+    }
+    let mut out = Vec::new();
+    for acc in groups.into_values() {
+        // Require at least 2 physical files AND at least 1 numbered volume so unrelated
+        // single `.rar` files are never falsely merged.
+        if acc.indices.len() < 2 || acc.present.is_empty() {
+            continue;
+        }
+        let has_duplicates = acc.numbered_seen > acc.present.len();
+        let start = if acc.pattern == "rar_r" { 0 } else { 1 };
+        let last = *acc.present.last().unwrap_or(&start);
+        let span = last.saturating_sub(start);
+        let unknown_completeness = span > 2000
+            || (acc.pattern == "rar_r" && !acc.has_legacy_starter && acc.present.len() == 1);
+        let (missing_parts, missing_count) = if span <= 2000 {
+            let missing_count = (span as usize + 1).saturating_sub(acc.present.len());
+            let missing_parts = (start..=last)
+                .filter(|n| !acc.present.contains(n))
+                .take(20)
+                .collect();
+            (missing_parts, missing_count)
+        } else {
+            (Vec::new(), 0)
+        };
+        out.push(CollapsedArchive {
+            base_name: acc.base_name.to_owned(),
+            pattern: acc.pattern.to_owned(),
+            representative_index: acc.indices[0],
+            member_indices: acc.indices,
+            present_count: acc.present.len() + usize::from(acc.has_legacy_starter),
+            has_duplicates,
+            first_part: acc.present.first().copied(),
+            last_part: acc.present.last().copied(),
+            missing_parts,
+            missing_count,
+            unknown_completeness,
+        });
+    }
+    out.sort_by_key(|a| a.representative_index);
+    out
 }
 
 /// Require two different numbered volumes. A legacy .rar is an unnumbered
@@ -180,5 +315,51 @@ mod tests {
         assert_eq!(report.gaps.len(), 10);
         assert_eq!(report.gaps[0].missing_count, 1999);
         assert_eq!(report.gaps[0].missing_parts, (2..=21).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn collapse_archive_parts_handles_complete_gaps_duplicates_and_contexts() {
+        let items = [
+            // Complete .partNN.rar sequence in ctx A
+            ("ctxA", "Show.part01.rar"),
+            ("ctxA", "Show.part02.rar"),
+            // Incomplete sequence in ctx B (same basename must NOT merge with ctx A!)
+            ("ctxB", "Show.part01.rar"),
+            ("ctxB", "Show.part03.rar"),
+            ("ctxB", "Show.part03.rar"), // duplicate ordinal
+            // Unrelated single .rar must not collapse
+            ("ctxA", "Solo.rar"),
+            // Legacy .rar + .r00 + .r02 (missing .r01)
+            ("ctxC", "Film.rar"),
+            ("ctxC", "Film.r00"),
+            ("ctxC", "Film.r02"),
+            // Span > 2000 -> unknown_completeness
+            ("ctxD", "Huge.001"),
+            ("ctxD", "Huge.2500"),
+        ];
+        let collapsed = collapse_archive_parts(&items);
+        assert_eq!(collapsed.len(), 4);
+
+        assert_eq!(collapsed[0].base_name, "Show");
+        assert_eq!(collapsed[0].member_indices, vec![0, 1]);
+        assert_eq!(collapsed[0].missing_count, 0);
+        assert!(!collapsed[0].has_duplicates);
+        assert!(!collapsed[0].unknown_completeness);
+
+        assert_eq!(collapsed[1].member_indices, vec![2, 3, 4]);
+        assert_eq!(collapsed[1].present_count, 2);
+        assert_eq!(collapsed[1].missing_parts, vec![2]);
+        assert_eq!(collapsed[1].missing_count, 1);
+        assert!(collapsed[1].has_duplicates);
+
+        assert_eq!(collapsed[2].base_name, "Film");
+        assert_eq!(collapsed[2].member_indices, vec![6, 7, 8]);
+        assert_eq!(collapsed[2].present_count, 3);
+        assert_eq!(collapsed[2].missing_parts, vec![1]);
+        assert_eq!(collapsed[2].missing_count, 1);
+
+        assert_eq!(collapsed[3].base_name, "Huge");
+        assert_eq!(collapsed[3].member_indices, vec![9, 10]);
+        assert!(collapsed[3].unknown_completeness);
     }
 }

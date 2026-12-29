@@ -1069,7 +1069,7 @@ fn a_list_that_takes_long_shows_its_newest_files_first() {
 
 #[test]
 fn sender_names_and_alias_totals_stay_with_their_parent() {
-    let mut level = Level::new(ThreadGroupKey::Sender);
+    let mut level = Level::new(ThreadGroupKey::Sender, Arc::default());
     for (parent, raw) in [
         (0, "alice@example.com"),
         (1, "Alice <ALICE@EXAMPLE.COM>"),

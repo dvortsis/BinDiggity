@@ -1690,7 +1690,7 @@ mod tests {
         let (receipt, rel_path) = create_tier_b_backup(&root, &catalog).unwrap();
         assert_eq!(receipt.tier, "tier_b");
         assert_eq!(receipt.rel_path, rel_path);
-        assert_eq!(receipt.schema_version, 25);
+        assert_eq!(receipt.schema_version, 26);
         assert!(rel_path.starts_with("catalog-tier-b-") && rel_path.ends_with(".sqlite"));
 
         let backups = root.path().join("backups");
@@ -2086,7 +2086,7 @@ mod tests {
 
         let value: serde_json::Value = serde_json::from_str(&bundle_json).unwrap();
         assert_eq!(value["format_version"], 1);
-        assert_eq!(value["schema_version"], 25);
+        assert_eq!(value["schema_version"], 26);
         let endpoint = &value["provider_endpoints"][0];
         assert_eq!(endpoint["host"], "127.0.0.1");
         let mut keys: Vec<_> = endpoint.as_object().unwrap().keys().cloned().collect();

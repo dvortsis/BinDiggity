@@ -567,12 +567,15 @@ impl ScopeSize {
     /// scope, because a threaded path may name another newsgroup of a cross-posted file.
     pub fn of(db: &Connection, spec: &PopulationSpec) -> Result<Option<Self>, ContractError> {
         if let Some(name) = spec.lead_group() {
-            let id = db
-                .prepare_cached("SELECT group_id FROM newsgroups WHERE group_name=?1")
-                .and_then(|mut q| q.query_map([name], |r| r.get(0))?.next().transpose())
-                .map_err(persistence)?;
-            if let Some(id) = id {
-                return Self::read(db, &QueryScope::Group(GroupId(id)), spec.content_type);
+            let aliases = super::aliases::AliasMap::load(db)?;
+            if !aliases.has_aliases_for("group_name") {
+                let id = db
+                    .prepare_cached("SELECT group_id FROM newsgroups WHERE group_name=?1")
+                    .and_then(|mut q| q.query_map([name], |r| r.get(0))?.next().transpose())
+                    .map_err(persistence)?;
+                if let Some(id) = id {
+                    return Self::read(db, &QueryScope::Group(GroupId(id)), spec.content_type);
+                }
             }
         }
         Self::read(db, &spec.scope, spec.content_type)
@@ -754,19 +757,43 @@ impl PopulationSpec {
         if matches!(self.scope, QueryScope::Set(_)) {
             return Ok(None);
         }
+        let aliases = super::aliases::AliasMap::load(db)?;
         for (key, value, set) in &self.path {
             let found = match (key, value, set) {
                 (Grouping::Attribute(AttributeKey::Sender), Some(sender), _) => {
-                    self.few_of_senders(db, &super::senders::variants(db, sender)?, most)?
+                    // L11: expand full reverse alias class BEFORE candidate lookup so combined
+                    // sender members are never excluded prior to canonical tallying.
+                    let base = super::senders::key(sender);
+                    let mut all_variants = Vec::new();
+                    for member in aliases.equivalence_class("sender", &base) {
+                        all_variants.extend(super::senders::variants(db, &member)?);
+                    }
+                    all_variants.sort();
+                    all_variants.dedup();
+                    self.few_of_senders(db, &all_variants, most)?
                 }
                 (Grouping::Attribute(AttributeKey::Extension), Some(ext), _) => {
+                    let class = aliases.equivalence_class("extension", ext);
                     match self.content_type {
-                        Some(ty) if ty != ContentType::Unidentified => some_ids(
+                        Some(ty) if ty != ContentType::Unidentified && class.len() == 1 => some_ids(
                             db,
                             "SELECT file_id FROM files INDEXED BY idx_files_browse_ext
                              WHERE content_type=?1 AND content_type<>'unidentified' AND extension=?3 LIMIT ?2",
-                            vec![super::content_type_name(ty).to_owned().into(),ext.clone().into()],most)?,
-                        _=>None,
+                            vec![super::content_type_name(ty).to_owned().into(), class[0].clone().into()],
+                            most,
+                        )?,
+                        Some(ty) if ty != ContentType::Unidentified => {
+                            let exts_json = serde_json::to_string(&class).map_err(persistence)?;
+                            some_ids(
+                                db,
+                                "SELECT file_id FROM files INDEXED BY idx_files_browse_ext
+                                 WHERE content_type=?1 AND content_type<>'unidentified'
+                                   AND extension IN (SELECT value FROM json_each(?3)) LIMIT ?2",
+                                vec![super::content_type_name(ty).to_owned().into(), exts_json.into()],
+                                most,
+                            )?
+                        }
+                        _ => None,
                     }
                 }
                 (Grouping::ReleaseSet, _, Some(set)) => some_ids(
@@ -899,18 +926,34 @@ impl PopulationSpec {
 
     /// The population, read in the way that costs least.
     pub fn cheapest(&self, db: &Connection) -> Result<(Population, String), ContractError> {
+        let aliases = super::aliases::AliasMap::load(db)?;
         if let Some(files) = self.few(db)? {
-            return self.among(&files);
+            let (mut pop, source) = self.build_with_aliases(Drive::Ids, Some(&aliases))?;
+            pop.args[0] = Value::Text(serde_json::to_string(&files).map_err(persistence)?);
+            return Ok((pop, source));
         }
-        self.build(match ScopeSize::of(db, self)? {
+        let drive = match ScopeSize::of(db, self)? {
             Some(size) => size.drive(db, self.search_phrase.as_deref())?,
             None => Drive::Files,
-        })
+        };
+        self.build_with_aliases(drive, Some(&aliases))
     }
 
     /// Those of these files that belong to the population.
     pub fn among(&self, files: &[i64]) -> Result<(Population, String), ContractError> {
         let (mut pop, source) = self.build(Drive::Ids)?;
+        pop.args[0] = Value::Text(serde_json::to_string(files).map_err(persistence)?);
+        Ok((pop, source))
+    }
+
+    /// Those of these files that belong to the population, respecting persistent group aliases.
+    pub fn among_with_aliases(
+        &self,
+        db: &Connection,
+        files: &[i64],
+    ) -> Result<(Population, String), ContractError> {
+        let aliases = super::aliases::AliasMap::load(db)?;
+        let (mut pop, source) = self.build_with_aliases(Drive::Ids, Some(&aliases))?;
         pop.args[0] = Value::Text(serde_json::to_string(files).map_err(persistence)?);
         Ok((pop, source))
     }
@@ -991,7 +1034,7 @@ impl PopulationSpec {
     /// Those files of a sample that belong to this population, which must be a part of the one
     /// that the sample is from.
     pub fn sample_within(&self, db: &Connection, all: &Sample) -> Result<Sample, ContractError> {
-        let (pop, source) = self.among(&all.files)?;
+        let (pop, source) = self.among_with_aliases(db, &all.files)?;
         let sql = format!("{} SELECT f.file_id FROM {source} f", pop.sql);
         let inside: std::collections::HashSet<i64> = db
             .prepare(&sql)
@@ -1007,6 +1050,14 @@ impl PopulationSpec {
 
     /// The population and the name of its final relation.
     pub fn build(&self, drive: Drive) -> Result<(Population, String), ContractError> {
+        self.build_with_aliases(drive, None)
+    }
+
+    pub fn build_with_aliases(
+        &self,
+        drive: Drive,
+        aliases: Option<&super::aliases::AliasMap>,
+    ) -> Result<(Population, String), ContractError> {
         let inputs = QueryInputs {
             lead_group: self.lead_group(),
             search_phrase: self.search_phrase.as_deref(),
@@ -1027,7 +1078,12 @@ impl PopulationSpec {
         pop.newsgroups = Newsgroups::of(&self.scope, self.selector.as_ref(), &self.path);
         let mut source = String::from("matching");
         for (index, (key, value, set)) in self.path.iter().enumerate() {
-            source = pop.narrow(&source, index, *key, value.clone(), *set);
+            source = match aliases {
+                Some(aliases) => {
+                    pop.narrow_with_aliases(&source, index, *key, value.clone(), *set, aliases)
+                }
+                None => pop.narrow(&source, index, *key, value.clone(), *set),
+            };
         }
         Ok((pop, source))
     }
@@ -1148,7 +1204,7 @@ impl PopulationSpec {
             // The index tells which files these are, and a few are soon put in any order.
             match list.up_to(SMALL as usize)? {
                 Some(files) => {
-                    let source = self.among(&files)?;
+                    let source = self.among_with_aliases(db, &files)?;
                     self.sorted(db, source, sort, after, skip, limit).map(Some)
                 }
                 None => Ok(None),
@@ -1166,7 +1222,7 @@ impl PopulationSpec {
             {
                 return Ok(page);
             }
-            let source = self.among(&files)?;
+            let source = self.among_with_aliases(db, &files)?;
             return self.sorted(db, source, sort, after, skip, limit);
         }
         let drive = if size.files <= small {
@@ -1197,7 +1253,15 @@ impl PopulationSpec {
         } else {
             size.drive(db, None)?
         };
-        self.sorted(db, self.build(drive)?, sort, after, skip, limit)
+        let aliases = super::aliases::AliasMap::load(db)?;
+        self.sorted(
+            db,
+            self.build_with_aliases(drive, Some(&aliases))?,
+            sort,
+            after,
+            skip,
+            limit,
+        )
     }
 
     /// What the search found and, if asked for, what the wanted senders posted, for

@@ -422,7 +422,12 @@ impl SqliteCatalog {
             let before = before.as_ref().and_then(|b| b.1.as_ref());
             let sample = spec.sample(db, before.or(seen.as_ref()))?;
             let sizer = Sizer::brief(db, &self.posted_sizes);
-            let list = branches(db, spec.among(&sample.files)?, level, sizer)?;
+            let list = branches(
+                db,
+                spec.among_with_aliases(db, &sample.files)?,
+                level,
+                sizer,
+            )?;
             Ok(Arc::new((list, Some(sample))))
         })?;
         self.aggregates.keep_look(*key, look.clone());
@@ -431,8 +436,16 @@ impl SqliteCatalog {
 }
 
 /// Identifies the branches of a level.
-fn branches_key(spec: &PopulationSpec, level: &ThreadLevelSpec, policy_generation: i64) -> Key {
-    let detail = format!("{:?}{:?}{:?}", level.key, level.sort_by, level.direction);
+fn branches_key(
+    spec: &PopulationSpec,
+    level: &ThreadLevelSpec,
+    policy_generation: i64,
+    alias_generation: i64,
+) -> Key {
+    let detail = format!(
+        "{:?}{:?}{:?}|a={alias_generation}",
+        level.key, level.sort_by, level.direction
+    );
     spec.key("branches", &detail, policy_generation)
 }
 
@@ -775,7 +788,7 @@ fn leaf_page(
             return Err(persistence("threaded file cursor did not advance"));
         }
     }
-    let (mut pop, source) = spec.among(&page.ids)?;
+    let (mut pop, source) = spec.among_with_aliases(db, &page.ids)?;
     let mut files = leaves(db, &mut pop, &source, req, None)?;
     let rank: std::collections::HashMap<_, _> = page
         .ids
@@ -863,6 +876,7 @@ impl SqliteCatalog {
         let reader = self.checkout_reader()?;
         let tx = reader.unchecked_transaction().map_err(persistence)?;
         let meta = publication(&tx).map_err(persistence)?;
+        let alias_gen = super::aliases::read_alias_generation(&tx)?;
         let spec = req.spec(&crate::policies::inline_rules(&tx)?);
         let size = ScopeSize::of(&tx, &spec)?;
         let required_size = || {
@@ -877,7 +891,7 @@ impl SqliteCatalog {
                 let level = &req.levels[path.len()];
                 let mut around = spec.clone();
                 around.path.pop();
-                let key = branches_key(&around, level, meta.policy_generation);
+                let key = branches_key(&around, level, meta.policy_generation, alias_gen);
                 self.aggregates.look::<BranchLook>(&key)
             }
             _ => None,
@@ -1011,7 +1025,7 @@ impl SqliteCatalog {
         tx.commit().map_err(persistence)?;
         drop(reader);
         let size = required_size()?;
-        let key = branches_key(&spec, level, meta.policy_generation);
+        let key = branches_key(&spec, level, meta.policy_generation, alias_gen);
         let cursor = req
             .cursor
             .as_deref()
@@ -1023,7 +1037,11 @@ impl SqliteCatalog {
                 || self.thread_revisions_allow(c.revision, meta.catalog_revision)
         };
         // The newsgroups are known at once. Of everything else the newest files come first.
-        let counted = level.key == ThreadGroupKey::GroupName && spec.whole_scope();
+        // L11: Never use the per-newsgroup sum shortcut when group_name aliases exist,
+        // because crossposted files combined into one alias would be double-counted.
+        let group_aliases_active = self.alias_map()?.has_aliases_for("group_name");
+        let counted =
+            level.key == ThreadGroupKey::GroupName && spec.whole_scope() && !group_aliases_active;
         let found = match &cursor {
             Some(c) if c.policy != meta.policy_generation || c.revision > meta.catalog_revision => {
                 return Err(ContractError::StaleRevision);
@@ -1044,6 +1062,7 @@ impl SqliteCatalog {
                 let level = level.clone();
                 let (owned, sizes) = (spec.clone(), Arc::clone(&self.posted_sizes));
                 let index = Arc::clone(&self.file_index);
+                let generation = meta.policy_generation;
                 let wait = self.aggregates.patience(&key, index.patience(wait));
                 let mut asker = Asker::current();
                 if counted {
@@ -1052,8 +1071,25 @@ impl SqliteCatalog {
                 }
                 Asker::during(asker, || {
                     (self.aggregates).get(key, rank, meta.clone(), wait, move |db| {
+                        // L9: resolve authoritative rules inside the computation snapshot
+                        // and reject stale policy or alias generations before scanning or publishing.
+                        let current = publication(db).map_err(persistence)?;
+                        if current.policy_generation != generation
+                            || super::aliases::read_alias_generation(db)? != alias_gen
+                        {
+                            return Err(ContractError::StaleRevision);
+                        }
+                        let mut fresh_spec = owned.clone();
+                        fresh_spec.rules = crate::policies::inline_rules(db)?;
                         let sizer = Sizer::hurried(db, &sizes)?;
-                        all_branches(db, &index, &owned, &level, sizer)
+                        let res = all_branches(db, &index, &fresh_spec, &level, sizer)?;
+                        let after = publication(db).map_err(persistence)?;
+                        if after.policy_generation != generation
+                            || super::aliases::read_alias_generation(db)? != alias_gen
+                        {
+                            return Err(ContractError::StaleRevision);
+                        }
+                        Ok(res)
                     })
                 })?
             }

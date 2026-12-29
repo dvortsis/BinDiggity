@@ -67,6 +67,17 @@ fn integrity_conflict(file_id: FileId, stored: &str, found: &str) -> ContractErr
     ))
 }
 
+/// Metadata for a selection manifest including chunked staging progress.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestStatus {
+    pub state: String,
+    pub action_kind: String,
+    pub catalog_revision: i64,
+    pub policy_generation: i64,
+    pub total_files: Option<i64>,
+    pub progress_done: i64,
+}
+
 pub struct SqliteCatalog {
     /// Dropped before the writer, whose close copies the log and removes it.
     pub(super) checkpoints: Checkpoints,
@@ -90,6 +101,10 @@ pub struct SqliteCatalog {
     pub(super) file_index: Arc<super::file_index::FileIndex>,
     pub(super) post_counts_asked: super::post_counts::Asked,
     pub(super) directory: super::directory_list::DirectoryCache,
+    pub opt_flags: Arc<super::resources::OptFlags>,
+    pub memory_budget: Arc<super::resources::MemoryBudget>,
+    pub scratch: Arc<super::resources::ScratchSpace>,
+    pub telemetry: Arc<super::resources::ScanTelemetry>,
     /// Held while something writes a second copy of the whole catalog.
     copying: Mutex<()>,
     /// `WRITABLE`, `COMPACTING` or `CLOSED`.
@@ -898,6 +913,10 @@ impl SqliteCatalog {
             file_index: Default::default(),
             post_counts_asked: Default::default(),
             directory: Default::default(),
+            opt_flags: Arc::default(),
+            memory_budget: Arc::default(),
+            scratch: Arc::new(super::resources::ScratchSpace::new(catalog_dir)),
+            telemetry: Arc::default(),
             config,
         };
         catalog.aggregates.set_switch(switch);
@@ -974,7 +993,7 @@ impl SqliteCatalog {
             )
             .map_err(persistence)?
         };
-        let migrations: [(i64, &str, &str); 23] = [
+        let migrations: [(i64, &str, &str); 24] = [
             (
                 1,
                 "0001_init",
@@ -1090,8 +1109,13 @@ impl SqliteCatalog {
                 "0025_content_checks",
                 include_str!("../../../../migrations/0025_content_checks.sql"),
             ),
+            (
+                26,
+                "0026_scale_aliases_and_manifests",
+                include_str!("../../../../migrations/0026_scale_aliases_and_manifests.sql"),
+            ),
         ];
-        const MAX_SCHEMA_VERSION: i64 = 25;
+        const MAX_SCHEMA_VERSION: i64 = 26;
         /// The last migration that rewrites large tables. Later ones need almost no space or time.
         const LAST_LARGE_MIGRATION: i64 = 14;
         if current_version > MAX_SCHEMA_VERSION {
@@ -1834,6 +1858,208 @@ impl SqliteCatalog {
             );
         }
         Ok(out)
+    }
+
+    /// Keyset-paginated reader for chunked/large selection manifests (avoids whole-Vec loads, L18).
+    /// Only reads manifests in `'ready'` state unless `allow_building` is explicitly true.
+    pub fn list_selection_manifest_items_after(
+        &self,
+        manifest_id: i64,
+        after_file_id: i64,
+        limit: usize,
+    ) -> Result<Vec<FileId>, ContractError> {
+        let handle = self.checkout_reader()?;
+        let state: Option<String> = handle
+            .query_row(
+                "SELECT state FROM selection_manifests WHERE manifest_id=?1",
+                [manifest_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(persistence)?;
+        if state.as_deref() != Some("ready") {
+            return Err(ContractError::StaleRevision);
+        }
+        let mut stmt = handle
+            .prepare_cached(
+                "SELECT file_id FROM selection_manifest_items
+                 WHERE manifest_id=?1 AND file_id>?2
+                 ORDER BY file_id LIMIT ?3",
+            )
+            .map_err(persistence)?;
+        let rows = stmt
+            .query_map(params![manifest_id, after_file_id, limit as i64], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map_err(persistence)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(
+                FileId::new(row.map_err(persistence)?)
+                    .ok_or_else(|| persistence("invalid file_id in manifest"))?,
+            );
+        }
+        Ok(out)
+    }
+
+    /// Creates a durable staging manifest in `'building'` state (invisible to consumers
+    /// until `finalize_staging_manifest` commits atomically).
+    pub fn begin_staging_manifest(
+        &self,
+        action_kind: &str,
+        expected_catalog_revision: i64,
+        expected_policy_generation: i64,
+    ) -> Result<i64, ContractError> {
+        if action_kind.is_empty() {
+            return Err(ContractError::InvalidQuery("empty action_kind".into()));
+        }
+        let mut handle = self.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        tx.execute(
+            "INSERT INTO selection_manifests(digest_hex,action_kind,catalog_revision,policy_generation,created_at_utc,state,total_files,progress_done)
+             VALUES('',?1,?2,?3,unixepoch(),'building',NULL,0)",
+            params![action_kind, expected_catalog_revision, expected_policy_generation],
+        )
+        .map_err(persistence)?;
+        let id = tx.last_insert_rowid();
+        tx.commit().map_err(persistence)?;
+        Ok(id)
+    }
+
+    /// Appends one bounded batch of eligible, deduplicated file IDs to a `'building'` manifest.
+    /// Returns the number of newly inserted IDs.
+    pub fn append_manifest_batch(
+        &self,
+        manifest_id: i64,
+        batch: &[i64],
+    ) -> Result<usize, ContractError> {
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        let mut handle = self.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let state: Option<String> = tx
+            .query_row(
+                "SELECT state FROM selection_manifests WHERE manifest_id=?1",
+                [manifest_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(persistence)?;
+        if state.as_deref() != Some("building") {
+            return Err(ContractError::StaleRevision);
+        }
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO selection_manifest_items(manifest_id,file_id) VALUES(?1,?2)",
+                )
+                .map_err(persistence)?;
+            for &id in batch {
+                inserted += stmt
+                    .execute(params![manifest_id, id])
+                    .map_err(persistence)?;
+            }
+        }
+        tx.execute(
+            "UPDATE selection_manifests SET progress_done = progress_done + ?2 WHERE manifest_id=?1",
+            params![manifest_id, inserted as i64],
+        )
+        .map_err(persistence)?;
+        tx.commit().map_err(persistence)?;
+        Ok(inserted)
+    }
+
+    /// Atomically marks a `'building'` staging manifest `'ready'` with its deterministic digest.
+    pub fn finalize_staging_manifest(
+        &self,
+        manifest_id: i64,
+        digest_hex: &str,
+        total_files: i64,
+    ) -> Result<QueryPublicationMeta, ContractError> {
+        let mut handle = self.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let changed = tx
+            .execute(
+                "UPDATE selection_manifests
+                 SET state='ready', digest_hex=?2, total_files=?3, progress_done=?3
+                 WHERE manifest_id=?1 AND state='building'",
+                params![manifest_id, digest_hex, total_files],
+            )
+            .map_err(persistence)?;
+        if changed != 1 {
+            return Err(ContractError::StaleRevision);
+        }
+        let meta = publication(&tx).map_err(persistence)?;
+        tx.commit().map_err(persistence)?;
+        Ok(meta)
+    }
+
+    /// Marks an incomplete staging manifest `'cancelled'` or `'failed'` and removes its rows.
+    pub fn abort_staging_manifest(
+        &self,
+        manifest_id: i64,
+        state: &str,
+    ) -> Result<(), ContractError> {
+        let final_state = match state {
+            "cancelled" | "failed" => state,
+            _ => "cancelled",
+        };
+        let mut handle = self.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+        let updated = tx
+            .execute(
+                "UPDATE selection_manifests SET state=?2 WHERE manifest_id=?1 AND state='building'",
+                params![manifest_id, final_state],
+            )
+            .map_err(persistence)?;
+        if updated == 1 {
+            tx.execute(
+                "DELETE FROM selection_manifest_items WHERE manifest_id=?1",
+                [manifest_id],
+            )
+            .map_err(persistence)?;
+        }
+        tx.commit().map_err(persistence)?;
+        Ok(())
+    }
+
+    /// Returns metadata for a manifest (including `'building'` state for polling).
+    pub fn manifest_status(
+        &self,
+        manifest_id: i64,
+    ) -> Result<Option<ManifestStatus>, ContractError> {
+        self.checkout_reader()?
+            .query_row(
+                "SELECT state, action_kind, catalog_revision, policy_generation, total_files, progress_done
+                 FROM selection_manifests WHERE manifest_id=?1",
+                [manifest_id],
+                |r| {
+                    Ok(ManifestStatus {
+                        state: r.get(0)?,
+                        action_kind: r.get(1)?,
+                        catalog_revision: r.get(2)?,
+                        policy_generation: r.get(3)?,
+                        total_files: r.get(4)?,
+                        progress_done: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(persistence)
     }
 
     pub fn upsert_set_with_members(

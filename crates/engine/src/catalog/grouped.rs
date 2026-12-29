@@ -235,6 +235,24 @@ impl Bucket {
 type Bounds = (Option<i64>, Option<i64>);
 
 impl Grouping {
+    pub fn alias_key(self) -> Option<&'static str> {
+        match self {
+            Self::Attribute(AttributeKey::GroupName) => Some("group_name"),
+            Self::Attribute(AttributeKey::ContentType) => Some("content_type"),
+            Self::Attribute(AttributeKey::Extension) => Some("extension"),
+            Self::Attribute(AttributeKey::Sender) => Some("sender"),
+            Self::Attribute(AttributeKey::SetTag) => Some("set_tag"),
+            Self::Attribute(AttributeKey::AspectRatioMilli) => Some("aspect_ratio"),
+            Self::Attribute(AttributeKey::VideoCodec) => Some("video_codec"),
+            Self::Attribute(AttributeKey::AudioCodec) => Some("audio_codec"),
+            Self::SubjectPattern => Some("subject_pattern"),
+            Self::SubjectStart => Some("subject_start"),
+            Self::FilePattern => Some("file_pattern"),
+            Self::SetNumber => Some("set_number"),
+            _ => None,
+        }
+    }
+
     pub fn field(self) -> Option<AttributeKey> {
         match self {
             Self::Attribute(field) => Some(field),
@@ -557,6 +575,55 @@ impl Population {
         next
     }
 
+    /// Alias-aware narrowing for grouping views and branch expansion (L11).
+    pub fn narrow_with_aliases(
+        &mut self,
+        source: &str,
+        index: usize,
+        key: Grouping,
+        value: Option<String>,
+        set_id: Option<SetId>,
+        aliases: &super::aliases::AliasMap,
+    ) -> String {
+        let Some((alias_key, val)) = key
+            .alias_key()
+            .zip(value.as_deref())
+            .filter(|(ak, _)| aliases.has_aliases_for(ak))
+        else {
+            return self.narrow(source, index, key, value, set_id);
+        };
+        let normalized = if alias_key == "sender" {
+            super::senders::key(val)
+        } else {
+            val.to_owned()
+        };
+        let class = aliases.equivalence_class(alias_key, &normalized);
+        if class.len() <= 1 {
+            return self.narrow(source, index, key, value, set_id);
+        }
+        let placeholders: Vec<String> = class.into_iter().map(|m| self.bind(m)).collect();
+        let in_list = placeholders.join(",");
+        let test = match key {
+            Grouping::Attribute(AttributeKey::Sender) => {
+                let expr = self.key_expression(key);
+                format!("sender_key({expr}) IN ({in_list})")
+            }
+            Grouping::Attribute(AttributeKey::GroupName | AttributeKey::SetTag) => {
+                let list = self.key_expression(key);
+                format!("EXISTS (SELECT 1 FROM json_each({list}) j WHERE j.value IN ({in_list}))")
+            }
+            _ => {
+                let expr = self.key_expression(key);
+                format!("({expr}) IN ({in_list})")
+            }
+        };
+        let next = format!("level_{index}");
+        self.sql.push_str(&format!(
+            ", {next} AS (SELECT f.* FROM {source} f WHERE {test})"
+        ));
+        next
+    }
+
     /// Count the files of `source` and bucket them by every key in one scan. Without a sizer,
     /// files whose own size is not known count as unknown.
     pub fn tally(
@@ -586,6 +653,7 @@ impl Population {
         let newsgroups = (keys.contains(&group_name))
             .then(|| self.newsgroups.read(db))
             .transpose()?;
+        let aliases = super::aliases::AliasMap::load(db)?;
         // Release sets are keyed by ID; every other grouping by its text.
         type Identity = (Option<i64>, Option<Box<str>>);
         let mut names = super::senders::Names::default();
@@ -604,6 +672,7 @@ impl Population {
             };
             let add = |tally: &mut Tally| tally.add(bytes, posted, date);
             for (index, (key, tally)) in keys.iter().zip(&mut tallies).enumerate() {
+                let alias_key = key.alias_key().filter(|ak| aliases.has_aliases_for(ak));
                 let value = row
                     .get_ref(index + 3)
                     .and_then(|v| Ok(v.as_str_or_null()?))
@@ -627,6 +696,16 @@ impl Population {
                         {
                             values = newsgroups.keep(values);
                         }
+                        if let Some(ak) = alias_key {
+                            for v in &mut values {
+                                let c = aliases.canonical(ak, v);
+                                if c != v.as_str() {
+                                    *v = c.to_owned();
+                                }
+                            }
+                            values.sort();
+                            values.dedup();
+                        }
                         if values.is_empty() {
                             add(tally.entry((None, None)).or_default());
                         }
@@ -634,10 +713,23 @@ impl Population {
                             add(tally.entry((None, Some(value.into()))).or_default());
                         }
                     }
-                    Grouping::Attribute(AttributeKey::Sender) => add(tally
-                        .entry((None, value.map(|raw| names.observe(raw).into())))
-                        .or_default()),
-                    _ => add(tally.entry((None, value.map(Into::into))).or_default()),
+                    Grouping::Attribute(AttributeKey::Sender) => {
+                        let mapped = value.map(|raw| {
+                            let base = names.observe(raw);
+                            match alias_key {
+                                Some(ak) => aliases.canonical(ak, base),
+                                None => base,
+                            }
+                        });
+                        add(tally.entry((None, mapped.map(Into::into))).or_default())
+                    }
+                    _ => {
+                        let mapped = value.map(|v| match alias_key {
+                            Some(ak) => aliases.canonical(ak, v),
+                            None => v,
+                        });
+                        add(tally.entry((None, mapped.map(Into::into))).or_default())
+                    }
                 }
                 if tally.len() > MAX_DISTINCT {
                     tally.retain(|_, t| t.files > 1);
@@ -650,13 +742,21 @@ impl Population {
             .iter()
             .zip(tallies)
             .map(|(&key, tally)| {
+                let alias_key = key.alias_key().filter(|ak| aliases.has_aliases_for(ak));
                 tally
                     .into_iter()
                     .map(|((set, value), tally)| {
                         let clock = (self.now, self.offset);
                         let mut bucket = Bucket::new(key, value.map(Into::into), set, tally, clock);
                         if key == Grouping::Attribute(AttributeKey::Sender) {
-                            bucket.label = names.label(&bucket.label).to_owned();
+                            bucket.label = alias_key
+                                .and_then(|ak| aliases.label(ak, &bucket.label))
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| names.label(&bucket.label).to_owned());
+                        } else if let Some(ak) = alias_key
+                            && let Some(label) = aliases.label(ak, &bucket.label)
+                        {
+                            bucket.label = label.to_owned();
                         }
                         bucket
                     })
