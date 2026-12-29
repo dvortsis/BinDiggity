@@ -16,6 +16,7 @@ import type {
   StorageDiagnosticsDto, StorageRole, StorageLocations, StoragePick,
 } from "../contracts";
 
+import { UsenetPanel, type UsenetState } from "./UsenetSettings";
 import { useResource } from "./WorkspacePanels";
 import { Skeleton } from "./Skeleton";
 import { off } from "./tip";
@@ -37,7 +38,8 @@ function FactTable({ label, rows }: { label: string; rows: [string, string][] })
 }
 
 /** Storage diagnostics, reference-safe pruning, DB maintenance, and backups. */
-export function StorageBackupPanel({ client, groups, onCatalogChanged, switches, pendingSwitch, onSwitch }: {
+export function StorageBackupPanel({ client, groups, onCatalogChanged, switches, pendingSwitch, onSwitch, qol }: {
+  qol?: UsenetState;
   client: ApiClient; groups: NewsgroupDto[]; onCatalogChanged: () => void;
   switches: ReturnType<typeof useResource<{ switches: AutomationSwitchDto[] }>>;
   pendingSwitch: string | null; onSwitch: (key: string, enabled: boolean) => void;
@@ -159,6 +161,7 @@ export function StorageBackupPanel({ client, groups, onCatalogChanged, switches,
       </section>
 
       <div className="section-columns"><div className="panel-column">
+      <UsenetPanel tab="Storage" qol={qol} />
       <RetentionPanel client={client} groups={groups} reusable={worthCompacting ? freeInside : 0} />
 
       <section className="panel" aria-labelledby="prune-heading">
@@ -209,6 +212,7 @@ export function StorageBackupPanel({ client, groups, onCatalogChanged, switches,
           clear();
           onCatalogChanged();
           void switches.refresh();
+          if (qol?.supported) void qol.refresh();
         }} /></div></div>
     </div>
   );

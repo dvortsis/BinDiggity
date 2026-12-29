@@ -211,6 +211,21 @@ it.each(["photos", "archives"] as const)("steps through every file of a set of %
   await click("Confirm Take apart"); expect(dissolve).toHaveBeenCalledWith("7");
 });
 
+it("shows the reported gaps of the set and clears them on the next set", async () => {
+  const members = [member(1, "archives"), member(5, "archives")];
+  const read = vi.spyOn(client, "listSetMembers").mockResolvedValueOnce({ set_id: "7", members,
+    volume_gaps: { has_gaps: true, gaps: [{ base_name: "Movie", pattern: "part_rar", first_part: 1,
+      last_part: 5, present_count: 2, missing_parts: [2, 3, 4], missing_count: 3 }] } })
+    .mockResolvedValue({ set_id: "8", members, volume_gaps: null });
+  vi.spyOn(client, "listFileSets").mockResolvedValue({ sets: [] });
+  await render(drawer({ set_id: "7", content_type: "archives", title: "Mine" }));
+  expect(host.textContent).toContain("Possible missing volumes");
+  expect(host.textContent).toContain("Movie — missing parts 2, 3, 4");
+  expect(read).toHaveBeenCalledTimes(1);
+  await render(drawer({ set_id: "8", content_type: "archives", title: "Next" }));
+  expect(host.textContent).not.toContain("Possible missing volumes");
+});
+
 it("says about how large a set and its files are while only the posts are known", async () => {
   const members = [{ ...member(1), known_bytes: 1_000_000 }, { ...member(2), known_bytes: null, posted_bytes: 1_500_000 }];
   const read = vi.spyOn(client, "listSetMembers").mockImplementation(async set_id => ({ set_id, members }));

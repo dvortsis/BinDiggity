@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef } from "react";
 import type { ApiClient } from "../api";
 import type { ContentType, DecimalId, GroupHeadingDto, QueryResponse, ThreadPathSegment } from "../contracts";
+import { catalogQuery } from "./clutter";
 import { contentTypes, type BrowseQuery } from "./BrowseQueryControls";
 import { segments } from "./grouping";
 import { off } from "./tip";
@@ -83,12 +84,14 @@ export function headingMarks(result: QueryResponse, selected: ReadonlySet<Decima
 
 /** Every file of a branch of the threaded view, also those that are not loaded. */
 export async function filesOfBranch(client: ApiClient, query: BrowseQuery, type: ContentType | null, path: readonly ThreadPathSegment[]): Promise<DecimalId[]> {
-  const { ast, phrase, branch, within } = query;
+  const request = catalogQuery(query);
+  const { ast } = request;
+  const { within } = query;
   // The server lists one type of file at a time.
   const named = path.find(part => part.key === "content_type")?.value;
   const types = type ? [type] : contentTypes.filter(one => !named || one === named);
   const lists = await Promise.all(types.map(content_type => client.queryGroupedFiles(
-    { ast: { ...ast, content_type, projection: "files", set_gate: null }, search_phrase: phrase, branch },
+    { ...request, ast: { ...ast, content_type, projection: "files", set_gate: null } },
     { levels: [], within: [...segments(within), ...path], evaluated_at_utc_secs: ast.evaluated_at_utc_secs,
       timezone_offset_secs: ast.timezone_offset_secs, closed: false, toggled: [] }, [])));
   return [...new Set(lists.flat())];

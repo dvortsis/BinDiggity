@@ -2,6 +2,7 @@ import { useEffect, useId, useState, type CSSProperties } from "react";
 import type { ApiClient } from "../api";
 import type { AutomationSwitchDto, EffectiveLimitsDto, NewsgroupDto, ProfileSettingsDto, ProviderDto, ProviderStatsDto, ResourceProfile } from "../contracts";
 import { defaultAppearancePreferences, FONT_SCALES, resolvePaletteTokens, SKINS, type AppearancePreferences, type FontScale } from "../skins";
+import { UsenetPanel, useUsenetSettings, type UsenetState } from "./UsenetSettings";
 import { AccountsPanel } from "./AccountsPanel";
 import { BrowsingSettings } from "./BrowsingSettings";
 import type { ClickActions } from "./clickActions";
@@ -136,8 +137,8 @@ function SwitchRow({ item, disabled, onSwitch }: { item: AutomationSwitchDto; di
 type Switches = ReturnType<typeof useResource<{switches: AutomationSwitchDto[]}>>;
 /** These have their own controls: backups under Storage, Pause all beside the other pauses, and automatic refresh and the checks of scrambled files with their settings. */
 const SHOWN_ELSEWHERE = ["auto_crawl", IDENTIFY_SWITCH, "pause_all", "auto_backup", "auto_backup_full", "auto_backup_cleanup"];
-function Automation({ client, providers, switches, pendingSwitch, onSwitch, setTab, onGroups, onJobs }: {
-  client: ApiClient; providers: Providers; switches: Switches; pendingSwitch: string | null; onSwitch: (key: string, enabled: boolean) => void;
+function Automation({ client, qol, providers, switches, pendingSwitch, onSwitch, setTab, onGroups, onJobs }: {
+  client: ApiClient; qol?: UsenetState; providers: Providers; switches: Switches; pendingSwitch: string | null; onSwitch: (key: string, enabled: boolean) => void;
   setTab: (tab: SettingsTab) => void; onGroups: () => void; onJobs?: () => void;
 }) {
   const profile = useResource(async () => {
@@ -161,6 +162,7 @@ function Automation({ client, providers, switches, pendingSwitch, onSwitch, setT
         <ul className="member-list" aria-label="Automatic work">{dependents.map(row)}</ul></li>}</ul>}
     <p className="panel-footer muted">Automatic backups are set up under <button type="button" className="link-button" onClick={() => setTab("Storage")}>Storage</button>.</p></section>
     {typeof client.getContentChecks === "function" && <ContentChecksSettings client={client} item={rows.get(IDENTIFY_SWITCH)} off={pendingSwitch !== null} onSwitch={onSwitch} onJobs={onJobs} />}
+    <UsenetPanel tab="Automation" qol={qol}/>
     <PlaybackPanel client={client}/>
     <section className="panel"><h2>Resource profile</h2>
     <ReadStatus {...profile} loading={!profile.data && !profile.error} retry={profile.refresh} />
@@ -185,8 +187,8 @@ const PROVIDER_COLUMNS = [
 ] as const;
 
 type Providers = ReturnType<typeof useResource<{providers: ProviderDto[]}>>;
-function Providers({ client, providers, onProviderCreated, usageRevision }: {
-  client: ApiClient; providers: Providers; onProviderCreated?: (id: string) => void; usageRevision?: number;
+function Providers({ client, qol, providers, onProviderCreated, usageRevision }: {
+  client: ApiClient; qol?: UsenetState; providers: Providers; onProviderCreated?: (id: string) => void; usageRevision?: number;
 }) {
   const stats = useResource(() => inventoryResponse(client.listProviderStats(), "providers"));
   const { refresh } = stats;
@@ -204,6 +206,7 @@ function Providers({ client, providers, onProviderCreated, usageRevision }: {
     <ProvidersPanel client={client} providers={providers.data?.providers ?? []} onCreated={onProviderCreated} onChanged={async () => {
       await Promise.all([providers.refresh(), stats.refresh()]);
     }}/>
+    <UsenetPanel tab="Providers" qol={qol} providers={providers.data?.providers} />
     <AccountsPanel client={client} revision={JSON.stringify([usageRevision, providers.data?.providers])} />
     {(endpoints.size > 0 || stats.error) && <section className="panel"><div className="panel-heading"><h2>What each provider added</h2>
       <button className="icon-button" aria-label="Refresh activity" title="Refresh" disabled={stats.pending && !counting} onClick={stats.refresh}><RefreshIcon size={16} /></button></div>
@@ -221,6 +224,7 @@ function Providers({ client, providers, onProviderCreated, usageRevision }: {
 }
 
 interface SettingsProps extends AppearanceProps {
+  qol?: UsenetState;
   /** Opens the newsgroups, where each has its own settings. */
   onGroups: () => void;
   /** Opens the page with the progress of the checks of scrambled files. */
@@ -238,12 +242,14 @@ interface SettingsProps extends AppearanceProps {
 }
 export function SettingsView(props: SettingsProps) {
   const { tab, setTab } = props;
+  const local = useUsenetSettings(props.client, !props.qol);
+  const qol = props.qol ?? local;
   return <SectionTabs label="Settings" tabs={tabs} value={tab} change={setTab}>
     {tab === "Appearance" && <Appearance {...props}/>}
-    {tab === "Browsing" && <BrowsingSettings clicks={props.clicks} onChange={props.onClicksChange} views={props.views} onViewsChange={props.onViewsChange} />}
-    {tab === "Providers" && <Providers {...props}/>}
-    {tab === "Automation" && <Automation {...props}/>}
-    {tab === "Storage" && <StorageBackupPanel {...props}/>}
+    {tab === "Browsing" && <BrowsingSettings qol={qol} clicks={props.clicks} onChange={props.onClicksChange} views={props.views} onViewsChange={props.onViewsChange} />}
+    {tab === "Providers" && <Providers {...props} qol={qol}/>}
+    {tab === "Automation" && <Automation {...props} qol={qol}/>}
+    {tab === "Storage" && <StorageBackupPanel {...props} qol={qol}/>}
     {tab === "Shortcuts" && <section className="panel"><h2>Keyboard shortcuts</h2><ShortcutReference /></section>}
   </SectionTabs>;
 }

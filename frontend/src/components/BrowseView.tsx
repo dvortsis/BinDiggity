@@ -44,6 +44,7 @@ export { useBrowsePage };
 export type { BrowsePage, BrowseQuery };
 type Row = FileRowDto | SetRowDto;
 export interface BrowseViewProps {
+  onClutterChange?: (enabled: boolean) => void;
   client: ApiClient;
   query: BrowseQuery;
   page: BrowsePage;
@@ -233,7 +234,7 @@ export function BrowseView(props: BrowseViewProps) {
   }, [snapshot]);
   const since = useSince(JSON.stringify(query), page.loading || !!page.result?.pending);
   // Before the first provider and the first file there is nothing to filter, and the way to begin should stand out.
-  const nothingYet = props.providerCount === 0 && !props.countsState && !!props.contentTypeCounts && !Object.values(props.contentTypeCounts).some(Boolean) &&
+  const nothingYet = !props.onClutterChange && props.providerCount === 0 && !props.countsState && !!props.contentTypeCounts && !Object.values(props.contentTypeCounts).some(Boolean) &&
     !page.result?.items.length && JSON.stringify(clearBrowseFilters(query)) === JSON.stringify({ ...query, within: query.within ?? [] });
   const panel = { id: "browse-content-panel", tabIndex: 0, ...(showContentTabs && !props.toolbar?.collapsed
     ? { role: "tabpanel", "aria-labelledby": "tab-" + query.ast.content_type }
@@ -458,7 +459,7 @@ function Results(props: BrowseViewProps & {
     else menus.set(event, item, { lead, select });
   }
   usePageMenu(target => target.closest(".top-tools, .page-bar") ? [
-    hasConstraints && { label: "Clear all filters", icon: FilterIcon, run: () => props.onQueryChange(clearBrowseFilters(query)) },
+    hasConstraints && { label: "Clear all filters", icon: FilterIcon, run: clearAllFilters },
     { label: "Save this search", icon: BookmarkIcon, run: props.onSaveSearch },
   ] : target.closest("main") ? [
     !!props.refresh && refreshEntry(props.refresh, singleChar), "separator",
@@ -735,8 +736,12 @@ function Results(props: BrowseViewProps & {
       </div>
     </article>;
   }
-  const hasConstraints = query.opened ? JSON.stringify(clearBrowseFilters(query)) !== JSON.stringify({ ...query, within: query.within ?? [] }) : !!(query.phrase || query.branch || query.ast.member_selector || query.ast.hide_known_incomplete ||
-    query.within?.length || query.ast.set_gate || query.ast.scope.scope !== "followed_groups" || !query.ast.include_singletons_in_sets);
+  function clearAllFilters() {
+    if (query.clutter) props.onClutterChange?.(false);
+    props.onQueryChange(clearBrowseFilters(query));
+  }
+  const hasConstraints = !!query.clutter || (query.opened ? JSON.stringify(clearBrowseFilters(query)) !== JSON.stringify({ ...query, within: query.within ?? [] }) : !!(query.phrase || query.branch || query.ast.member_selector || query.ast.hide_known_incomplete ||
+    query.within?.length || query.ast.set_gate || query.ast.scope.scope !== "followed_groups" || !query.ast.include_singletons_in_sets));
   const onboarding = props.providerCount === 0 && !hasConstraints;
   const noun = query.ast.projection === "sets" ? ["set", "sets"] : ["file", "files"];
   const first = ((page.pageNumber ?? 1) - 1) * query.ast.page_size + 1;
@@ -781,7 +786,7 @@ function Results(props: BrowseViewProps & {
         <div className="row-inline">
         {query.ast.scope.scope === "group" && !query.opened && <button onClick={props.onFollowGroup}>Crawl now in Groups</button>}
         {onboarding && <button className="primary-btn" onClick={props.onProviders}>Add provider</button>}
-        {hasConstraints ? <button type="button" className="primary-btn" onClick={() => props.onQueryChange(clearBrowseFilters(query))}>Clear filters</button> : query.opened ? <button type="button" className="primary-btn" onClick={props.onBack}>Go back</button> : <>
+        {hasConstraints ? <button type="button" className="primary-btn" onClick={clearAllFilters}>Clear filters</button> : query.opened ? <button type="button" className="primary-btn" onClick={props.onBack}>Go back</button> : <>
           {!onboarding && <button type="button" className="primary-btn" onClick={props.onFollowGroup}>Follow a group</button>}<button type="button" onClick={props.onImportNzb}>Import NZB</button>
         </>}</div></div> :
       result && <div className="results-list" data-outgoing={outgoing ? "" : undefined} inert={!!outgoing}><div className="result-count">

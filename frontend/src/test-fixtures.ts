@@ -1,4 +1,15 @@
-import type { AboutDto, BackupKindStatusDto, BackupsResponse, CompactResponse, FileRowDto, PlaybackPlanDto, PlaybackSettingsDto, SubtitleListDto, ThumbnailSettingsDto, WorkScheduleResponse } from "./contracts";
+import type { AboutDto, BackupKindStatusDto, BackupsResponse, CompactResponse, FileRowDto, PlaybackPlanDto, PlaybackSettingsDto, SubtitleListDto, ThumbnailSettingsDto, UsenetQolSettings, WorkScheduleResponse } from "./contracts";
+
+export const usenetSettings: UsenetQolSettings = {
+  propagation_delay: { enabled: false, min_post_age_minutes: 15, retry_window_minutes: 60, retry_delay_minutes: 10 },
+  provider_routing: { priority_tiers_enabled: true, retention_skip_enabled: true, overrides: {} },
+  disk_and_io: { custom_free_space_enabled: false, min_free_download_mib: 2048, min_free_crawl_mib: 5120, background_io_priority_enabled: true },
+  archive_trap_warnings: { enabled: true, dangerous_extensions: ["exe", "scr"] },
+  par2_deobfuscation: { enabled: true },
+  volume_gap_detection: { enabled: true },
+  clutter_hygiene: { enabled: false, hide_tiny_files: false, tiny_file_max_bytes: 51200, hide_companion_junk: false,
+    companion_extensions: ["nfo", "sfv"], hide_crosspost_floods: false, max_crosspost_groups: 5 },
+};
 
 export const workSchedule: WorkScheduleResponse = {
   schedule: {

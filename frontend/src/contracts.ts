@@ -186,6 +186,18 @@ export interface SetRowDto {
   matching_count: number;
 }
 
+export interface VolumeGap {
+  base_name: string;
+  pattern: string;
+  first_part: number;
+  last_part: number;
+  present_count: number;
+  missing_parts: number[];
+  missing_count: number;
+}
+
+export interface VolumeGapReport { has_gaps: boolean; gaps: VolumeGap[] }
+
 export interface SetMemberDto extends FileRowDto {
   membership_id: DecimalId;
   set_id: DecimalId;
@@ -355,6 +367,7 @@ export interface FacetGroupDto {
 }
 
 interface GroupedQueryFilter {
+  max_crosspost_groups?: number;
   scope: QueryScope;
   content_type: ContentType | null;
   member_selector: MemberExpr | null;
@@ -487,7 +500,7 @@ export type WhenAnotherStarts = "finish" | "queue" | "cancel";
 /** The jobs in the order in which they run, followed by those that have ended, the latest first. */
 export interface ListJobsDto { jobs: ListJobDto[]; when_another_starts: WhenAnotherStarts }
 /** What opens the list of a job again. */
-export type ListRequest = { ast: QueryAst; search_phrase: string | null; branch: MemberExpr | null; levels?: ThreadLevelSpec[]; within?: ThreadPathSegment[] };
+export type ListRequest = { max_crosspost_groups?: number; ast: QueryAst; search_phrase: string | null; branch: MemberExpr | null; levels?: ThreadLevelSpec[]; within?: ThreadPathSegment[] };
 
 export interface CategoryPolicyResponse {
   rule_ids: DecimalId[];
@@ -758,6 +771,8 @@ export interface CacheStatsDto {
 }
 
 export interface DurableJobDto {
+  propagation_wait_until_utc?: number | null;
+  waiting_propagation?: boolean;
   job_id: DecimalId;
   kind: JobKind;
   state: JobState;
@@ -804,9 +819,15 @@ export interface DownloadQueueDto {
   /** What came in since the application started. */
   session_bytes: number;
   /** The running downloads, by job. */
-  jobs: Record<DecimalId, DownloadFiguresDto>;
+  jobs: Record<DecimalId, DownloadFiguresDto | PropagationWaitDto>;
+}
+export interface PropagationWaitDto {
+  state: "queued";
+  waiting_propagation: true;
+  propagation_wait_until_utc: number;
 }
 export interface DownloadFiguresDto {
+  propagation_wait_until_utc?: never;
   bytes_per_sec: number | null;
   bytes_done: number;
   bytes_total: number | null;
@@ -943,6 +964,13 @@ export interface FilePasswordsDto {
   encrypted: boolean;
   /** Only after a search: the text files that were read. */
   searched?: string[];
+}
+
+export interface ArchiveEntriesDto {
+  file_id: DecimalId;
+  entries: ArchiveEntryDto[];
+  has_dangerous_entries?: boolean;
+  dangerous_entries?: string[];
 }
 
 export interface ArchiveEntryDto {
@@ -1172,6 +1200,38 @@ export interface EffectiveLimitsDto {
 }
 
 export type ResourceProfile = "balanced" | "browsing" | "crawl" | "download" | "background" | "custom";
+
+export interface UsenetQolSettings {
+  propagation_delay: {
+    enabled: boolean;
+    min_post_age_minutes: number;
+    retry_window_minutes: number;
+    retry_delay_minutes: number;
+  };
+  provider_routing: {
+    priority_tiers_enabled: boolean;
+    retention_skip_enabled: boolean;
+    overrides: Record<DecimalId, { priority: number | null; max_retention_days: number | null }>;
+  };
+  disk_and_io: {
+    custom_free_space_enabled: boolean;
+    min_free_download_mib: number;
+    min_free_crawl_mib: number;
+    background_io_priority_enabled: boolean;
+  };
+  archive_trap_warnings: { enabled: boolean; dangerous_extensions: string[] };
+  par2_deobfuscation: { enabled: boolean };
+  volume_gap_detection: { enabled: boolean };
+  clutter_hygiene: {
+    enabled: boolean;
+    hide_tiny_files: boolean;
+    tiny_file_max_bytes: number;
+    hide_companion_junk: boolean;
+    companion_extensions: string[];
+    hide_crosspost_floods: boolean;
+    max_crosspost_groups: number;
+  };
+}
 
 export interface ProfileSettingsDto {
   profile_name: ResourceProfile;

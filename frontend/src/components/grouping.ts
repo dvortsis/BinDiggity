@@ -1,6 +1,7 @@
 import type { ApiClient } from "../api";
 import { MEDIA_GROUP_KEYS, type AttributeKey, type ContentType, type DecimalId, type GroupHeadingDto, type GroupedListOptions, type MediaGroupKey, type QueryResponse,
   type ThreadGroupKey, type ThreadLevelSpec, type ThreadPathSegment, type ThreadSortBy } from "../contracts";
+import { catalogQuery } from "./clutter";
 import type { BrowseQuery } from "./BrowseQueryControls";
 import { formatDay, senderName } from "./format";
 import { formatMediaValue, MEDIA_GROUP_LABELS, mediaGroupsFor } from "./mediaFields";
@@ -82,9 +83,9 @@ export function filesOfGroup(client: ApiClient, query: BrowseQuery, path: string
   const around = path.map((_, i) => headings.find(heading => samePath(heading.path, path.slice(0, i + 1))));
   // The server finds the files with a value at once. For any other group it has to group the whole list first.
   if (path.length && around.every(heading => heading && !heading.single && !NOT_ONE_VALUE.includes(heading.key)))
-    return client.queryGroupedFiles({ ast: query.ast, search_phrase: query.phrase, branch: query.branch }, { ...groupedOptions(query), levels: [],
+    return client.queryGroupedFiles(catalogQuery(query), { ...groupedOptions(query), levels: [],
       within: [...segments(query.within), ...around.map(heading => ({ key: heading!.key, value: heading!.value, set_id: heading!.set_id }))] }, []);
-  return client.queryGroupedFiles({ ast: query.ast, search_phrase: query.phrase, branch: query.branch }, groupedOptions(query), path);
+  return client.queryGroupedFiles(catalogQuery(query), groupedOptions(query), path);
 }
 
 /** Limits the list to a group, in place of another group of the same kind. */

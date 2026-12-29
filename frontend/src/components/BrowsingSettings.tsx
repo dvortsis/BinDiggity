@@ -1,3 +1,4 @@
+import { UsenetPanel, type UsenetState } from "./UsenetSettings";
 import { TYPE_NAMES } from "./format";
 import type { ContentType, Presentation } from "../contracts";
 import { contentTypes } from "./BrowseQueryControls";
@@ -13,7 +14,8 @@ const ROWS = [
   { key: "set_double", label: "Double-click on a set", options: SET_CLICKS },
 ] as const;
 
-export function BrowsingSettings({ clicks, onChange, views, onViewsChange }: {
+export function BrowsingSettings({ clicks, onChange, views, onViewsChange, qol }: {
+  qol?: UsenetState;
   clicks: ClickActions; onChange: (clicks: ClickActions) => void; views: DefaultViews; onViewsChange: (views: DefaultViews) => void;
 }) {
   const sameViews = contentTypes.every(type => views[type] === DEFAULT_VIEWS[type]);
@@ -25,6 +27,7 @@ export function BrowsingSettings({ clicks, onChange, views, onViewsChange }: {
         {Object.entries(VIEW_LABELS).map(([value, text]) => <option key={value} value={value}>{text}</option>)}</select></label>)}</div>
     <div className="form-actions"><button type="button" disabled={sameViews} {...off(sameViews && "These are the standard views already")} onClick={() => onViewsChange(DEFAULT_VIEWS)}>Reset views</button></div>
   </section>
+  <UsenetPanel tab="Browsing" qol={qol} />
   <section className="panel"><h2>Long lists</h2>
     <p className="panel-lead">Sorting, grouping or counting a large newsgroup is a job. Jobs, in the left bar, shows them all.</p>
     <div className="setting-rows"><WhenAnotherStartsSetting /></div>

@@ -30,7 +30,8 @@ export function inSections(jobs: readonly DurableJobDto[]): Sections {
 export interface Amount { done: number; total: number | null }
 /** How far a download is. The list of jobs comes less often than the figures of the running ones. */
 export function amountOf(job: DurableJobDto, queue: DownloadQueueDto | null): Amount {
-  const live = queue?.jobs[job.job_id];
+  const figures = queue?.jobs[job.job_id];
+  const live = figures && "bytes_done" in figures ? figures : undefined;
   const total = live?.bytes_total ?? job.progress_total;
   const done = Math.max(0, job.state === "running" && live ? live.bytes_done : job.progress_done);
   return { done, total: total && total > 0 ? Math.max(total, done) : null };

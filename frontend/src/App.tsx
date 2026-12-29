@@ -13,6 +13,8 @@ import { AboutView, readAbout } from "./components/AboutView";
 import { HomeView } from "./components/HomeView";
 import { AuthGate, SessionConnectionError, SessionSplash } from "./components/AuthGate";
 import { BrowseView, selectionQueryKey, useBrowsePage, type BrowseQuery, type ListStart } from "./components/BrowseView";
+import { catalogQuery, clutterFilter } from "./components/clutter";
+import { useUsenetSettings } from "./components/UsenetSettings";
 import { policyKey } from "./components/browseCatalog";
 import { loadPageSize, savedViewPageSize, usePageSizePreference } from "./components/pageSize";
 import { useViews } from "./components/views";
@@ -168,10 +170,13 @@ function withoutContentType(expr: MemberExpr | null): MemberExpr | null {
 function useContentTypeCounts(client: ApiClient, autoLoad: boolean, query: BrowseQuery, revision: number) {
   const [known, setKnown] = useState<{ request: string; counts?: Partial<Record<ContentType, number>>; state?: CountsState }>();
   const { scope, member_selector, hide_known_incomplete, evaluated_at_utc_secs, timezone_offset_secs } = query.ast;
-  const selector = withoutContentType(member_selector), branchFilter = withoutContentType(query.branch);
+  const { ast: { member_selector: selector }, max_crosspost_groups } = catalogQuery({
+    ...query, ast: { ...query.ast, member_selector: withoutContentType(member_selector) },
+  });
+  const branchFilter = withoutContentType(query.branch);
   const within = segments(query.within);
   const request = JSON.stringify({
-    scope, content_type: null, search_phrase: query.phrase || null,
+    scope, max_crosspost_groups, content_type: null, search_phrase: query.phrase || null,
     member_selector: selector && branchFilter ? { node: "and", value: [selector, branchFilter] } : selector ?? branchFilter,
     hide_known_incomplete, evaluated_at_utc_secs, timezone_offset_secs, dimensions: ["content_type"], without_sizes: true,
     ...(within.length && { within }),
@@ -392,7 +397,15 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("Appearance");
   const [transferTab, setTransferTab] = useState<TransferTab>("Downloads");
   const [focusJob, setFocusJob] = useState<DecimalId | null>(null);
-  const [query, setQuery] = useState<BrowseQuery>(() => ({ ast: { ...buildDefaultQueryAst(), page_size: loadPageSize() }, phrase: "", branch: null }));
+  const qol = useUsenetSettings(client, autoLoad);
+  const waitingForSettings = qol.supported && !qol.data && !qol.error;
+  const readyToBrowse = autoLoad && !waitingForSettings;
+  const hygiene = qol.data?.clutter_hygiene;
+  const [skipClutter, setSkipClutter] = useState(false);
+  useEffect(() => { if (!hygiene?.enabled) setSkipClutter(false); }, [hygiene?.enabled]);
+  const clutter = useMemo(() => skipClutter ? undefined : clutterFilter(hygiene), [hygiene, skipClutter]);
+  const [baseQuery, setQuery] = useState<BrowseQuery>(() => ({ ast: { ...buildDefaultQueryAst(), page_size: loadPageSize() }, phrase: "", branch: null }));
+  const query = useMemo(() => ({ ...baseQuery, clutter }), [baseQuery, clutter]);
   const [status, setStatus] = useState("");
   useEffect(() => {
     if (!status) return;
@@ -423,14 +436,14 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     const timer = window.setTimeout(() => void readAbout(client).catch(() => { /* The page reads it again. */ }), 2000);
     return () => window.clearTimeout(timer);
   }, [client, autoLoad]);
-  const { contentTypeCounts, countsState } = useContentTypeCounts(client, autoLoad, query, facetRevision);
+  const { contentTypeCounts, countsState } = useContentTypeCounts(client, readyToBrowse, query, facetRevision);
   /** The page of a part counts only its own files. The left bar keeps the counts of the whole list, which is one click away there. */
   const whole = useRef<{ counts?: typeof contentTypeCounts; state?: CountsState }>({});
   if (!query.opened) whole.current = { counts: contentTypeCounts, state: countsState };
   const listCounts = !query.opened ? { counts: contentTypeCounts, state: countsState } : whole.current.counts ? whole.current : {};
   // The threaded view has levels of its own, so its page needs no groups and no special order, which take long to make.
   const listed = { ...query, opened: undefined, ...(presentation === "threaded" && { levels: undefined, ast: isKeptOrder(query.ast) ? query.ast : { ...query.ast, sort_keys: [DEFAULT_SORT] } }) };
-  const page = useBrowsePage(client, listed, setResultStatus, autoLoad, isBrowseSection(section) && presentation !== "threaded", presentation !== "threaded");
+  const page = useBrowsePage(client, listed, setResultStatus, readyToBrowse, isBrowseSection(section) && presentation !== "threaded", presentation !== "threaded");
   const { refresh: refreshPage } = page;
   const markCatalogUpdated = useCallback(() => {
     refreshPage?.();
@@ -623,10 +636,10 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   function viewCrawl(id: DecimalId) { navigate("groups"); setFocusJob(id); }
   function changeQuery(next: BrowseQuery) {
     // Another grouping shows the same files, so what is selected and inspected stays.
-    if (selectionQueryKey(next) !== selectionQueryKey(query)) { setItem(null); setInspectorOpen(false); setSelection(null); }
+    if (selectionQueryKey({ ...next, clutter }) !== selectionQueryKey(query)) { setItem(null); setInspectorOpen(false); setSelection(null); }
     // The page of a part keeps the view that it was opened in, which changes no default.
     if (next.ast.content_type !== query.ast.content_type) borrowPresentation(next.ast.content_type, next.opened && presentation);
-    setQuery(next);
+    setQuery({ ...next, clutter: undefined });
     setListStart(undefined);
   }
   /** The parts beside each opened one, and what the preview pane showed before. */
@@ -859,7 +872,10 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     {section === "home" && <HomeView client={client} providers={providers} groups={groups} jobs={jobs} jobsAtUtc={transfers.jobsAtUtc} jobsError={jobsError}
       offlineMode={offline?.enabled} pauseAll={paused?.enabled} onNavigate={navigate} onViewJob={job => (isDownloadJob(job) ? viewJob : viewCrawl)(job.job_id)}
       onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} />}
-    {browsing && <BrowseView {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts, countsState, refresh }} catalogTick={facetRevision}
+    {browsing && !(waitingForSettings && presentation === "threaded") && <BrowseView onClutterChange={hygiene?.enabled ? enabled => {
+      setSkipClutter(!enabled);
+      setSelection(null); setItem(null); setInspectorOpen(false);
+    } : undefined} {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts, countsState, refresh }} catalogTick={facetRevision}
       showContentTabs={section === "discover" || mixed} start={listStart} onBack={() => backTo(opened.length - 1)} viewControlsSlot={viewControlsSlot}
       toolbar={{ bar: toolbarBar, top: toolbarTop, collapsed: toolbarCollapsed, onCollapsedChange: setToolbarCollapsed }}
       onQueryChange={changeQuery} onPageSize={size => { savePageSize(size); setPageSize(size); }} onPresentationChange={view => query.opened ? borrowPresentation(type, view) : choosePresentation(view)} groups={groups.data?.groups ?? []}
@@ -890,7 +906,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       onSettings={() => { setSettingsTab("Automation"); navigate("settings"); }} />}
     {section === "rules" && <RulesReviewView key={ruleStart?.key} client={client} start={ruleStart?.start} desk={ruleDesk} onReturn={() => navigate("rules")} onChanged={catalogChanged} {...{hidden, onUndoNotice}} groups={groups.data?.groups} />}
     {section === "about" && <AboutView client={client} />}
-    {section === "settings" && <SettingsView onGroups={() => navigate("groups")} onJobs={() => navigate("jobs")} usageRevision={usageRevision} clicks={clicks} onClicksChange={saveClicks} views={views} onViewsChange={next => { borrowPresentation(query.ast.content_type); saveViews(next); }} {...{client, appearance, onAppearanceChange, providers, switches, pendingSwitch}}
+    {section === "settings" && <SettingsView qol={qol.supported ? qol : undefined} onGroups={() => navigate("groups")} onJobs={() => navigate("jobs")} usageRevision={usageRevision} clicks={clicks} onClicksChange={saveClicks} views={views} onViewsChange={next => { borrowPresentation(query.ast.content_type); saveViews(next); }} {...{client, appearance, onAppearanceChange, providers, switches, pendingSwitch}}
       onProviderCreated={providerSetup ? id => { navigate("groups"); setGroupProvider(id); } : undefined}
       tab={settingsTab} setTab={setSettingsTab} onSwitch={toggleSwitch} groups={groups.data?.groups ?? []}
       onCatalogChanged={() => { catalogChanged(); void switches.refresh(); void groups.refresh(); void providers.refresh(); }} />}

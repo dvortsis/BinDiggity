@@ -3,6 +3,7 @@ import { ApiError, errorText, type ApiClient } from "../api";
 import type { ActionKind, CountState, DecimalId, QueryPublicationMeta, QueryResponse } from "../contracts";
 import { CURRENT_SEMANTIC_VERSION } from "../contracts";
 import { askAgain } from "../turns";
+import { catalogQuery } from "./clutter";
 import type { BrowseQuery } from "./BrowseQueryControls";
 import { appendHeadings, closeGroup, groupedOptions, isGrouped, NO_FOLDS, recount, toggleFold, type Folds } from "./grouping";
 import { useLiveRefresh } from "./liveRefresh";
@@ -115,7 +116,8 @@ async function firstPageRetries<T>(read: () => Promise<T>, firstPage: boolean, s
 
 /** One page of the list that a query describes, in groups or without. `opens` is as for `queryCatalog`. */
 function readPage(client: ApiClient, query: BrowseQuery, cursor: string | null, folds: Folds, page_size: number, signal?: AbortSignal, opens?: boolean): Promise<QueryResponse> {
-  const payload = { ast: { ...query.ast, page_size }, search_phrase: query.phrase, branch: query.branch, cursor, ...(opens !== undefined && { opens }) };
+  const request = catalogQuery(query);
+  const payload = { ...request, ast: { ...request.ast, page_size }, cursor, ...(opens !== undefined && { opens }) };
   return isGrouped(query) ? client.queryGrouped(payload, groupedOptions(query, folds), signal) : client.queryCatalog(payload, signal);
 }
 
@@ -210,7 +212,8 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     readRevision.current = revision;
     let active = true;
     const signal = reading.current;
-    const { ast, phrase, branch } = latest.current.query;
+    const summary = catalogQuery(latest.current.query);
+    const { ast } = summary;
     // A reload of an unlimited list brings back as many rows as it had, so the place in it is kept.
     const wanted = unlimited && list.current?.identity === identity ? entries(list.current.result) : 0;
     // The files of a group that was opened come first, and the rows below it move down.
@@ -272,7 +275,7 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
           if (turn) await askAgain(turn);
           if (!active) break;
           const { total_distinct, total_is_exact, pending, hierarchy } =
-            await client.queryCatalogSummary({ ast, search_phrase: phrase, branch, ...(asJob(false) !== undefined && { opens: false }) }, signal);
+            await client.queryCatalogSummary({ ...summary, ...(asJob(false) !== undefined && { opens: false }) }, signal);
           const counted = { total_distinct, total_is_exact, pending, hierarchy };
           current = { ...result, ...counted };
           if (active && !pending) setJob(null);
@@ -401,15 +404,16 @@ export async function resolveSelectionFiles(client: ApiClient, query: BrowseQuer
     for (const member of members) eligible.add(member.file_id);
   }
   if (action === "download_entire_set") {
-    verify((await client.queryCatalog({ ast: query.ast, branch: query.branch, search_phrase: query.phrase })).meta);
+    verify((await client.queryCatalog(catalogQuery(query))).meta);
     return [...eligible];
   }
   // A set gate cannot be evaluated in Files projection. Ask for an explicit file selection.
   if (query.ast.set_gate) throw new Error("Use Browse set files and select explicit files for this set filter.");
   const files = [...eligible];
   const matches: DecimalId[] = [];
+  const request = catalogQuery(query);
   for (let start = 0; start < files.length; start += MATCH_BATCH) {
-    const found = await client.matchFiles({ ast: { ...query.ast, projection: "files" }, branch: query.branch, search_phrase: query.phrase },
+    const found = await client.matchFiles({ ...request, ast: { ...request.ast, projection: "files" } },
       files.slice(start, start + MATCH_BATCH));
     verify(found.meta);
     matches.push(...found.file_ids);

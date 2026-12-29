@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ApiClient } from "../api";
 import type { DownloadQueueDto, DurableJobDto, JobState } from "../contracts";
 import { ContextMenuHost } from "./contextMenu";
+import { formatUtc } from "./format";
 import { DownloadQueue } from "./DownloadQueue";
 import type { LocalCopy } from "./JobList";
 import { amountOf, durationText, inSections, leftText, leftToDownload, neighbour, paceText, useDownloadQueue } from "./queueFigures";
@@ -90,6 +91,19 @@ describe("the order of the queue", () => {
 });
 
 describe("the figures of the queue", () => {
+  it("shows propagation times from jobs and the live queue without treating waits as progress", () => {
+    const queued = job(1, "queued", { failure_class: "transient_remote", propagation_wait_until_utc: 2000 });
+    show([queued], null);
+    expect(row(1).textContent).toContain("Waiting for propagation until " + formatUtc(2000));
+    expect(row(1).textContent).not.toContain("Waiting for the provider");
+    const live = queue({ jobs: { "1": { state: "queued", waiting_propagation: true, propagation_wait_until_utc: 3000 } } });
+    show([queued], live);
+    expect(row(1).textContent).toContain("Waiting for propagation until " + formatUtc(3000));
+    show([{ ...queued, state: "running" }], live);
+    expect(row(1).textContent).not.toContain("Waiting for propagation");
+    expect(row(1).textContent).not.toContain("NaN");
+  });
+
   it("show the speed, the time left and how far each download is", () => {
     show();
     const head = host.querySelector(".queue-status")!;

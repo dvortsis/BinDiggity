@@ -132,17 +132,19 @@ function DownloadRow({ job, place, copy, client, figures: { queue }, commands, q
   useEffect(() => { if (focus) row.current?.focus(); }, [focus]);
   const { job_id: id, state } = job, title = jobTitle(job), target = downloadTarget(job);
   const slash = title.lastIndexOf("/"), folder = slash > 0 && title.slice(0, slash);
-  const live = state === "running" ? queue?.jobs[id] : undefined;
+  const figures = queue?.jobs[id];
+  const live = state === "running" && figures && "bytes_done" in figures ? figures : undefined;
+  const until = state === "queued" ? figures?.propagation_wait_until_utc ?? job.propagation_wait_until_utc : null;
   const { done, total } = amountOf(job, queue);
   const run = (action: () => Promise<void>, doing?: string) => () => void op.run(action, doing);
   const failed = state === "failed", ended = state === "succeeded" || state === "cancelled";
   // After a crash, a job that waits again still knows what stopped it. That is no news any more.
-  const waitsForProvider = state === "queued" && job.failure_class === "transient_remote";
+  const waitsForProvider = !until && state === "queued" && job.failure_class === "transient_remote";
   // What was cancelled did not fail.
   const again = failed ? "Retry" : "Download again";
   const percent = total ? Math.floor(done / total * 100) : null;
   const seconds = total === null ? null : secondsFor(total - done, live?.bytes_per_sec);
-  const about = [folder, target.repair && "PAR2 repair", state === "succeeded" && total && formatBytes(total), ended || failed ? relativeAge(job.updated_at_utc) : null,
+  const about = [until && `Waiting for propagation until ${formatUtc(until)}`, folder, target.repair && "PAR2 repair", state === "succeeded" && total && formatBytes(total), ended || failed ? relativeAge(job.updated_at_utc) : null,
     waitsForProvider && "Waiting for the provider, then tried again by itself", (job.priority ?? 0) !== 0 && isOpen(job) && (job.priority! > 0 ? "High priority" : "Low priority"),
     live && live.parts_total > 0 && `Part ${live.parts_done.toLocaleString()} of ${live.parts_total.toLocaleString()}`,
     live && live.parts_missing > 0 && `${live.parts_missing.toLocaleString()} missing`].filter(Boolean).join(" · ");

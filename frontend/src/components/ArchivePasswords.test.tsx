@@ -93,6 +93,24 @@ describe("archive passwords", () => {
     expect(text()).toContain("s3cret");
   });
 
+  it("shows flagged archive paths from the list and replaces them after inspection", async () => {
+    const entries = [{ entry_id: 2, member_path: "safe.txt", format: "zip", uncompressed_bytes: 4, compressed_bytes: 3 }];
+    const inspectArchive = vi.fn().mockResolvedValueOnce({ entries, has_dangerous_entries: true, dangerous_entries: ["new.cmd"] })
+      .mockResolvedValueOnce({ entries });
+    await render({ listPasswords: vi.fn().mockResolvedValue(known()), inspectArchive,
+      listArchiveEntries: vi.fn().mockResolvedValue({ entries, has_dangerous_entries: true, dangerous_entries: ["bin/a.exe", "b.scr"] }) },
+      client => <ArchiveMembers client={client} fileId="7" />);
+    await click("Show contents");
+    expect(inspectArchive).not.toHaveBeenCalled();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("bin/a.exe");
+    expect(text()).toContain("b.scr");
+    await click("Read again");
+    expect(text()).toContain("new.cmd");
+    expect(text()).not.toContain("b.scr");
+    await click("Read again");
+    expect(text()).not.toContain("Potentially dangerous files");
+  });
+
   it("leads from an encrypted member to the password block", async () => {
     const entry = { entry_id: 1, file_id: "7", format: "rar5", member_path: "a.mkv", uncompressed_bytes: 1, compressed_bytes: 1, encrypted: true, observed_at_utc: 1 };
     await render({ listPasswords: vi.fn().mockResolvedValue(known()), listArchiveEntries: vi.fn().mockResolvedValue({ entries: [entry] }) },

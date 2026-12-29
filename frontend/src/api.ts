@@ -9,7 +9,9 @@ import type {
   ProviderDraftPayload,
   DraftTestResponse,
   GroupCreatePayload,
-  ArchiveEntryDto,
+  ArchiveEntriesDto,
+  UsenetQolSettings,
+  VolumeGapReport,
   AutomationSwitchDto,
   CheckResultDto,
   ContentChecksDto,
@@ -208,6 +210,13 @@ export interface VideoStillData { url: string; durationMs: number | null }
 /** `waiting` means that the connections are new, and that the jobs start again once the catalog is free. */
 export type RefreshReply = { restarted_jobs: number; resumed_jobs: number; waiting?: undefined } | { waiting: true };
 
+interface CatalogQuery {
+  ast: QueryAst;
+  search_phrase?: string | null;
+  branch?: MemberExpr | null;
+  max_crosspost_groups?: number;
+}
+
 export class ApiClient {
   private csrfToken: string;
 
@@ -348,28 +357,24 @@ export class ApiClient {
    * then goes on as a job when its page is left. Without it, the server drops what nobody waits for. This holds for groups,
    * branches and counts, too.
    */
-  queryCatalog(payload: {
-    ast: QueryAst;
-    search_phrase?: string | null;
-    branch?: MemberExpr | null;
-    cursor?: string | null;
-    opens?: boolean;
-  }, signal?: AbortSignal): Promise<QueryResponse> {
+  queryCatalog(payload: CatalogQuery & { cursor?: string | null; opens?: boolean }, signal?: AbortSignal): Promise<QueryResponse> {
     return this.requestList("/api/v1/query", {
       ast: payload.ast,
       search_phrase: payload.search_phrase || null,
       branch: payload.branch ?? null,
       cursor: payload.cursor ?? null,
+      max_crosspost_groups: payload.max_crosspost_groups,
       opens: payload.opens,
     }, signal);
   }
 
   /** Counts for a page that came back with `pending` set. The server waits up to two seconds for them. */
-  queryCatalogSummary(payload: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null; opens?: boolean }, signal?: AbortSignal): Promise<QuerySummary> {
+  queryCatalogSummary(payload: CatalogQuery & { opens?: boolean }, signal?: AbortSignal): Promise<QuerySummary> {
     return this.requestList("/api/v1/query/summary", {
       ast: payload.ast,
       search_phrase: payload.search_phrase || null,
       branch: payload.branch ?? null,
+      max_crosspost_groups: payload.max_crosspost_groups,
       opens: payload.opens,
     }, signal);
   }
@@ -381,13 +386,13 @@ export class ApiClient {
   }
 
   /** Files under the headings of their groups. */
-  queryGrouped(query: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null; cursor?: string | null; opens?: boolean },
+  queryGrouped(query: CatalogQuery & { cursor?: string | null; opens?: boolean },
     options: GroupedListOptions, signal?: AbortSignal): Promise<QueryResponse> {
     return this.requestList("/api/v1/query/grouped", { query: { ...query, search_phrase: query.search_phrase || null }, ...options }, signal);
   }
 
   /** Every file of one group, in the order of the list. */
-  async queryGroupedFiles(query: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null },
+  async queryGroupedFiles(query: CatalogQuery,
     options: GroupedListOptions, group: string[]): Promise<DecimalId[]> {
     for (let turn = 0; ; turn++) {
       const answer = await this.requestList<{ pending: boolean; file_ids: DecimalId[] }>("/api/v1/query/grouped/files",
@@ -398,10 +403,10 @@ export class ApiClient {
   }
 
   /** Which of up to 1,000 files the query matches. */
-  matchFiles(payload: { ast: QueryAst; search_phrase?: string | null; branch?: MemberExpr | null }, file_ids: readonly DecimalId[]):
+  matchFiles(payload: CatalogQuery, file_ids: readonly DecimalId[]):
     Promise<{ meta: QueryPublicationMeta; file_ids: DecimalId[] }> {
     return this.request("POST", "/api/v1/query/matches", {
-      query: { ast: payload.ast, search_phrase: payload.search_phrase || null, branch: payload.branch ?? null }, file_ids });
+      query: { ast: payload.ast, max_crosspost_groups: payload.max_crosspost_groups, search_phrase: payload.search_phrase || null, branch: payload.branch ?? null }, file_ids });
   }
 
   createSelection(action_kind: ActionKind, file_ids: DecimalId[]): Promise<SelectionResponse> {
@@ -438,7 +443,7 @@ export class ApiClient {
     setId: DecimalId,
     contentType: ContentType,
     page?: { offset: number; limit: number },
-  ): Promise<{ set_id: DecimalId; members: SetMemberDto[] }> {
+  ): Promise<{ set_id: DecimalId; members: SetMemberDto[]; volume_gaps?: VolumeGapReport | null }> {
     return this.request(
       "GET",
       `/api/v1/sets/${encodeURIComponent(setId)}/members?content_type=${encodeURIComponent(contentType)}` +
@@ -949,11 +954,11 @@ export class ApiClient {
     return this.sendNzb(`/api/v1/jobs/${encodeURIComponent(jobId)}/supplemental-nzb`, nzb, acceptNameMatch ? { accept_name_match: true } : {});
   }
 
-  listArchiveEntries(fileId: DecimalId): Promise<{ file_id: DecimalId; entries: ArchiveEntryDto[] }> {
+  listArchiveEntries(fileId: DecimalId): Promise<ArchiveEntriesDto> {
     return this.request("GET", `/api/v1/archives/${encodeURIComponent(fileId)}/entries`);
   }
 
-  inspectArchive(fileId: DecimalId): Promise<{ file_id: DecimalId; entries: ArchiveEntryDto[] }> {
+  inspectArchive(fileId: DecimalId): Promise<ArchiveEntriesDto> {
     return this.request("POST", `/api/v1/archives/${encodeURIComponent(fileId)}/inspect`, {});
   }
 
@@ -1116,6 +1121,14 @@ export class ApiClient {
   }
 
   // ---- Phase 5: settings & coordinator ----
+
+  getUsenetQolSettings(): Promise<UsenetQolSettings> {
+    return this.request("GET", "/api/v1/settings/usenet-qol");
+  }
+
+  updateUsenetQolSettings(settings: UsenetQolSettings): Promise<UsenetQolSettings> {
+    return this.request("PUT", "/api/v1/settings/usenet-qol", settings);
+  }
 
   getProfileSettings(): Promise<ProfileSettingsDto> {
     return this.request("GET", "/api/v1/settings/profile");

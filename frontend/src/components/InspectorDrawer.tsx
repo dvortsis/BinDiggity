@@ -1,6 +1,6 @@
 import { useDeferredValue, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, errorText, isHandedOver, type ApiClient } from "../api";
-import type { ContentType, DecimalId, FileRowDto, FileSetDto, SetMemberDto, SetRowDto } from "../contracts";
+import type { ContentType, DecimalId, FileRowDto, FileSetDto, SetMemberDto, SetRowDto, VolumeGap } from "../contracts";
 import { editableTarget, ignoreKey, openPopover } from "./interaction";
 import { ArchivePasswords } from "./ArchivePasswords";
 import { ConfirmButton } from "./ConfirmButton";
@@ -167,6 +167,7 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
   useEffect(() => setMembershipLocked(set.membership_locked), [set.membership_locked]);
   useEffect(() => setSequenceLocked(set.sequence_locked), [set.sequence_locked]);
   const [members, setMembers] = useState<SetMemberDto[] | null>(null);
+  const [gaps, setGaps] = useState<VolumeGap[]>([]);
   const [draft, setDraft] = useState<SetMemberDto[] | null>(null);
   const [split, setSplit] = useState<DecimalId[]>([]);
   const [splitTitle, setSplitTitle] = useState("");
@@ -193,13 +194,14 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
   useEffect(() => {
     mounted.current = true;
     let current = true;
-    setMembers(null); setDraft(null); setSplit([]); setFetchError("");
+    setMembers(null); setGaps([]); setDraft(null); setSplit([]); setFetchError("");
     setComplete(false);
     const load = async () => {
       let all: SetMemberDto[] = [];
       for (let limit = FIRST_MEMBERS; current; limit = MORE_MEMBERS) {
-        const { members } = await client.listSetMembers(id, set.content_type, { offset: all.length, limit });
+        const { members, volume_gaps } = await client.listSetMembers(id, set.content_type, { offset: all.length, limit });
         if (!current) return;
+        if (volume_gaps?.has_gaps) setGaps(previous => [...previous, ...volume_gaps.gaps]);
         const known = new Set(all.map(m => m.membership_id));
         all = [...all, ...members.filter(m => !known.has(m.membership_id))];
         setMembers(all);
@@ -379,6 +381,12 @@ function SetInspector({ set, setStart, client, onRefresh, onStatus, onClose, onV
         })} />}</div>
     </>}
     {tab === "Notes" && <SetNotes client={client} id={id} title={name}/>}
+    {gaps.length > 0 && <div role="status">
+      <span className="badge badge-warning status-badge">Possible missing volumes</span>
+      {gaps.map((gap, i) => <p key={i} className="path"><bdi>{gap.base_name}</bdi> — missing parts {gap.missing_parts.join(", ")}
+        {gap.missing_count > gap.missing_parts.length && ` and ${gap.missing_count - gap.missing_parts.length} more`}</p>)}
+      <small>Each page of files is checked separately.</small>
+    </div>}
     {fetchError ? <><p role="alert">{fetchError}</p><button onClick={() => setVersion(n => n + 1)}>Try again</button></> :
       members === null ? <Skeleton label="Loading files…" /> : !members.length ? <p>This set has no files to show.</p> :
       <>{(tab === "Files" || tab === "Sequence") && <ol className="member-list">{ordered.map(m => <li key={m.membership_id} onContextMenu={e => fileMenu(e, m)}>

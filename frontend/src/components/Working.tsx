@@ -46,8 +46,8 @@ export function useJobSince(since: number | undefined, job: ListJobDto | undefin
 }
 
 /** Whether the list leaves out files of its newsgroups, so that their number says nothing about it. */
-export function isNarrowed({ ast, phrase, branch, within }: BrowseQuery): boolean {
-  return !!(phrase.trim() || branch || within?.length || ast.member_selector || ast.set_gate || ast.hide_known_incomplete);
+export function isNarrowed({ ast, phrase, branch, within, clutter }: BrowseQuery): boolean {
+  return !!(clutter?.selector || clutter?.max_crosspost_groups || phrase.trim() || branch || within?.length || ast.member_selector || ast.set_gate || ast.hide_known_incomplete);
 }
 
 /** What the page does until there is something to show. */

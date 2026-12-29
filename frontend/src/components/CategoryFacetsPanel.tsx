@@ -4,6 +4,7 @@ import { errorText, type ApiClient, type CategoryDeleteRequest } from "../api";
 import { MEDIA_GROUP_KEYS } from "../contracts";
 import type { ContentType, DecimalId, FacetBucketDto, FacetDimension, FacetQueryResponse, MediaGroupKey, MemberExpr, QueryScope, ThreadPathSegment, ThreadSortBy } from "../contracts";
 import { PillSelect } from "./PillSelect";
+import { catalogQuery } from "./clutter";
 import { contentTypes, type BrowseQuery } from "./BrowseQueryControls";
 import { CategoryQuestionDialog, rulePayload, undoRules, useCategoryQuestions, type CategoryQuestion, type RuleTarget } from "./CategoryDialogs";
 import { useOperation } from "./FileDetails";
@@ -44,10 +45,12 @@ const ORDERS = [
 /** Read at first, and added by each "Show more". */
 const PAGE = 100;
 
-export function groupedFilter({ ast, phrase, branch, within }: BrowseQuery, content_type: ContentType | null) {
+export function groupedFilter(query: BrowseQuery, content_type: ContentType | null) {
+  const { ast, search_phrase: phrase, branch, ...limits } = catalogQuery(query);
+  const { within } = query;
   const member_selector: MemberExpr | null = branch && ast.member_selector
     ? { node: "and", value: [ast.member_selector, branch] } : branch ?? ast.member_selector;
-  return { scope: ast.scope, content_type, member_selector, search_phrase: phrase.trim() || null,
+  return { ...limits, scope: ast.scope, content_type, member_selector, search_phrase: phrase.trim() || null,
     hide_known_incomplete: ast.hide_known_incomplete, evaluated_at_utc_secs: ast.evaluated_at_utc_secs,
     timezone_offset_secs: ast.timezone_offset_secs, ...(within?.length && { within: segments(within) }) };
 }
@@ -82,7 +85,8 @@ export function CategoryActions(props: CategoryTarget & { multiple?: boolean; li
   const extra: MemberExpr[] = [];
   const wholeCategories = multiple && !props.limitToFilters;
   if (!wholeCategories) {
-    if (query.ast.member_selector) extra.push(query.ast.member_selector);
+    const selector = catalogQuery(query).ast.member_selector;
+    if (selector) extra.push(selector);
     if (query.branch) extra.push(query.branch);
     if (query.ast.hide_known_incomplete) extra.push({ node: "not", value: { node: "leaf",
       value: { op: "eq", field: "completeness", value: "known_incomplete" } } });
@@ -92,9 +96,9 @@ export function CategoryActions(props: CategoryTarget & { multiple?: boolean; li
   const policyFilters = [...extra];
   if (!wholeCategories && contentType) policyFilters.push({ node: "leaf", value: { op: "eq", field: "content_type", value: contentType } });
   const exact = !predicates.length && !!branch;
-  const always = [query.ast.set_gate && "the set filter", !query.ast.include_singletons_in_sets && "singleton exclusion"];
+  const always = [!!query.clutter?.max_crosspost_groups && "the crosspost limit", query.ast.set_gate && "the set filter", !query.ast.include_singletons_in_sets && "singleton exclusion"];
   const narrowed = [query.phrase.trim() && "the search phrase", !!query.within?.length && "the groups that the list is limited to"];
-  const whole = wholeCategories ? [query.branch && "the active branch", query.ast.member_selector && "member filters",
+  const whole = wholeCategories ? [query.clutter?.selector && "the clutter filter", query.branch && "the active branch", query.ast.member_selector && "member filters",
     query.ast.hide_known_incomplete && "the completeness filter"] : [];
   const ignores = (parts: (string | false | null | undefined)[]) => { const names = parts.filter(Boolean); return names.length ? "This action ignores " + names.join(", ") + "." : ""; };
   const section = !exact && branch?.section && [contentType && contentType[0].toUpperCase() + contentType.slice(1), ...branch.section].filter(Boolean);

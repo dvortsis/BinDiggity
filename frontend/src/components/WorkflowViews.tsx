@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { type ApiClient, arrayField, errorText } from "../api";
 import type {
   ArchiveEntryDto,
+  ArchiveEntriesDto,
   DecimalId,
   DurableJobDto,
   NzbExportDto,
@@ -41,12 +42,13 @@ export function ArchiveEntriesTable({ entries, onEncrypted }: { entries: Archive
 }
 
 /** Lists recorded archive members, asking the sandboxed worker to inspect when none are known yet. */
-export async function loadArchiveEntries(client: ApiClient, fileId: DecimalId, forceInspect = false): Promise<ArchiveEntryDto[]> {
+export async function loadArchiveEntries(client: ApiClient, fileId: DecimalId, forceInspect = false): Promise<ArchiveEntriesDto> {
   if (!forceInspect) {
-    const listed = arrayField<ArchiveEntryDto>(await client.listArchiveEntries(fileId), "entries");
-    if (listed.length > 0) return listed;
+    const listed = await client.listArchiveEntries(fileId);
+    if (arrayField(listed, "entries").length > 0) return listed;
   }
-  return arrayField<ArchiveEntryDto>(await client.inspectArchive(fileId), "entries");
+  const inspected = await client.inspectArchive(fileId);
+  return { ...inspected, entries: arrayField<ArchiveEntryDto>(inspected, "entries") };
 }
 
 export interface NzbArchivesViewProps {

@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
 import { type ApiClient, errorText } from "../api";
-import type { ArchiveEntryDto, ContentFactsDto, DecimalId, DownloadReceiptDto, FileRowDto } from "../contracts";
+import type { ArchiveEntriesDto, ContentFactsDto, DecimalId, DownloadReceiptDto, FileRowDto } from "../contracts";
 import { ArchivePasswords } from "./ArchivePasswords";
 import { ArchiveEntriesTable, loadArchiveEntries } from "./WorkflowViews";
 import { contentRows } from "./ContentChecks";
@@ -267,15 +267,20 @@ export function ArchiveMembers({ client, fileId }: { client: ApiClient; fileId: 
   return <ArchiveInventory key={fileId} client={client} fileId={fileId} />;
 }
 function ArchiveInventory({ client, fileId }: { client: ApiClient; fileId: DecimalId }) {
-  const [entries, setEntries] = useState<ArchiveEntryDto[] | null>(null);
+  const [archive, setArchive] = useState<ArchiveEntriesDto | null>(null);
+  const entries = archive?.entries ?? null;
   const { run, busy, error } = useOperation();
   const passwordsId = useId();
   return <><section className="archive-members" aria-label="Archive contents" aria-busy={busy}>
     <h3>Archive contents</h3>
     <button disabled={busy} type="button" onClick={() => run(async () => {
-      setEntries(await loadArchiveEntries(client, fileId, entries !== null));
+      setArchive(await loadArchiveEntries(client, fileId, entries !== null));
     })}>{entries === null ? "Show contents" : "Read again"}</button>
     {error && <p role="alert">{error}</p>}
+    {archive?.has_dangerous_entries && <div role="alert" className="rule-warning tone-warning">
+      <strong>Potentially dangerous files</strong>
+      <ul>{archive.dangerous_entries?.map(path => <li key={path} className="path"><bdi>{path}</bdi></li>)}</ul>
+    </div>}
     {entries && <div className="table-scroll"><ArchiveEntriesTable entries={entries} onEncrypted={() => document.getElementById(passwordsId)?.focus()} /></div>}
   </section>
   <ArchivePasswords id={passwordsId} client={client} fileId={fileId} encrypted={entries?.some(e => e.encrypted)} /></>;

@@ -1,4 +1,4 @@
-import { noBackups, nothingToCompact, playbackSettings, thumbnailSettings, workSchedule } from "./test-fixtures";
+import { noBackups, nothingToCompact, playbackSettings, thumbnailSettings, usenetSettings, workSchedule } from "./test-fixtures";
 import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, onTestFinished, describe, expect, it, vi } from "vitest";
@@ -717,7 +717,7 @@ const ARCHIVE_ENTRY = {
 
 type Call = { method: string; url: string; csrf?: string; body?: unknown };
 
-async function setupPhase5Workspace() {
+async function setupPhase5Workspace(providers: ProviderDto[] = []) {
   const calls: Call[] = [];
   let nextId = 100;
   let hidden = false;
@@ -783,7 +783,8 @@ async function setupPhase5Workspace() {
         return Response.json({ meta: META, total_distinct: items.length, next_cursor: null, items, hierarchy: [] });
       }
       if (url === "/api/v1/groups") return Response.json({ groups: [] });
-      if (url === "/api/v1/providers") return Response.json({ providers: [] });
+      if (url === "/api/v1/providers") return Response.json({ providers });
+      if (url === "/api/v1/settings/usenet-qol") return Response.json(method === "GET" ? usenetSettings : body);
       if (url === "/api/v1/jobs") return Response.json({jobs: [job, download]});
       if (url === "/api/v1/jobs/88/cancel") {
         job.state = "cancelled";
@@ -1060,6 +1061,61 @@ function lastCall(calls: Call[], method: string, url: string): Call {
   if (!match) throw new Error(`No ${method} ${url} call`);
   return match;
 }
+
+it("saves all four Usenet panels together and toggles the preset without another settings read", async () => {
+  const id = "9007199254740993";
+  const { root, calls } = await setupPhase5Workspace([{ endpoint_id: id, name: "News", role: "primary", host: "news.example",
+    port: 563, max_connections: 8, tls_mode: "tls" }]);
+  const url = "/api/v1/settings/usenet-qol";
+  const main = await openSection(root, "Settings", "Providers");
+  const toggle = (name: string) => clickAndFlush(byLabel<HTMLInputElement>(main, name));
+  const field = (name: string, value: string) => setFieldValue(byLabel<HTMLInputElement>(main, name), value);
+  await toggle("Use provider priority tiers");
+  await toggle("Skip providers beyond their retention");
+  field("Priority (0–99) for News", "100");
+  await clickAndFlush(button(main, "Save provider settings"));
+  expect(calls.some(c => c.method === "PUT" && c.url === url)).toBe(false);
+  field("Priority (0–99) for News", "0");
+  field("Max retention (days) for News", "999");
+  await clickAndFlush(button(main, "Save provider settings"));
+  await clickAndFlush(button(main, "Automation"));
+  await toggle("Enable propagation delay");
+  field("Minimum post age (minutes)", "0");
+  field("Retry window (minutes)", "120");
+  field("Retry delay (minutes)", "20");
+  await toggle("Use PAR2 to restore scrambled filenames for non-archive files");
+  await clickAndFlush(button(main, "Save automation settings"));
+  await clickAndFlush(button(main, "Storage"));
+  await toggle("Use custom free space limits");
+  field("Pause downloads below (MiB)", "512");
+  field("Pause crawls below (MiB)", "1024");
+  await toggle("Use background I/O priority on Windows");
+  await clickAndFlush(button(main, "Save storage settings"));
+  await clickAndFlush(button(main, "Browsing"));
+  for (const label of ["Enable clutter filter", "Hide tiny files", "Hide companion files", "Hide crosspost floods",
+    "Warn about archive traps", "Warn about missing volumes in sets"]) await toggle(label);
+  field("Maximum tiny file size (bytes)", "1024");
+  field("Maximum crosspost groups", "6");
+  field("Companion extensions", "sfv, nfo txt");
+  field("Dangerous extensions", "exe, cmd");
+  await clickAndFlush(button(main, "Save browsing settings"));
+  expect(lastCall(calls, "PUT", url)).toMatchObject({ csrf: "csrf-p5", body: {
+    provider_routing: { priority_tiers_enabled: false, retention_skip_enabled: false, overrides: { [id]: { priority: 0, max_retention_days: 999 } } },
+    propagation_delay: { enabled: true, min_post_age_minutes: 0, retry_window_minutes: 120, retry_delay_minutes: 20 },
+    par2_deobfuscation: { enabled: false },
+    disk_and_io: { custom_free_space_enabled: true, min_free_download_mib: 512, min_free_crawl_mib: 1024, background_io_priority_enabled: false },
+    volume_gap_detection: { enabled: false }, archive_trap_warnings: { enabled: false, dangerous_extensions: ["exe", "cmd"] },
+    clutter_hygiene: { enabled: true, hide_tiny_files: true, tiny_file_max_bytes: 1024, hide_companion_junk: true,
+      companion_extensions: ["sfv", "nfo", "txt"], hide_crosspost_floods: true, max_crosspost_groups: 6 },
+  } });
+  await openSection(root, "Discover");
+  expect(lastCall(calls, "POST", "/api/v1/query").body).toMatchObject({ max_crosspost_groups: 6, ast: { member_selector: { node: "and" } } });
+  expect(byLabel<HTMLInputElement>(root, "Clutter filter").checked).toBe(true);
+  await clickAndFlush(byLabel(root, "Clutter filter"));
+  expect(byLabel<HTMLInputElement>(root, "Clutter filter").checked).toBe(false);
+  expect(calls.filter(c => c.method === "GET" && c.url === url)).toHaveLength(1);
+  expect(calls.filter(c => c.method === "PUT" && c.url === url)).toHaveLength(4);
+});
 
 describe("Phase 5 theme catalog (PRD-011)", () => {
   afterEach(() => {

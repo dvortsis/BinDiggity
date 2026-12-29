@@ -24,6 +24,7 @@ import { formatBytes, formatDay, typeCount, type CountsState, TYPE_NAMES } from 
 import { ValueName } from "./GroupName";
 
 export interface BrowseQuery {
+  clutter?: import("./clutter").ClutterFilter;
   ast: QueryAst;
   phrase: string;
   branch: MemberExpr | null;
@@ -118,6 +119,7 @@ function MediaChoice<T extends number | string>({ field, values, value, onChange
 }
 
 export interface QueryControlsProps {
+  onClutterChange?: (enabled: boolean) => void;
   /** Without it, no senders are named while one is typed. */
   client?: Pick<ApiClient, "findSenders">;
   /** Reads the list again in place. */
@@ -194,7 +196,7 @@ export function MenuChoices<T extends string>({ label, value, choices, onChange 
     }}>{Icon && <Icon size={18} />}{label}{count && <span className="item-count">{count}</span>}</button>)}</div>;
 }
 
-export function QueryControls({ client, query, onQueryChange, groups, hierarchy, presentation, onPresentationChange,
+export function QueryControls({ client, onClutterChange, query, onQueryChange, groups, hierarchy, presentation, onPresentationChange,
   thumbnailSize, onThumbnailSize, listThumbnails = "none", onListThumbnails, inspectorOpen, onToggleInspector, onSaveSearch,
   categoriesOpen, onToggleCategories, collapseDuplicates = false, onCollapseDuplicates, viewControlsSlot, onPageSize,
   toolbar, refresh, showContentTabs = false, contentTypeCounts, countsState }: QueryControlsProps) {
@@ -263,7 +265,7 @@ export function QueryControls({ client, query, onQueryChange, groups, hierarchy,
   const listed = new Set(groups.map(group => group.group_id));
   const savedGroups = ast.scope.scope === "virtual_groups" &&
     (ast.scope.value.length !== listed.size || ast.scope.value.some(id => !listed.has(id))) ? ast.scope.value : null;
-  const chips = !!(phrase || within.length || selectors.length || ast.hide_known_incomplete || branch || (!ownSets && (ast.set_gate || !ast.include_singletons_in_sets)) || (!opened && ast.scope.scope !== "followed_groups"));
+  const chips = !!(query.clutter || phrase || within.length || selectors.length || ast.hide_known_incomplete || branch || (!ownSets && (ast.set_gate || !ast.include_singletons_in_sets)) || (!opened && ast.scope.scope !== "followed_groups"));
   const threaded = presentation === "threaded";
   const thumbnails = presentation === "grid" || presentation === "gallery";
   const ContentIcon = CONTENT_ICONS[ast.content_type];
@@ -271,7 +273,7 @@ export function QueryControls({ client, query, onQueryChange, groups, hierarchy,
   const listPictures = presentation === "details" && !!onListThumbnails && hasPictures(ast.content_type);
   const canFold = ast.projection === "files" && !threaded && !!onCollapseDuplicates;
   const chooseContentType = (content_type: ContentType) => { if (content_type !== ast.content_type) update({ content_type }, true); };
-  const filterCount = selectors.length + Number(ast.hide_known_incomplete);
+  const filterCount = selectors.length + Number(ast.hide_known_incomplete) + Number(!!query.clutter);
 
   // Each control is written once. The menu bar and its icon menus only arrange them differently.
   const pageSize = <PillSelect label={titleCase(noun) + " per page"} value={ast.page_size} onChange={value => (onPageSize ?? (page_size => update({ page_size })))(Number(value))}>
@@ -308,6 +310,8 @@ export function QueryControls({ client, query, onQueryChange, groups, hierarchy,
     {toolbarToggle}
   </div>;
   const textFilter = <>
+    {onClutterChange && <label className="check-row"><input type="checkbox" checked={!!query.clutter}
+      onChange={e => onClutterChange(e.target.checked)} /> Clutter filter</label>}
     <TextFilters {...textDrafts} onApply={applyTextFilter} />
     <label>Completeness <select aria-label="File completeness" value={filterValue("completeness", "eq")} onChange={e => quickFilter("completeness", "eq", e.target.value)}>
       <option value="">Any</option>{COMPLETENESS_FILTERS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
@@ -381,6 +385,7 @@ export function QueryControls({ client, query, onQueryChange, groups, hierarchy,
   const ruleExpr = chips ? together("and", [...selectors, branch, !!phraseText && { node: "or", value: [{ node: "leaf", value: { op: "contains", field: "subject", value: phraseText.toLowerCase() } },
     { node: "leaf", value: { op: "matches", field: "filename", value: phraseText.replace(/[*?\\]/g, "\\$&") } }] }]) : null;
   const appliedFilters = chips && <div className="filter-chips" aria-label="Applied filters" role="group">
+    {query.clutter && onClutterChange && <button type="button" className="chip" aria-label="Turn off clutter filter" onClick={() => onClutterChange(false)}>Clutter filter <CloseIcon size={14} /></button>}
     {phrase && <button type="button" className="chip" aria-label={"Remove search " + phrase} onClick={() => onQueryChange({ ...query, phrase: "" })}>“{phrase}” <CloseIcon size={14} /></button>}
     {selectors.map((s, i) => {
       const words = describe(s), filter = readFilter(s);
@@ -400,7 +405,7 @@ export function QueryControls({ client, query, onQueryChange, groups, hierarchy,
     {ast.set_gate && !ownSets && <button type="button" className="chip" onClick={() => update({ set_gate: null })} aria-label={"Remove set filter: " + describeSetGate(ast.set_gate)}>{describeSetGate(ast.set_gate)} <CloseIcon size={14} /></button>}
     {!ast.include_singletons_in_sets && !ownSets && <button type="button" className="chip" aria-label="Include files that belong to no sequence" onClick={() => update({ include_singletons_in_sets: true })}>Only sequences <CloseIcon size={14} /></button>}
     {branch && <button type="button" className="chip" aria-label={"Remove category " + describe(branch)} onClick={() => onQueryChange({ ...query, branch: null })}>{describe(branch)} <CloseIcon size={14} /></button>}
-    <button type="button" className="link-button" onClick={() => onQueryChange(clearBrowseFilters(query))}>Clear all</button>
+    <button type="button" className="link-button" onClick={() => { if (query.clutter) onClutterChange?.(false); onQueryChange(clearBrowseFilters(query)); }}>Clear all</button>
     {buildRule && ruleExpr && <button type="button" className="link-button" title="Opens the rule builder with these filters, to hide, block or protect such files" onClick={() => buildRule({ axis: "hide", expr: ruleExpr, contentType: ast.content_type })}>Make a rule…</button>}
   </div>;
 

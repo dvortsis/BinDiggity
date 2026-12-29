@@ -1,0 +1,150 @@
+import { useEffect, useState } from "react";
+import type { ApiClient } from "../api";
+import type { ProviderDto, UsenetQolSettings } from "../contracts";
+import { useOperation } from "./FileDetails";
+import { ReadStatus, useResource } from "./WorkspacePanels";
+
+/** One full-document PUT across the four tabs. Only publish the normalized response. */
+export function useUsenetSettings(client: ApiClient, enabled: boolean) {
+  const supported = enabled && typeof client.getUsenetQolSettings === "function";
+  const resource = useResource(async () => {
+    const data = await client.getUsenetQolSettings();
+    if (!data?.clutter_hygiene || !data.provider_routing || !data.disk_and_io || !data.archive_trap_warnings ||
+      !data.volume_gap_detection || !data.propagation_delay || !data.par2_deobfuscation) throw new Error("Usenet settings unavailable.");
+    return data;
+  }, false);
+  const { refresh, setData } = resource;
+  useEffect(() => {
+    if (!supported) return;
+    // Let Strict Mode finish its mount check before issuing the initial read.
+    let current = true;
+    queueMicrotask(() => { if (current) void refresh(); });
+    return () => { current = false; };
+  }, [supported, refresh, client]);
+  const op = useOperation();
+  const [saved, setSaved] = useState("");
+  const [revision, setRevision] = useState(0);
+  function save(title: string, settings: UsenetQolSettings) {
+    setSaved("");
+    void op.run(async () => {
+      const confirmed = await client.updateUsenetQolSettings(settings);
+      setData(confirmed);
+      setRevision(n => n + 1);
+      setSaved(title);
+    });
+  }
+  return { ...resource, supported, save, saved, revision, saving: op.busy, saveError: op.error };
+}
+export type UsenetState = ReturnType<typeof useUsenetSettings>;
+
+const titles = {
+  Providers: "Provider routing",
+  Browsing: "Clutter filter and warnings",
+  Automation: "Propagation and filenames",
+  Storage: "Free space and background I/O",
+};
+
+type PanelProps = { tab: keyof typeof titles; qol?: UsenetState; providers?: ProviderDto[] };
+
+export function UsenetPanel({ tab, qol, providers = [] }: PanelProps) {
+  if (!qol?.supported) return null;
+  const title = titles[tab];
+  return <section className="panel" aria-label={title}><h2>{title}</h2>
+    <ReadStatus {...qol} loading={!qol.data && !qol.error} retry={qol.refresh} />
+    {qol.data && <SettingsForm key={qol.revision + JSON.stringify(qol.data)} tab={tab} providers={providers} settings={qol.data} state={qol} />}
+    {qol.saveError && <p role="alert">{qol.saveError}</p>}
+  </section>;
+}
+
+function SettingsForm({ tab, settings, providers, state }: {
+  tab: PanelProps["tab"]; settings: UsenetQolSettings; providers: ProviderDto[]; state: UsenetState;
+}) {
+  const [dirty, setDirty] = useState(false);
+  const title = titles[tab];
+  const { provider_routing: routing, propagation_delay: delay, archive_trap_warnings: traps,
+    clutter_hygiene: clutter, disk_and_io: disk } = settings;
+  const toggle = (label: string, name: string, checked: boolean) =>
+    <label className="check-row"><input type="checkbox" name={name} defaultChecked={checked} /> {label}</label>;
+  const number = (label: string, name: string, value: number | null, min: number, max: number, provider?: string) =>
+    <label>{label}<input type="number" name={name} min={min} max={max} step={1} required={provider === undefined}
+      aria-label={provider === undefined ? undefined : label + " for " + provider} defaultValue={value ?? ""} /></label>;
+  const extensions = (label: string, name: string, list: string[]) =>
+    <label className="field wide">{label}<input type="text" name={name} defaultValue={list.join(", ")} />
+      <small>Up to 100 extensions without dots, separated by commas or spaces.</small></label>;
+
+  function submit(data: FormData) {
+    const checked = (key: string) => data.has(key);
+    const count = (key: string) => Number(data.get(key));
+    const list = (key: string) => String(data.get(key)).split(/[,\s]+/).filter(Boolean);
+    const next = { ...settings };
+    if (tab === "Providers") {
+      const overrides = { ...routing.overrides };
+      for (const { endpoint_id: id } of providers) {
+        const priority = data.get("priority-" + id) ? count("priority-" + id) : null;
+        const max_retention_days = data.get("retention-" + id) ? count("retention-" + id) : null;
+        if (priority === null && max_retention_days === null) delete overrides[id];
+        else overrides[id] = { priority, max_retention_days };
+      }
+      next.provider_routing = { ...routing, priority_tiers_enabled: checked("tiers"), retention_skip_enabled: checked("skip"), overrides };
+    } else if (tab === "Browsing") {
+      next.clutter_hygiene = { ...clutter, enabled: checked("clutter"), hide_tiny_files: checked("tiny"),
+        tiny_file_max_bytes: count("bytes"), hide_companion_junk: checked("companions"), companion_extensions: list("extensions"),
+        hide_crosspost_floods: checked("floods"), max_crosspost_groups: count("groups") };
+      next.archive_trap_warnings = { ...traps, enabled: checked("traps"), dangerous_extensions: list("dangerous") };
+      next.volume_gap_detection = { enabled: checked("gaps") };
+    } else if (tab === "Automation") {
+      next.propagation_delay = { ...delay, enabled: checked("delay"), min_post_age_minutes: count("age"),
+        retry_window_minutes: count("window"), retry_delay_minutes: count("retry") };
+      next.par2_deobfuscation = { enabled: checked("par2") };
+    } else {
+      next.disk_and_io = { ...disk, custom_free_space_enabled: checked("floor"), min_free_download_mib: count("download"),
+        min_free_crawl_mib: count("crawl"), background_io_priority_enabled: checked("background") };
+    }
+    state.save(title, next);
+  }
+
+  return <form onChange={() => setDirty(true)} onSubmit={e => { e.preventDefault(); submit(new FormData(e.currentTarget)); }}>
+    <fieldset className="provider-fields" disabled={state.saving || state.pending || state.stale}>
+      {tab === "Providers" && <>
+        {toggle("Use provider priority tiers", "tiers", routing.priority_tiers_enabled)}
+        {toggle("Skip providers beyond their retention", "skip", routing.retention_skip_enabled)}
+        <small>Lower numbers go first. Leave a field blank to use the provider default.</small>
+        {providers.map(({ endpoint_id: id, name }) => <div className="form-grid" key={id}>
+          <h3 className="field-wide">{name}</h3>
+          {number("Priority (0–99)", "priority-" + id, routing.overrides[id]?.priority ?? null, 0, 99, name)}
+          {number("Max retention (days)", "retention-" + id, routing.overrides[id]?.max_retention_days ?? null, 1, 10000, name)}
+        </div>)}
+      </>}
+      {tab === "Browsing" && <>
+        {toggle("Enable clutter filter", "clutter", clutter.enabled)}
+        <small>Choose what to hide. You can turn the filter off temporarily in Browse under Filters.</small>
+        {toggle("Hide tiny files", "tiny", clutter.hide_tiny_files)}
+        {number("Maximum tiny file size (bytes)", "bytes", clutter.tiny_file_max_bytes, 1, 1073741824)}
+        {toggle("Hide companion files", "companions", clutter.hide_companion_junk)}
+        {extensions("Companion extensions", "extensions", clutter.companion_extensions)}
+        {toggle("Hide crosspost floods", "floods", clutter.hide_crosspost_floods)}
+        {number("Maximum crosspost groups", "groups", clutter.max_crosspost_groups, 2, 50)}
+        <h3>Warnings</h3>
+        {toggle("Warn about archive traps", "traps", traps.enabled)}
+        {extensions("Dangerous extensions", "dangerous", traps.dangerous_extensions)}
+        {toggle("Warn about missing volumes in sets", "gaps", settings.volume_gap_detection.enabled)}
+      </>}
+      {tab === "Automation" && <>
+        {toggle("Enable propagation delay", "delay", delay.enabled)}
+        <small>Wait for new posts to reach providers before downloading. Retry missing articles within the window.</small>
+        {number("Minimum post age (minutes)", "age", delay.min_post_age_minutes, 0, 1440)}
+        {number("Retry window (minutes)", "window", delay.retry_window_minutes, 1, 1440)}
+        {number("Retry delay (minutes)", "retry", delay.retry_delay_minutes, 1, 240)}
+        {toggle("Use PAR2 to restore scrambled filenames for non-archive files", "par2", settings.par2_deobfuscation.enabled)}
+      </>}
+      {tab === "Storage" && <>
+        {toggle("Use custom free space limits", "floor", disk.custom_free_space_enabled)}
+        {number("Pause downloads below (MiB)", "download", disk.min_free_download_mib, 256, 1048576)}
+        {number("Pause crawls below (MiB)", "crawl", disk.min_free_crawl_mib, 512, 1048576)}
+        {toggle("Use background I/O priority on Windows", "background", disk.background_io_priority_enabled)}
+      </>}
+      <div className="form-actions"><button className="primary-btn" type="submit" disabled={!dirty}>Save {tab === "Providers" ? "provider" : tab.toLowerCase()} settings</button>
+        <span role="status">{state.saving ? "Saving…" : !dirty && state.saved === title ? "Saved" : ""}</span></div>
+    </fieldset>
+  </form>;
+}
