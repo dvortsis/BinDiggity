@@ -41,7 +41,7 @@ it("shows pictures in the rows of the list in the size that was chosen, and reme
   for (const [size, edge] of [["Small", 256], ["Medium", 256], ["Large", 256]] as const) {
     first.press(size);
     expect(first.table()!.dataset.thumbnails).toBe(size.toLowerCase());
-    expect(first.host.querySelector(".row-picture img")!.getAttribute("src")).toBe(client.thumbnailUrl("7", edge));
+    expect(first.host.querySelector(".row-picture img")!.getAttribute("src")).toBe(client.thumbnailUrl("7", edge, false));
   }
   first.press("Grid view");
   expect(first.choice()).toBeUndefined();

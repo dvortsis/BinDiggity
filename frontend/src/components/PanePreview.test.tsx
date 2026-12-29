@@ -91,16 +91,16 @@ describe("the preview of a file", () => {
     const preview = (file: FileRowDto) => <FilePreview client={new ApiClient()} file={file} showIcons onOpen={onOpen} />;
     const { host, render } = mount(preview(photo));
     const sources = () => [...host.querySelectorAll("img")].map(image => image.getAttribute("src"));
-    expect(sources()).toEqual(["/api/v1/media/7/thumbnail?edge=512"]);
+    expect(sources()).toEqual(["/api/v1/media/7/thumbnail?edge=512&include_duration=false"]);
     act(() => { vi.advanceTimersByTime(200); });
     render(preview({ ...photo, file_id: "8" }));
     act(() => { vi.advanceTimersByTime(200); });
-    expect(sources()).toEqual(["/api/v1/media/8/thumbnail?edge=512"]);
+    expect(sources()).toEqual(["/api/v1/media/8/thumbnail?edge=512&include_duration=false"]);
     act(() => { vi.advanceTimersByTime(200); });
-    expect(sources()).toEqual(["/api/v1/media/8/thumbnail?edge=512", "/api/v1/media/8"]);
+    expect(sources()).toEqual(["/api/v1/media/8/thumbnail?edge=512&include_duration=false", "/api/v1/media/8"]);
     // A photo that the browser cannot show leaves the thumbnail.
     act(() => { host.querySelectorAll("img")[1].dispatchEvent(new Event("error")); });
-    expect(sources()).toEqual(["/api/v1/media/8/thumbnail?edge=512"]);
+    expect(sources()).toEqual(["/api/v1/media/8/thumbnail?edge=512&include_duration=false"]);
     act(() => host.querySelector<HTMLElement>(".inspector-photo")!.click());
     expect(onOpen).toHaveBeenCalledOnce();
   });

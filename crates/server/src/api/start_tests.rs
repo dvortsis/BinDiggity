@@ -162,3 +162,103 @@ fn everything_is_refused_until_the_rules_can_be_read_again() {
     });
     assert_eq!(left, [false, true, true]);
 }
+
+#[tokio::test]
+async fn thumbnail_duration_and_revocation_on_warm_and_stored_requests() {
+    struct Picture(Arc<AuthManager>);
+    impl ThumbnailDecoder for Picture {
+        fn decode_thumbnail(
+            &self,
+            _: &[u8],
+            edge: u32,
+            _: std::time::Duration,
+        ) -> Result<Vec<u8>, ContractError> {
+            // The catalog still allows access. Only the final auth check can catch this.
+            if edge == 16 {
+                self.0.mark_policy_sync_failed();
+            }
+            Ok(vec![0xff, 0xd8, 0xff])
+        }
+    }
+    let s = started();
+    let state = &s.state;
+    let id = FileId(2);
+    s.sql("UPDATE files SET content_type='photos' WHERE file_id IN (2,3);
+           INSERT INTO file_media_facts(file_id,container,duration_ms,duration_conflict,evidence,read_at_utc)
+           VALUES(2,'matroska',754000,0,'verified_bytes',1)");
+    FilesystemIntentManager::new(&s.root, &state.catalog)
+        .publish(
+            id,
+            DestinationRoot::Downloads,
+            "copy.jpg",
+            &b"a picture"[..],
+        )
+        .unwrap();
+    FilesystemIntentManager::new(&s.root, &state.catalog)
+        .publish(
+            FileId(3),
+            DestinationRoot::Downloads,
+            "other.jpg",
+            &b"another picture"[..],
+        )
+        .unwrap();
+    state.attach_thumbnail_decoder(Arc::new(Picture(state.auth.clone())));
+    let mut headers = HeaderMap::new();
+    headers.insert(header::HOST, "127.0.0.1:1".parse().unwrap());
+    headers.insert(header::ORIGIN, "http://127.0.0.1:1".parse().unwrap());
+    let session = state.auth.bootstrap_windows(&headers, "test").unwrap();
+    headers.insert(
+        header::COOKIE,
+        format!("{}={}", state.auth.cookie_name(), session.token)
+            .parse()
+            .unwrap(),
+    );
+    headers.insert("x-csrf-token", session.csrf_token.parse().unwrap());
+    let thumbnail = |file, query| {
+        media_thumbnail_handler(
+            State(state.clone()),
+            Path(file),
+            headers.clone(),
+            Query(serde_json::from_value(query).unwrap()),
+        )
+    };
+    let request = |query| thumbnail(2, query);
+    let media = &state.media_coordinator;
+    assert_eq!(media.cache_stats().thumbnail_budget_bytes, 32 * 1024 * 1024);
+    let response = request(json!({})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-media-duration-ms"], "754000");
+    for stored in [false, true] {
+        let response = request(json!({"stored":stored,"include_duration":false})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key("x-media-duration-ms"));
+    }
+    assert_eq!(media.thumbnail_metrics().duration_lookups, 1);
+    assert!(!state.auth.is_file_blocked(id));
+    assert_eq!(
+        block_file_handler(State(state.clone()), Path(2), headers.clone())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    for stored in [false, true] {
+        assert_eq!(
+            request(json!({"stored":stored})).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(media.thumbnail_metrics().cache_entries, 0);
+    assert_eq!(media.cache_stats().thumbnail_disk_entries, 0);
+
+    assert_eq!(thumbnail(3, json!({})).await.status(), StatusCode::OK);
+    assert_eq!(
+        thumbnail(3, json!({"edge":16})).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    for stored in [false, true] {
+        assert_eq!(
+            thumbnail(3, json!({"stored":stored})).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+}

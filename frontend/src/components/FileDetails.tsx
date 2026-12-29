@@ -78,21 +78,21 @@ const SETTLE_MS = 100;
 const AHEAD_PX = 250;
 
 /** Whether the picture of a tile may be asked for: in its turn, and only until the tile leaves the view. */
-function usePhotoTurn(tile: RefObject<HTMLElement | null>, needed: boolean, settleMs: number) {
+function usePhotoTurn(tile: RefObject<HTMLElement | null>, needed: string | null, settleMs: number) {
   const everywhere = typeof IntersectionObserver === "undefined";
-  const [turn, setTurn] = useState(false);
+  const [turn, setTurn] = useState<string | null>(null);
   const settle = useRef(settleMs);
   settle.current = settleMs;
   useEffect(() => {
     if (!needed || everywhere || !tile.current) return;
     return loadInView(tile.current, settle.current, signal => {
       loadPhoto(() => new Promise<void>(finished => {
-        signal.addEventListener("abort", () => { setTurn(false); finished(); });
-        setTurn(true);
+        signal.addEventListener("abort", () => { setTurn(null); finished(); });
+        setTurn(needed);
       }), signal).catch(() => { /* It left the view before its turn. */ });
     }, AHEAD_PX);
   }, [tile, needed, everywhere]);
-  return everywhere || turn;
+  return everywhere || turn === needed;
 }
 
 /** For the `ref` of a picture. The browser would go on loading one that was taken off the page. */
@@ -104,23 +104,26 @@ export function stopWhenGone(img: HTMLImageElement | null) {
 /** `width` is about how wide the picture is shown, in CSS pixels. */
 export function PhotoThumbnail({ client, file, width }: { client: ApiClient; file: FileRowDto; width: number }) {
   const [failed, setFailed] = useState<readonly string[]>([]);
-  const [loadedId, setLoadedId] = useState<DecimalId | null>(null);
+  const [shown, setShown] = useState<{ id: DecimalId; url: string } | null>(null);
   const edge = thumbnailEdge(width);
-  const wanted = client.thumbnailUrl(file.file_id, edge);
+  const wanted = client.thumbnailUrl(file.file_id, edge, false);
   // A list may have stored the smaller size already, which is better than nothing.
-  const smaller = edge === 512 ? client.storedThumbnailUrl(file.file_id, 256) : wanted;
+  const smaller = edge === 512 ? client.storedThumbnailUrl(file.file_id, 256, false) : wanted;
   const url = failed.includes(wanted) ? smaller : wanted;
   const unavailable = failed.includes(url);
   useReconnected(() => { if (unavailable) setFailed([]); });
-  const loaded = loadedId === file.file_id;
+  const displayed = shown?.id === file.file_id ? shown.url : null;
   const tile = useRef<HTMLSpanElement>(null);
-  // A tile that already showed a picture is being looked at, so its next one does not wait.
-  const turn = usePhotoTurn(tile, !loaded && !unavailable, loadedId === null ? SETTLE_MS : 0);
+  // A resize skips settling, but still needs a queue slot for the new source.
+  const pending = displayed !== url && !unavailable ? url : null;
+  const turn = usePhotoTurn(tile, pending, shown === null ? SETTLE_MS : 0);
   if (unavailable) return <span ref={tile} className="thumbnail-placeholder"><ImageIcon />Thumbnail unavailable</span>;
   // Without a source the browser gives up the request, which leaves its place to a tile in view.
   return <span ref={tile} className="media-tile">
-    <img ref={stopWhenGone} loading="lazy" className="photo-thumbnail" src={turn || loaded ? url : undefined} alt={fileName(file)} data-loaded={loaded || undefined}
-      onLoad={() => setLoadedId(file.file_id)} onError={() => setFailed(urls => [...urls, url])} />
+    {displayed && <img key={displayed} ref={stopWhenGone} className="photo-thumbnail" src={displayed} alt={fileName(file)} data-loaded="true" />}
+    {pending && (!displayed || turn) && <img key={pending} ref={stopWhenGone} loading="lazy" className="photo-thumbnail"
+      src={turn ? pending : undefined} alt={displayed ? "" : fileName(file)} style={displayed ? { position: "absolute", opacity: 0 } : undefined}
+      onLoad={() => setShown({ id: file.file_id, url: pending })} onError={() => setFailed(urls => [...urls, pending])} />}
     {file.extension?.replace(/^\./, "").toLowerCase() === "gif" && <span className="badge tile-badge" aria-hidden="true">GIF</span>}
   </span>;
 }

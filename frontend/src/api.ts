@@ -620,8 +620,8 @@ export class ApiClient {
     await response.body?.cancel();
   }
 
-  thumbnailUrl(fileId: DecimalId, edge: 256 | 512 = 256): string {
-    return `${this.mediaUrl(fileId)}/thumbnail?edge=${edge}`;
+  thumbnailUrl(fileId: DecimalId, edge: 256 | 512 = 256, includeDuration?: boolean): string {
+    return `${this.mediaUrl(fileId)}/thumbnail?edge=${edge}` + (includeDuration === false ? "&include_duration=false" : "");
   }
 
   /** The caller must revoke `url`. */
@@ -633,8 +633,8 @@ export class ApiClient {
   }
 
   /** Only a thumbnail that exists already. It is never made for this. */
-  storedThumbnailUrl(fileId: DecimalId, edge: 256 | 512 = 512): string {
-    return this.thumbnailUrl(fileId, edge) + "&stored=true";
+  storedThumbnailUrl(fileId: DecimalId, edge: 256 | 512 = 512, includeDuration?: boolean): string {
+    return this.thumbnailUrl(fileId, edge, includeDuration) + "&stored=true";
   }
 
   getThumbnailSettings(): Promise<ThumbnailSettingsDto> {

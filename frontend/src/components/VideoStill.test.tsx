@@ -35,8 +35,8 @@ function show(...ids: string[]) {
   }));
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
-  const render = (next: string[]) => act(() => root.render(<>{next.map((id, i) =>
-    <VideoStill key={i} client={client} file={video(id)} width={236}><b>MKV</b></VideoStill>)}</>));
+  const render = (next: string[], width = 236) => act(() => root.render(<>{next.map((id, i) =>
+    <VideoStill key={i} client={client} file={video(id)} width={width}><b>MKV</b></VideoStill>)}</>));
   render(ids);
   onTestFinished(() => { act(() => root.unmount()); host.remove(); });
   const tiles = () => [...host.querySelectorAll(".media-tile")];
@@ -51,11 +51,23 @@ describe("video stills", () => {
     see(0); await wait(200); see(0, false); await wait(1000);
     expect(requests).toHaveLength(0);
     see(0); await wait(300);
-    expect(requests).toMatchObject([{ id: "7", edge: 256 }]);
+    expect(requests).toMatchObject([{ id: "7", edge: 512 }]);
     expect(host.querySelector("img")).toBeNull();
     await act(async () => requests[0].answer({ url: "blob:one", durationMs: 754_000 }));
     expect(tiles()[0].querySelector("img")!.getAttribute("src")).toBe("blob:one");
     expect(tiles()[0].querySelector(".tile-length")!.textContent).toBe("12:34");
+  });
+
+  it("keeps the same 512 still across resizes during and after loading", async () => {
+    const { render, see, wait, host } = show("7");
+    see(0); await wait(300);
+    render(["7"], 400);
+    expect(requests[0].signal.aborted).toBe(false);
+    await act(async () => requests[0].answer({ url: "blob:still", durationMs: null }));
+    render(["7"], 150);
+    await wait(300);
+    expect(requests).toMatchObject([{ id: "7", edge: 512 }]);
+    expect(host.querySelector("img")!.getAttribute("src")).toBe("blob:still");
   });
 
   it("load two at a time, and a tile out of view gives up its turn", async () => {

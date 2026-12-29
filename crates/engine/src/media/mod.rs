@@ -22,6 +22,9 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
+mod thumbnail_metrics;
+use thumbnail_metrics::Metrics;
+pub use thumbnail_metrics::{Microseconds, ThumbnailMetrics};
 mod thumb_store;
 use thumb_store::ThumbStore;
 pub use thumb_store::thumbnail_type;
@@ -158,13 +161,18 @@ fn copy_error(err: &ContractError) -> ContractError {
 async fn cached<K: Copy + Eq + Hash>(
     cache: &Mutex<Cache<K>>,
     key: K,
+    metrics: Option<&Metrics>,
     load: impl Future<Output = Reply>,
 ) -> (Reply, bool) {
     let mut load = std::pin::pin!(load);
     loop {
         let (leader, mut receiver) = {
+            let _lookup = metrics.map(|m| m.cache_lookup_us.start());
             let mut state = cache.lock().unwrap();
             if let Some(bytes) = state.hit(key) {
+                if let Some(m) = metrics {
+                    m.ram_hits.fetch_add(1, Ordering::Relaxed);
+                }
                 return (Ok(bytes), false);
             }
             if let Some(flight) = state.flights.get(&key) {
@@ -215,6 +223,8 @@ pub enum Purpose {
     /// A neighbour of the open file, at most `limit` bytes.
     Prefetch { limit: u64 },
 }
+
+pub const DEFAULT_THUMBNAIL_RAM_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Space for thumbnails kept on disk.
 const THUMBNAIL_DISK_BUDGET: u64 = 512 * MIB;
@@ -294,6 +304,7 @@ pub struct MediaCoordinator {
     governor: Arc<NetworkGovernor>,
     sources: Mutex<Sources>,
     payloads: Mutex<Cache<FileId>>,
+    metrics: Arc<Metrics>,
     thumbnails: Mutex<Cache<(FileId, u32)>>,
     failed_thumbnails: FailedThumbnails,
     stills: Arc<tokio::sync::Semaphore>,
@@ -348,6 +359,7 @@ impl MediaCoordinator {
             governor: Arc::default(),
             sources: Mutex::default(),
             payloads: Mutex::new(Cache::new(payload_budget_bytes)),
+            metrics: Default::default(),
             thumbnails: Mutex::new(Cache::new(thumbnail_budget_bytes)),
             failed_thumbnails: Default::default(),
             stills: Arc::new(tokio::sync::Semaphore::new(still::MAX_STILLS)),
@@ -566,7 +578,7 @@ impl MediaCoordinator {
         if let Err(err) = self.check_access(file_id) {
             return (Err(err), true);
         }
-        let (reply, led) = cached(&self.payloads, file_id, async {
+        let (reply, led) = cached(&self.payloads, file_id, None, async {
             let root = self.storage_root();
             let pools = match purpose {
                 Purpose::Requested => self.pools(),
@@ -775,11 +787,12 @@ impl MediaCoordinator {
     }
 
     pub async fn get_or_create_thumbnail(&self, file_id: FileId, edge: u32) -> Reply {
+        let _total = self.metrics.total_us.start();
         if !(16..=512).contains(&edge) {
             return Err(ContractError::InvalidQuery("invalid thumbnail edge".into()));
         }
         let decoder = self.sources.lock().unwrap().decoder.clone();
-        match self.check_access(file_id) {
+        match self.metrics.check_access(&self.catalog, file_id) {
             // An unknown file can only be served once a decoder is available.
             Err(ContractError::InvalidQuery(_)) if decoder.is_none() => {}
             access => access?,
@@ -789,14 +802,19 @@ impl MediaCoordinator {
                 "no sandboxed thumbnail decoder attached".into(),
             )
         })?;
-        let result = cached(&self.thumbnails, (file_id, edge), async {
-            let thumb = self.load_thumbnail(decoder, file_id, edge).await?;
-            self.check_access(file_id)?;
-            Ok(Arc::new(thumb))
-        })
+        let result = cached(
+            &self.thumbnails,
+            (file_id, edge),
+            Some(&self.metrics),
+            async {
+                let thumb = self.load_thumbnail(decoder, file_id, edge).await?;
+                self.metrics.check_access(&self.catalog, file_id)?;
+                Ok(Arc::new(thumb))
+            },
+        )
         .await
         .0?;
-        self.check_access(file_id)?;
+        self.metrics.check_access(&self.catalog, file_id)?;
         Ok(result)
     }
 
@@ -806,20 +824,33 @@ impl MediaCoordinator {
         file_id: FileId,
         edge: u32,
     ) -> Result<Option<Bytes>, ContractError> {
-        self.check_access(file_id)?;
-        let held = self.thumbnails.lock().unwrap().hit((file_id, edge));
+        let _total = self.metrics.total_us.start();
+        self.metrics.check_access(&self.catalog, file_id)?;
+        let held = {
+            let _lookup = self.metrics.cache_lookup_us.start();
+            self.thumbnails.lock().unwrap().hit((file_id, edge))
+        };
+        if held.is_some() {
+            self.metrics.ram_hits.fetch_add(1, Ordering::Relaxed);
+        }
         let stored = match (held, self.thumb_store()) {
             (None, Some(store)) => {
                 let catalog = self.catalog.clone();
+                let metrics = self.metrics.clone();
                 blocking(move || {
                     let (evidence, _) = source_evidence(&catalog, file_id)?;
-                    Ok(store.get(file_id, edge, evidence).map(Arc::new))
+                    let _read = metrics.disk_read_us.start();
+                    let bytes = store.get(file_id, edge, evidence);
+                    if bytes.is_some() {
+                        metrics.disk_exact_hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(bytes.map(Arc::new))
                 })
                 .await?
             }
             (held, _) => held,
         };
-        self.check_access(file_id)?;
+        self.metrics.check_access(&self.catalog, file_id)?;
         Ok(stored)
     }
 
@@ -831,22 +862,50 @@ impl MediaCoordinator {
         edge: u32,
     ) -> Result<Vec<u8>, ContractError> {
         let store = self.thumb_store();
-        let (evidence, encoded, video) = {
+        enum Source {
+            Exact(Vec<u8>),
+            Larger(Vec<u8>),
+            Original { video: bool },
+        }
+        let (evidence, encoded, source) = {
             let catalog = self.catalog.clone();
+            let store = store.clone();
+            let metrics = self.metrics.clone();
             blocking(move || {
+                // source_evidence returns owned values, releasing its reader before disk I/O.
                 let (evidence, encoded) = source_evidence(&catalog, file_id)?;
-                Ok((evidence, encoded, is_video(&catalog, file_id)?))
+                if let Some(store) = store {
+                    let _read = metrics.disk_read_us.start();
+                    if let Some(bytes) = store.get(file_id, edge, evidence) {
+                        metrics.disk_exact_hits.fetch_add(1, Ordering::Relaxed);
+                        return Ok((evidence, encoded, Source::Exact(bytes)));
+                    }
+                    if edge < LARGEST_THUMBNAIL
+                        && let Some(bytes) = store.get(file_id, LARGEST_THUMBNAIL, evidence)
+                    {
+                        metrics.disk_larger_hits.fetch_add(1, Ordering::Relaxed);
+                        return Ok((evidence, encoded, Source::Larger(bytes)));
+                    }
+                }
+                Ok((
+                    evidence,
+                    encoded,
+                    Source::Original {
+                        video: is_video(&catalog, file_id)?,
+                    },
+                ))
             })
             .await?
         };
         let keep = {
             let (store, catalog) = (store.clone(), self.catalog.clone());
+            let metrics = self.metrics.clone();
             move |thumb: Vec<u8>| {
                 if let Some(store) = store {
                     store.put(file_id, edge, evidence, &thumb);
                     // A block that came meanwhile has already emptied the store. This runs even
                     // when nobody waits for the thumbnail any more.
-                    if let Err(err) = check_access(&catalog, file_id) {
+                    if let Err(err) = metrics.check_access(&catalog, file_id) {
                         store.remove_files([file_id]);
                         return Err(err);
                     }
@@ -854,30 +913,35 @@ impl MediaCoordinator {
                 Ok(thumb)
             }
         };
-        let decode = |bytes: Bytes| {
-            let (decoder, keep) = (decoder.clone(), keep.clone());
-            blocking(move || {
-                keep(decoder.decode_thumbnail(&bytes, edge, Duration::from_secs(5))?)
-            })
+        let decode =
+            |bytes: Bytes| {
+                let metrics = self.metrics.clone();
+                let (decoder, keep) = (decoder.clone(), keep.clone());
+                blocking(move || {
+                    keep(metrics.decode(|| {
+                        decoder.decode_thumbnail(&bytes, edge, Duration::from_secs(5))
+                    })?)
+                })
+            };
+        let video = match source {
+            Source::Exact(bytes) => return Ok(bytes),
+            Source::Original { video } => video,
+            Source::Larger(larger) => {
+                match decode(Arc::new(larger)).await {
+                    Ok(thumb) => return Ok(thumb),
+                    Err(err @ ContractError::Unauthorized(_)) => return Err(err),
+                    Err(_) => {}
+                }
+                let catalog = self.catalog.clone();
+                blocking(move || is_video(&catalog, file_id)).await?
+            }
         };
-        if let Some(store) = store {
-            let (stored, larger) = blocking(move || {
-                let stored = store.get(file_id, edge, evidence);
-                let larger = (stored.is_none() && edge < LARGEST_THUMBNAIL)
-                    .then(|| store.get(file_id, LARGEST_THUMBNAIL, evidence))
-                    .flatten();
-                Ok((stored, larger))
-            })
-            .await?;
-            if let Some(stored) = stored {
-                return Ok(stored);
-            }
-            if let Some(larger) = larger
-                && let Ok(thumb) = decode(Arc::new(larger)).await
-            {
-                return Ok(thumb);
-            }
-        }
+        let cold = if video {
+            &self.metrics.cold_video
+        } else {
+            &self.metrics.cold_photo
+        };
+        cold.fetch_add(1, Ordering::Relaxed);
         self.failed_thumbnails.recall(file_id, Instant::now())?;
         if video {
             if edge < LARGEST_THUMBNAIL {
@@ -1326,6 +1390,34 @@ mod tests {
         again.get_or_create_thumbnail(a, 256).await.unwrap();
         assert_eq!(decoder.0.lock().unwrap()[2], (large.len(), 256));
         assert_eq!(again.cache_stats().thumbnail_disk_entries, 3);
+        assert_eq!(
+            again.stored_thumbnail(a, 512).await.unwrap().unwrap(),
+            large
+        );
+        let stats = again.thumbnail_metrics();
+        assert_eq!(
+            (
+                stats.ram_hits,
+                stats.disk_exact_hits,
+                stats.disk_larger_hits
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            (stats.cold_photo, stats.cold_video, stats.decode_count),
+            (0, 0, 1)
+        );
+        assert_eq!((stats.cache_entries, stats.cache_bytes), (2, 14));
+        assert_eq!(stats.policy_checks, 9);
+        assert_eq!(media.thumbnail_metrics().cold_photo, 2);
+        for timing in [
+            stats.cache_lookup_us,
+            stats.disk_read_us,
+            stats.decode_us,
+            stats.total_us,
+        ] {
+            assert!(timing.max <= timing.cumulative);
+        }
 
         again.purge_file(a);
         assert_eq!(again.cache_stats().thumbnail_disk_entries, 1);
@@ -1333,6 +1425,66 @@ mod tests {
         again.purge_all();
         assert_eq!(again.cache_stats().thumbnail_disk_bytes, 0);
         drop((media, again));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_waiter_rechecks_access_even_after_the_leader_succeeded() {
+        let (dir, media) = with_downloads("thumbs_waiter_block", &[3]);
+        let id = FileId(1);
+        media.attach_thumbnail_decoder(Arc::new(JpegDecoder::default()));
+        let mut leader = Box::pin(media.get_or_create_thumbnail(id, 512));
+        let mut follower = Box::pin(media.get_or_create_thumbnail(id, 512));
+        tokio::select! {
+            biased;
+            _ = &mut leader => panic!("expected a load"),
+            _ = &mut follower => panic!("expected a waiter"),
+            _ = std::future::ready(()) => {}
+        }
+        leader.await.unwrap();
+        media.catalog.record_personal_block(id).unwrap();
+        media.purge_file(id);
+        assert!(matches!(
+            follower.await,
+            Err(ContractError::Unauthorized(_))
+        ));
+        assert_eq!(media.thumbnail_metrics().decode_count, 1);
+        assert_eq!(media.thumbnail_metrics().cache_entries, 0);
+        assert_eq!(media.cache_stats().thumbnail_disk_entries, 0);
+        drop(media);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_block_before_disk_results_are_delivered_denies_both_paths() {
+        let (dir, media) = with_downloads("thumbs_disk_block", &[3]);
+        let id = FileId(1);
+        media.attach_thumbnail_decoder(Arc::new(JpegDecoder::default()));
+        media.get_or_create_thumbnail(id, 256).await.unwrap();
+        media.thumbnails.lock().unwrap().purge(|_| true);
+        // Poll each request up to its disk read, then withhold both continuations.
+        let mut normal = Box::pin(media.get_or_create_thumbnail(id, 256));
+        let mut stored = Box::pin(media.stored_thumbnail(id, 256));
+        tokio::select! {
+            biased;
+            _ = &mut normal => panic!("expected a disk read"),
+            _ = &mut stored => panic!("expected a disk read"),
+            _ = std::future::ready(()) => {}
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while media.thumbnail_metrics().disk_exact_hits < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        media.catalog.record_personal_block(id).unwrap();
+        media.purge_file(id);
+        assert!(matches!(normal.await, Err(ContractError::Unauthorized(_))));
+        assert!(matches!(stored.await, Err(ContractError::Unauthorized(_))));
+        assert_eq!(media.thumbnail_metrics().cache_entries, 0);
+        assert_eq!(media.cache_stats().thumbnail_disk_entries, 0);
+        drop(media);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1352,10 +1504,15 @@ mod tests {
         }
         let (dir, media) = with_downloads("thumbs_block", &[3]);
         media.attach_thumbnail_decoder(Arc::new(Blocks(media.catalog.clone())));
-        assert!(matches!(
-            media.get_or_create_thumbnail(FileId(1), 256).await,
-            Err(ContractError::Unauthorized(_))
-        ));
+        let request = || media.get_or_create_thumbnail(FileId(1), 256);
+        let (leader, follower) = tokio::join!(biased; request(), request());
+        assert!(matches!(leader, Err(ContractError::Unauthorized(_))));
+        assert!(matches!(follower, Err(ContractError::Unauthorized(_))));
+        let stats = media.thumbnail_metrics();
+        assert_eq!(
+            (stats.decode_count, stats.cold_photo, stats.cache_entries),
+            (1, 1, 0)
+        );
         assert_eq!(media.cache_stats().thumbnail_disk_entries, 0);
         drop(media);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1470,8 +1627,8 @@ mod tests {
     async fn a_waiter_takes_over_a_cancelled_flight() {
         let cache = Mutex::new(Cache::new(1));
         let started = std::cell::Cell::new(0);
-        let mut first = Box::pin(cached(&cache, 1, std::future::pending()));
-        let mut second = Box::pin(cached(&cache, 1, async {
+        let mut first = Box::pin(cached(&cache, 1, None, std::future::pending()));
+        let mut second = Box::pin(cached(&cache, 1, None, async {
             started.set(started.get() + 1);
             Ok(Arc::new(vec![3, 4]))
         }));
@@ -1484,7 +1641,7 @@ mod tests {
             (&[3, 4][..], true, 1)
         );
         assert!(cache.lock().unwrap().flights.is_empty());
-        let bytes = cached(&cache, 1, async { Ok(Arc::new(vec![1, 2])) })
+        let bytes = cached(&cache, 1, None, async { Ok(Arc::new(vec![1, 2])) })
             .await
             .0
             .unwrap();

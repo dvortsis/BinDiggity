@@ -513,7 +513,7 @@ describe("BinDiggity browsing & grouping workspace", () => {
     }
     const card = root.querySelector("article")!;
     const image = card.querySelector("img.photo-thumbnail")!;
-    expect(image.getAttribute("src")).toBe("/api/v1/media/101/thumbnail?edge=256");
+    expect(image.getAttribute("src")).toBe("/api/v1/media/101/thumbnail?edge=256&include_duration=false");
     expect(image.getAttribute("loading")).toBe("lazy");
     act(() => image.dispatchEvent(new Event("error")));
     expect(card.querySelector("img.photo-thumbnail")).toBeNull();

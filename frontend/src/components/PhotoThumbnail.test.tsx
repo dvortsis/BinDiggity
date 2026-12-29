@@ -30,7 +30,7 @@ describe("photo thumbnails", () => {
     expect(thumbnailEdge(236, 1.25)).toBe(512);
     expect(thumbnailEdge(40, 3)).toBe(256);
     vi.stubGlobal("devicePixelRatio", 2);
-    expect(show(photo).image().getAttribute("src")).toBe("/api/v1/media/7/thumbnail?edge=512");
+    expect(show(photo).image().getAttribute("src")).toBe("/api/v1/media/7/thumbnail?edge=512&include_duration=false");
   });
 
   it("marks GIFs and nothing else", () => {
@@ -43,12 +43,13 @@ describe("photo thumbnails", () => {
   });
 
   it("appears once loaded, stays while a sharper one loads, and starts over for another file", () => {
-    const { image, render } = show(photo);
+    const { host, image, render } = show(photo);
     expect(image().hasAttribute("data-loaded")).toBe(false);
     act(() => image().dispatchEvent(new Event("load")));
     expect(image().hasAttribute("data-loaded")).toBe(true);
     render(photo, 400);
-    expect(image().getAttribute("src")).toContain("edge=512");
+    expect(image().getAttribute("src")).toContain("edge=256");
+    expect(host.querySelectorAll("img")[1].src).toContain("edge=512");
     expect(image().hasAttribute("data-loaded")).toBe(true);
     render({ ...photo, file_id: "8" });
     expect(image().hasAttribute("data-loaded")).toBe(false);
@@ -63,7 +64,7 @@ describe("photo thumbnails", () => {
   it("falls back to the stored smaller size when the sharp one cannot be loaded", () => {
     const { host, image } = show(photo, 400);
     act(() => image().dispatchEvent(new Event("error")));
-    expect(image().getAttribute("src")).toBe("/api/v1/media/7/thumbnail?edge=256&stored=true");
+    expect(image().getAttribute("src")).toBe("/api/v1/media/7/thumbnail?edge=256&include_duration=false&stored=true");
     act(() => image().dispatchEvent(new Event("error")));
     expect(host.textContent).toBe("Thumbnail unavailable");
   });
@@ -77,6 +78,38 @@ describe("photo thumbnails", () => {
       await Promise.resolve();
       expect(picture.hasAttribute("src")).toBe(complete);
     }
+  });
+
+  it("queues resizes behind four loads and swaps images only after the replacement loads", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(private readonly report: (entries: { isIntersecting: boolean }[]) => void) {}
+      observe() { this.report([{ isIntersecting: true }]); }
+      disconnect() {}
+    });
+    const wait = () => act(() => vi.advanceTimersByTimeAsync(100));
+    const { host, image, render } = show(photo);
+    await wait();
+    const small = image();
+    act(() => small.dispatchEvent(new Event("load")));
+    const others = Array.from({ length: 4 }, (_, i) => show({ ...photo, file_id: String(i) }));
+    await wait();
+    expect(others.every(tile => tile.image().hasAttribute("src"))).toBe(true);
+    render(photo, 400); await wait();
+    expect(host.querySelectorAll("img")).toHaveLength(1);
+    expect(image()).toBe(small);
+    expect(small.src).toContain("edge=256");
+    act(() => others[0].image().dispatchEvent(new Event("load"))); await wait();
+    const large = host.querySelectorAll("img")[1];
+    expect(large.src).toContain("edge=512");
+    expect(image()).toBe(small);
+    expect(small.dataset.loaded).toBe("true");
+    act(() => large.dispatchEvent(new Event("load")));
+    render(photo, 420); await wait();
+    expect(host.querySelectorAll("img")).toHaveLength(1);
+    expect(image()).toBe(large);
+    expect(large.dataset.loaded).toBe("true");
   });
 
   it("loads four at a time while in view, and gives up a request that is scrolled past", async () => {

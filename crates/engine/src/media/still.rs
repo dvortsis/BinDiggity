@@ -168,9 +168,10 @@ impl MediaCoordinator {
                     self.failed_thumbnails.note(file_id, err, Instant::now());
                 }
             })?;
+        let metrics = self.metrics.clone();
         blocking(move || {
             let _slot = slot;
-            let still = make_still(&*engine, &input, complete);
+            let still = metrics.decode(|| make_still(&*engine, &input, complete));
             drop(input);
             engine.drop_unused_copies();
             keep(still?)

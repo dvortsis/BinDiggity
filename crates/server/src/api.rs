@@ -28,7 +28,7 @@ use bindiggity_engine::catalog::{
 use bindiggity_engine::grouping::{subject_pattern, subject_title};
 use bindiggity_engine::jobs::coordinator::{Coordinator, EffectiveLimits, ResourceProfile};
 use bindiggity_engine::jobs::{JobKind, JobStore};
-use bindiggity_engine::media::{MediaCoordinator, ThumbnailDecoder};
+use bindiggity_engine::media::{DEFAULT_THUMBNAIL_RAM_BYTES, MediaCoordinator, ThumbnailDecoder};
 use bindiggity_engine::nntp::Pool;
 use bindiggity_engine::query::QueryInputs;
 use bindiggity_engine::storage::{
@@ -114,8 +114,11 @@ impl AppState {
                     .ok()
             }
         });
-        let media_coordinator =
-            MediaCoordinator::new(catalog.clone(), 64 * 1024 * 1024, 16 * 1024 * 1024);
+        let media_coordinator = MediaCoordinator::new(
+            catalog.clone(),
+            64 * 1024 * 1024,
+            DEFAULT_THUMBNAIL_RAM_BYTES,
+        );
         Ok(Arc::new_cyclic(|state| Self {
             jobs_runner: JobRunner::with_state(
                 catalog.clone(),
@@ -1331,6 +1334,8 @@ pub(crate) fn media_error(err: ContractError, thumbnail: bool) -> Response {
 
 #[derive(Deserialize)]
 struct ThumbnailQuery {
+    #[serde(default = "default_true")]
+    include_duration: bool,
     edge: Option<u32>,
     /// Answers only with a thumbnail that exists already.
     #[serde(default)]
@@ -1381,7 +1386,7 @@ async fn media_thumbnail_handler(
         media.get_or_create_thumbnail(id, edge).await
     };
     match thumbnail {
-        Ok(_) if require_retrieval(&state, id).is_err() => blocked_file_response(),
+        Ok(_) if state.auth.is_file_blocked(id) => blocked_file_response(),
         Ok(bytes) => {
             let mut response = (
                 [
@@ -1401,8 +1406,8 @@ async fn media_thumbnail_handler(
             )
                 .into_response();
             // Making a still often reads the length too, so the tile gets both at once.
-            if let Ok(Some(facts)) = state.media_coordinator.known_facts(id)
-                && let Some(ms) = facts.duration_ms
+            if query.include_duration
+                && let Some(ms) = media.thumbnail_duration_ms(id)
             {
                 response
                     .headers_mut()
