@@ -55,10 +55,231 @@ export function formatDay(secs: number): string {
   return Number.isFinite(secs) ? new Date(secs * 1000).toLocaleDateString(undefined, { dateStyle: "medium" }) : "Unknown";
 }
 
+const OPEN_TO_CLOSE: Record<string, string> = {
+  "(": ")", "<": ">", "[": "]", "{": "}",
+  "\u201c": "\u201d", "\u00ab": "\u00bb", "\uff08": "\uff09",
+  "\uff1c": "\uff1e", "\uff3b": "\uff3d", "\u3010": "\u3011", "\uff5b": "\uff5d",
+};
+const CLOSE_CHARS = new Set(Object.values(OPEN_TO_CLOSE));
+const INVISIBLE_SENDER_CHARS = /[\u00AD\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
+const HTML_DELIM_ENTITY = /&(?:lt|gt|quot|apos|#34|#39|#60|#62);/i;
+
+function cleanSenderText(raw: string): string {
+  let s = raw;
+  if (HTML_DELIM_ENTITY.test(s)) {
+    s = s
+      .replace(/&lt;|&#60;/gi, "<")
+      .replace(/&gt;|&#62;/gi, ">")
+      .replace(/&quot;|&#34;/gi, "\"")
+      .replace(/&apos;|&#39;/gi, "'")
+      .replace(/&amp;/gi, "&");
+  }
+  return s.replace(INVISIBLE_SENDER_CHARS, "").replace(/\s+/g, " ").trim();
+}
+
+function isSenderDelim(c: string): boolean {
+  return /\s/.test(c) || c in OPEN_TO_CLOSE || CLOSE_CHARS.has(c) || c === "\"" || c === "," || c === ";";
+}
+
+function scanSenderDoubleQuoted(s: string, start: number): number {
+  let escaped = false;
+  for (let i = start + 1; i < s.length; i++) {
+    const c = s[i];
+    if (escaped) escaped = false;
+    else if (c === "\\") escaped = true;
+    else if (c === "\"") return i + 1;
+  }
+  return -1;
+}
+
+function scanSenderSingleQuoted(s: string, start: number, close: string): number {
+  for (let i = start + 1; i < s.length; i++) {
+    if (s[i] === close) {
+      return i + 1 === s.length || isSenderDelim(s[i + 1]) ? i + 1 : -1;
+    }
+  }
+  return -1;
+}
+
+function scanSenderBracket(s: string, start: number): number {
+  const close = OPEN_TO_CLOSE[s[start]];
+  if (!close) return -1;
+  const stack = [close];
+  let inQuote = false;
+  let escaped = false;
+  for (let i = start + 1; i < s.length; i++) {
+    const c = s[i];
+    if (inQuote) {
+      if (escaped) escaped = false;
+      else if (c === "\\") escaped = true;
+      else if (c === "\"") inQuote = false;
+      continue;
+    }
+    if (c === "\"") inQuote = true;
+    else if (c in OPEN_TO_CLOSE) stack.push(OPEN_TO_CLOSE[c]);
+    else if (CLOSE_CHARS.has(c)) {
+      if (stack.pop() !== c) return -1;
+      if (stack.length === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+function unescapeSenderQuoted(s: string): string {
+  return s.replace(/\\(["\\])/g, "$1");
+}
+
+function peelSenderWrappers(raw: string): string {
+  let s = raw.trim();
+  for (;;) {
+    s = s.trim();
+    if (s.startsWith("\\\"")) {
+      const end = s.indexOf("\\\"", 2);
+      if (end !== -1 && end + 2 === s.length) { s = unescapeSenderQuoted(s.slice(2, end)); continue; }
+    }
+    if (s.startsWith("\"") && scanSenderDoubleQuoted(s, 0) === s.length) {
+      s = unescapeSenderQuoted(s.slice(1, -1));
+      continue;
+    }
+    if ((s.startsWith("'") && scanSenderSingleQuoted(s, 0, "'") === s.length)
+      || (s.startsWith("\u2018") && scanSenderSingleQuoted(s, 0, "\u2019") === s.length)) {
+      s = s.slice(1, -1);
+      continue;
+    }
+    if (s.length > 0 && s[0] in OPEN_TO_CLOSE && scanSenderBracket(s, 0) === s.length) {
+      s = s.slice(1, -1);
+      continue;
+    }
+    return s.replace(/\s+/g, " ").trim();
+  }
+}
+
 /** The readable part of a posted sender, such as "Name" in `Name <name@example.com>` or `name@example.com (Name)`. */
 export function senderName(sender: string): string {
-  const named = /^\s*"?([^"<]*?)"?\s*<[^>]*>\s*$/.exec(sender)?.[1] || /^\s*\S+@\S+\s*\((.+)\)\s*$/.exec(sender)?.[1];
-  return named?.trim() || sender.trim();
+  const cleaned = cleanSenderText(sender);
+  if (!cleaned.includes("@")) return sender.trim();
+  const s = peelSenderWrappers(cleaned);
+  let i = 0;
+  let plain = "";
+  let addr: string | null = null;
+  const phrases: string[] = [];
+  const pending: string[] = [];
+  const pushPhrase = (list: string[], phrase: string) => {
+    const trimmed = phrase.trim();
+    if (trimmed && list[list.length - 1]?.toLowerCase() !== trimmed.toLowerCase()) list.push(trimmed);
+  };
+  const flushPending = () => {
+    if (pending.length) { pushPhrase(phrases, pending.join(" ")); pending.length = 0; }
+  };
+  const flushPlain = () => {
+    if (!plain) return true;
+    const token = plain;
+    plain = "";
+    if (token.includes("@")) {
+      const bare = token.replace(/^mailto:/i, "");
+      if (addr !== null && addr.toLowerCase() !== bare.toLowerCase()) return false;
+      addr = bare;
+      flushPending();
+    } else {
+      pending.push(token);
+    }
+    return true;
+  };
+  while (i < s.length) {
+    const c = s[i];
+    if (/\s/.test(c)) {
+      if (!flushPlain()) return sender.trim();
+      i++;
+    } else if (c === "," || c === ";" || CLOSE_CHARS.has(c)) {
+      return sender.trim();
+    } else if (c in OPEN_TO_CLOSE) {
+      if (!flushPlain()) return sender.trim();
+      const end = scanSenderBracket(s, i);
+      if (end === -1) return sender.trim();
+      const inner = peelSenderWrappers(s.slice(i + 1, end - 1));
+      if (inner) {
+        if (inner.includes("@")) {
+          const bare = inner.replace(/^mailto:/i, "");
+          if (addr !== null && addr.toLowerCase() !== bare.toLowerCase()) return sender.trim();
+          addr = bare;
+          flushPending();
+        } else {
+          flushPending();
+          pushPhrase(phrases, inner);
+        }
+      }
+      i = end;
+    } else if (c === "\"") {
+      if (!flushPlain()) return sender.trim();
+      const end = scanSenderDoubleQuoted(s, i);
+      if (end === -1) return sender.trim();
+      if (s[end] === "@") {
+        let domEnd = end + 1;
+        while (domEnd < s.length && !isSenderDelim(s[domEnd])) domEnd++;
+        const bare = unescapeSenderQuoted(s.slice(i + 1, end - 1)) + s.slice(end, domEnd);
+        if (addr !== null && addr.toLowerCase() !== bare.toLowerCase()) return sender.trim();
+        addr = bare;
+        flushPending();
+        i = domEnd;
+      } else {
+        const inner = peelSenderWrappers(unescapeSenderQuoted(s.slice(i + 1, end - 1)));
+        if (inner) {
+          if (inner.includes("@")) {
+            const bare = inner.replace(/^mailto:/i, "");
+            if (addr !== null && addr.toLowerCase() !== bare.toLowerCase()) return sender.trim();
+            addr = bare;
+            flushPending();
+          } else {
+            flushPending();
+            pushPhrase(phrases, inner);
+          }
+        }
+        i = end;
+      }
+    } else if (s.startsWith("\\\"", i) && s.indexOf("\\\"", i + 2) !== -1) {
+      if (!flushPlain()) return sender.trim();
+      const end = s.indexOf("\\\"", i + 2);
+      const inner = peelSenderWrappers(unescapeSenderQuoted(s.slice(i + 2, end)));
+      if (inner) {
+        if (inner.includes("@")) {
+          const bare = inner.replace(/^mailto:/i, "");
+          if (addr !== null && addr.toLowerCase() !== bare.toLowerCase()) return sender.trim();
+          addr = bare;
+          flushPending();
+        } else {
+          flushPending();
+          pushPhrase(phrases, inner);
+        }
+      }
+      i = end + 2;
+    } else if ((c === "'" || c === "\u2018") && !plain) {
+      const end = scanSenderSingleQuoted(s, i, c === "'" ? "'" : "\u2019");
+      if (end !== -1) {
+        const inner = peelSenderWrappers(s.slice(i + 1, end - 1));
+        if (inner) {
+          if (inner.includes("@")) {
+            const bare = inner.replace(/^mailto:/i, "");
+            if (addr !== null && addr.toLowerCase() !== bare.toLowerCase()) return sender.trim();
+            addr = bare;
+            flushPending();
+          } else {
+            flushPending();
+            pushPhrase(phrases, inner);
+          }
+        }
+        i = end;
+      } else {
+        plain += c;
+        i++;
+      }
+    } else {
+      plain += c;
+      i++;
+    }
+  }
+  if (!flushPlain()) return sender.trim();
+  flushPending();
+  return phrases.join(" ") || addr || sender.trim();
 }
 
 /**

@@ -262,10 +262,15 @@ fn run_hierarchy_buckets(
     } else {
         source
     };
+    let group_expr = if key == AttributeKey::Sender {
+        format!("sender_key({col})")
+    } else {
+        col.to_owned()
+    };
     let sql = format!(
-        "SELECT {col} AS bucket_val, count(*) AS bucket_cnt
+        "SELECT {group_expr} AS bucket_val, count(*) AS bucket_cnt
          FROM {source}
-         GROUP BY {col}
+         GROUP BY {group_expr}
          ORDER BY bucket_cnt DESC, bucket_val ASC NULLS LAST
          LIMIT {capped}"
     );

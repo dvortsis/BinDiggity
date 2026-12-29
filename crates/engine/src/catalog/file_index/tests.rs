@@ -792,11 +792,13 @@ fn sender_branches_and_filters_agree_across_existing_spellings() {
     let cat = &fx.catalog;
     sql(
         cat,
-        r#"UPDATE files SET content_type='videos' WHERE file_id NOT IN (1,2,6,7,18,19,35);
+        r#"UPDATE files SET content_type='videos' WHERE file_id NOT IN (1,2,6,7,18,19,35,36,37);
        UPDATE files SET known_bytes=file_id,post_date_utc=file_id,normalized_sender=CASE file_id
        WHEN 1 THEN 'Alice <alice@example.com>' WHEN 2 THEN 'alice@example.com (Alice)'
        WHEN 18 THEN '"Alice" <ALICE@EXAMPLE.COM>' WHEN 19 THEN '<alice@example.com>'
-       WHEN 35 THEN 'alice@example.com' WHEN 6 THEN 'Bob <bob@example.com>' ELSE 'anon poster' END;
+       WHEN 35 THEN 'alice@example.com' WHEN 36 THEN 'Alice (alice@example.com)'
+       WHEN 37 THEN 'alice@example.com (alice@example.com)'
+       WHEN 6 THEN 'Bob <bob@example.com>' ELSE 'anon poster' END;
        INSERT OR IGNORE INTO senders(normalized_sender) SELECT normalized_sender FROM files;"#,
     );
     store_all(cat);
@@ -821,22 +823,22 @@ fn sender_branches_and_filters_agree_across_existing_spellings() {
         let indexed = index.tally(&[sender], None).unwrap().unwrap();
         for (count, levels) in [table, indexed] {
             assert_eq!(count, expected);
-            assert_eq!(levels[0].len(), if expected == 7 { 3 } else { 1 });
+            assert_eq!(levels[0].len(), if expected == 9 { 3 } else { 1 });
             let alice = levels[0]
                 .iter()
                 .find(|b| b.value.as_deref() == Some("alice@example.com"))
                 .unwrap();
             assert_eq!(alice.label, "alice <alice@example.com>");
-            assert_eq!((alice.files, alice.bytes, alice.latest), (5, 75, Some(35)));
+            assert_eq!((alice.files, alice.bytes, alice.latest), (7, 148, Some(37)));
         }
     };
-    check(&spec, 7);
+    check(&spec, 9);
     spec.path
         .push((sender, Some("alice@example.com".into()), None));
-    check(&spec, 5);
+    check(&spec, 7);
     spec.path.clear();
     spec.selector = Some(eq(AttributeKey::Sender, "Alice <ALICE@example.com>"));
-    check(&spec, 5);
+    check(&spec, 7);
     let req:ThreadNodesRequest=serde_json::from_value(serde_json::json!({
         "scope":{"scope":"followed_groups"},"content_type":"photos","hide_known_incomplete":false,
         "evaluated_at_utc_secs":0,"timezone_offset_secs":0,"levels":[{"key":"sender","sort_by":"count","direction":"desc"}],
@@ -848,12 +850,52 @@ fn sender_branches_and_filters_agree_across_existing_spellings() {
             .iter()
             .map(|f| f.file_id.get())
             .collect::<Vec<_>>(),
-        [1, 2, 18, 19, 35]
+        [1, 2, 18, 19, 35, 36, 37]
+    );
+    let dl: ThreadDownload = serde_json::from_value(serde_json::json!({
+        "scope": {"scope": "followed_groups"},
+        "evaluated_at_utc_secs": 0,
+        "timezone_offset_secs": 0,
+        "levels": ["content_type", "sender"],
+        "starts": [{"files": ["1", "2", "36", "37"], "at": 0, "label": "photos"}]
+    }))
+    .unwrap();
+    let folders = dl
+        .folders(cat, &[FileId(1), FileId(2), FileId(36), FileId(37)])
+        .unwrap();
+    assert!(
+        folders
+            .iter()
+            .all(|p| p == &["photos", "alice <alice@example.com>"])
     );
     assert_eq!(
         cat.senders_containing("alice", Some(ContentType::Photos), 50)
             .unwrap(),
         ["alice <alice@example.com>"]
     );
+    let ast = QueryAst {
+        semantic_version: 1,
+        content_type: ContentType::Photos,
+        projection: Projection::Files,
+        scope: QueryScope::FollowedGroups,
+        set_gate: None,
+        member_selector: None,
+        hierarchy_keys: vec![],
+        sort_keys: vec![],
+        include_singletons_in_sets: true,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        page_size: 50,
+    };
+    let compiled = crate::query::compile_query(&ast).unwrap();
+    let hierarchy = cat
+        .compute_hierarchy_buckets(&compiled, AttributeKey::Sender, 10)
+        .unwrap();
+    let alice_bucket = hierarchy
+        .iter()
+        .find(|b| b.value.as_deref() == Some("alice@example.com"))
+        .unwrap();
+    assert_eq!(alice_bucket.count, 7);
     fx.cleanup();
 }

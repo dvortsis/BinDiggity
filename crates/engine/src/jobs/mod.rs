@@ -5,7 +5,7 @@ pub mod coordinator;
 pub mod crawl;
 pub(crate) mod date_search;
 pub mod group_crawl;
-mod header_text;
+pub(crate) mod header_text;
 pub mod numbering;
 pub mod queue;
 pub mod schedule;

@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 /// Decode encoded words, joining adjacent ones as RFC 2047 section 6.2 requires.
 /// Anything malformed stays exactly as received.
-pub(super) fn decode_header_text(raw: &[u8]) -> String {
+pub(crate) fn decode_header_text(raw: &[u8]) -> String {
     let text = decode_unlabelled(raw);
     if !text.contains("=?") {
         return text.into_owned();

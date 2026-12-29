@@ -101,16 +101,39 @@ impl ThreadDownload {
                 let mut rows = stmt
                     .query(params_from_iter(&pop.args))
                     .map_err(persistence)?;
+                let mut sender_names: Vec<Option<super::senders::Names>> = keys
+                    .iter()
+                    .map(|k| (*k == ThreadGroupKey::Sender).then(super::senders::Names::default))
+                    .collect();
+                let mut collected = Vec::new();
                 while let Some(row) = rows.next().map_err(persistence)? {
                     let id = FileId(row.get(0).map_err(persistence)?);
+                    let first_used = starts[&id].at + 1 - first;
+                    let mut values = Vec::with_capacity(keys.len());
+                    for (i, key) in keys.iter().enumerate() {
+                        let val = row.get::<_, Option<String>>(i + 1).map_err(persistence)?;
+                        if i >= first_used
+                            && *key == ThreadGroupKey::Sender
+                            && let (Some(names), Some(v)) = (&mut sender_names[i], val.as_deref())
+                        {
+                            names.observe(v);
+                        }
+                        values.push(val);
+                    }
+                    collected.push((id, values));
+                }
+                for (id, values) in collected {
                     let path = paths.get_mut(&id).ok_or_else(invalid)?;
-                    for (i, key) in keys.iter().enumerate().skip(starts[&id].at + 1 - first) {
-                        let Some(value) =
-                            row.get::<_, Option<String>>(i + 1).map_err(persistence)?
-                        else {
+                    let first_used = starts[&id].at + 1 - first;
+                    for (i, (key, value)) in keys.iter().zip(values).enumerate().skip(first_used) {
+                        let Some(value) = value else {
                             continue;
                         };
                         let label = match key {
+                            ThreadGroupKey::Sender => sender_names[i].as_mut().map(|n| {
+                                let k = n.observe(&value).to_owned();
+                                n.label(&k).to_owned()
+                            }),
                             ThreadGroupKey::ReleaseSet => {
                                 let sets: Vec<(i64, String)> =
                                     serde_json::from_str(&value).map_err(persistence)?;

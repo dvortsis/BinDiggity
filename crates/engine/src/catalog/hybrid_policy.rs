@@ -522,6 +522,9 @@ impl Facts {
                         strings.iter().any(|s| {
                             if contains {
                                 s.contains(value)
+                            } else if *field == AttributeKey::Sender {
+                                crate::catalog::senders::key(s)
+                                    == crate::catalog::senders::key(value)
                             } else {
                                 *s == value
                             }
@@ -1128,5 +1131,40 @@ pub(super) mod tests {
         assert_eq!((affected(), locations()), (1, 1));
         remove(key, extra);
         assert_eq!((affected(), locations()), (0, 0));
+    }
+
+    #[test]
+    fn sender_equality_merges_formatted_variants() {
+        let make = |sender: &str| Facts {
+            row: CatalogFileRow {
+                file_id: FileId(1),
+                content_type: ContentType::Photos,
+                display_filename: Some("a.jpg".into()),
+                extension: Some("jpg".into()),
+                normalized_sender: Some(sender.into()),
+                normalized_subject: None,
+                post_date_utc: None,
+                known_bytes: None,
+                completeness: "unknown".into(),
+                availability: "unknown".into(),
+                is_personally_hidden: false,
+                is_personally_blocked: false,
+            },
+            tags: BTreeSet::new(),
+            groups: BTreeSet::new(),
+        };
+        let eq = MemberExpr::Leaf(FieldPredicate::Eq {
+            field: AttributeKey::Sender,
+            value: "hello@email.com (hello)".into(),
+        });
+        for sender in [
+            "hello@email.com (hello)",
+            "hello@email.com <hello>",
+            "hello@email.com  (hello)",
+            "hello <hello@email.com>",
+        ] {
+            assert_eq!(make(sender).matches(&eq), Some(true), "{sender:?}");
+        }
+        assert_eq!(make("other@email.com (hello)").matches(&eq), Some(false));
     }
 }
