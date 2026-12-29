@@ -208,6 +208,7 @@ fn needs(key: Grouping) -> Columns {
         Grouping::SubjectPattern | Grouping::SubjectStart | Grouping::FilePattern => {
             Columns::PATTERNS
         }
+        Grouping::SetNumber => Columns::SET_NUMBER,
         _ => Columns::FIRST,
     }
 }
@@ -472,22 +473,80 @@ impl IndexedList<'_> {
             if block % CHECK_EVERY == 0 {
                 check_wanted(self.db)?;
             }
-            if let Some(found) = &self.plan.found
-                && slice_of(found, block).is_empty()
+            let block_slice = self
+                .plan
+                .found
+                .as_deref()
+                .map(|found| slice_of(found, block));
+            if block_slice.is_some_and(<[i64]>::is_empty) {
+                continue;
+            }
+            // L3: Clean-block zone-map pruning skips impossible blocks before decoding FIRST.
+            if let Some(Some(meta)) = self.blocks.metas.get(block as usize)
+                && meta.can_skip(
+                    &self.blocks.all[block as usize],
+                    &self.plan.kinds,
+                    &self.plan.scope,
+                )
             {
+                self.index
+                    .blocks_skipped_zone_map
+                    .fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             for &kind in &self.plan.kinds {
                 let columns = match stores_names(kind) {
                     true => columns,
-                    false => columns.without(Columns::PATTERNS),
+                    false => columns
+                        .without(Columns::PATTERNS)
+                        .without(Columns::SET_NUMBER),
                 };
+                // L3: Dictionary-first impossibility rejection on FIRST-resident path filters
+                // avoids loading optional PATTERNS / SET_NUMBER / POSTED blobs when zero codes match.
+                let needs_optional = columns != Columns::FIRST;
+                let has_first_filter = self.plan.path.iter().any(|(key, val, _)| {
+                    val.is_some()
+                        && matches!(
+                            key,
+                            Grouping::Attribute(AttributeKey::Sender)
+                                | Grouping::Attribute(AttributeKey::Extension)
+                                | Grouping::Attribute(AttributeKey::GroupName)
+                        )
+                });
+                if needs_optional && has_first_filter {
+                    let Some(base) =
+                        self.index
+                            .part(self.db, &self.blocks, block, kind, Columns::FIRST)?
+                    else {
+                        continue;
+                    };
+                    if self.dict_rejects_path(&base) {
+                        self.index
+                            .blocks_skipped_dict
+                            .fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
                 let part = self
                     .index
                     .part(self.db, &self.blocks, block, kind, columns)?;
                 let Some(part) = part else { continue };
+                // B1: Build candidate-driven initial View directly using density-adaptive
+                // binary/galloping search or monotonic merge on strictly ascending packed IDs.
+                let initial_at = match block_slice {
+                    Some(cands) => super::mask::intersect_sorted_candidates(
+                        block * BLOCK,
+                        part.len(),
+                        |i| part.id(i),
+                        cands,
+                    ),
+                    None => (0..part.len() as u32).collect(),
+                };
+                if initial_at.is_empty() {
+                    continue;
+                }
                 let view = self.select(View {
-                    at: (0..part.len() as u32).collect(),
+                    at: initial_at,
                     part: &part,
                     block,
                     kind,
@@ -500,6 +559,77 @@ impl IndexedList<'_> {
         }
         list_jobs::arrange();
         Ok(())
+    }
+
+    /// Returns true when the block's `FIRST` dictionary proves NO row can satisfy
+    /// a non-null `Sender`, `Extension`, or `GroupName` path filter (respecting aliases).
+    fn dict_rejects_path(&self, part: &Part) -> bool {
+        let plan = &self.plan;
+        for (key, value, _) in &plan.path {
+            let Some(val) = value.as_deref() else {
+                continue;
+            };
+            match key {
+                Grouping::Attribute(AttributeKey::Sender) => {
+                    let alias_key = key
+                        .alias_key()
+                        .filter(|ak| plan.aliases.has_aliases_for(ak));
+                    let base = crate::catalog::senders::key(val);
+                    let wanted = match alias_key {
+                        Some(ak) => plan.aliases.canonical(ak, &base),
+                        None => base.as_str(),
+                    };
+                    let any = part.sender_keys().iter().any(|k| match alias_key {
+                        Some(ak) => plan.aliases.canonical(ak, k) == wanted,
+                        None => k == wanted,
+                    });
+                    if !any {
+                        return true;
+                    }
+                }
+                Grouping::Attribute(AttributeKey::Extension) => {
+                    let alias_key = key
+                        .alias_key()
+                        .filter(|ak| plan.aliases.has_aliases_for(ak));
+                    let wanted = match alias_key {
+                        Some(ak) => plan.aliases.canonical(ak, val),
+                        None => val,
+                    };
+                    let any = (0..part.extension.count()).any(|i| {
+                        let raw = part.extension.text(i);
+                        match alias_key {
+                            Some(ak) => plan.aliases.canonical(ak, raw) == wanted,
+                            None => raw == wanted,
+                        }
+                    });
+                    if !any {
+                        return true;
+                    }
+                }
+                Grouping::Attribute(AttributeKey::GroupName) => {
+                    let alias_key = key
+                        .alias_key()
+                        .filter(|ak| plan.aliases.has_aliases_for(ak));
+                    let wanted = match alias_key {
+                        Some(ak) => plan.aliases.canonical(ak, val),
+                        None => val,
+                    };
+                    let any = part.groups.all.iter().any(|list| {
+                        list.iter().any(|gid| {
+                            plan.names.get(gid).is_some_and(|name| match alias_key {
+                                Some(ak) => plan.aliases.canonical(ak, name) == wanted,
+                                None => name == wanted,
+                            })
+                        })
+                    });
+                    if !any {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Leaves the files that belong to the population.
@@ -518,14 +648,11 @@ impl IndexedList<'_> {
             view.at.retain(known);
         }
         let first = view.block * BLOCK;
-        for (files, wanted) in [(plan.found.as_ref(), true), (Some(&plan.hidden), false)] {
-            if let Some(files) = files {
-                let files = slice_of(files, view.block);
-                if wanted || !files.is_empty() {
-                    let listed = |at: &u32| files.binary_search(&(first + part.id(*at as usize)));
-                    view.at.retain(|at| listed(at).is_ok() == wanted);
-                }
-            }
+        // `plan.found` was already intersected directly in `views()` via adaptive candidate search.
+        let hidden = slice_of(&plan.hidden, view.block);
+        if !hidden.is_empty() {
+            let listed = |at: &u32| hidden.binary_search(&(first + part.id(*at as usize)));
+            view.at.retain(|at| listed(at).is_err());
         }
         for (key, value, set) in &plan.path {
             if view.at.is_empty() {
@@ -544,12 +671,14 @@ impl IndexedList<'_> {
                             None => base,
                         }
                     });
+                    // Reuse lazily cached canonical sender keys on the immutable Part.
+                    let cached_keys = view.part.sender_keys();
                     (0..texts.count())
                         .map(|i| {
-                            let base = crate::catalog::senders::key(texts.text(i));
+                            let base = cached_keys[i].as_str();
                             let canon = match alias_key {
-                                Some(ak) => plan.aliases.canonical(ak, &base),
-                                None => base.as_str(),
+                                Some(ak) => plan.aliases.canonical(ak, base),
+                                None => base,
                             };
                             Some(canon) == wanted_canon.as_deref()
                         })
@@ -886,7 +1015,7 @@ impl IndexedList<'_> {
             coded
         };
         let patterns = |which: usize| {
-            (part.patterns.as_ref())
+            (part.patterns_col())
                 .map(|patterns| Ok(places(&patterns[which])))
                 .unwrap_or_else(|| self.patterns_of(view, super::part::FUNCTIONS[which]))
         };
@@ -904,8 +1033,10 @@ impl IndexedList<'_> {
             Grouping::SubjectPattern => patterns(0)?,
             Grouping::SubjectStart => patterns(1)?,
             Grouping::FilePattern => patterns(2)?,
-            // Derive from the selected names without changing persisted pattern blocks.
-            Grouping::SetNumber => self.patterns_of(view, crate::grouping::set_number)?,
+            // L2: Use persisted SET_NUMBER=16 column when present; fall back safely on tail/corrupt blocks.
+            Grouping::SetNumber => (part.set_number_col())
+                .map(|sn| Ok(places(sn)))
+                .unwrap_or_else(|| self.patterns_of(view, crate::grouping::set_number))?,
             Grouping::Attribute(AttributeKey::GroupName) => {
                 let lists: Vec<Vec<String>> = (part.groups.all.iter())
                     .map(|groups| {
@@ -1071,8 +1202,7 @@ impl IndexedList<'_> {
         }
         let posted = view
             .part
-            .posted
-            .as_ref()
+            .posted_col()
             .and_then(|posted| posted.get(at as usize));
         if let Some(posted) = posted {
             return Ok((None, (posted >= 0).then_some(posted)));

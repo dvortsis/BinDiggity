@@ -1,8 +1,8 @@
 //! The background work that stores the index, in short steps.
 
 use super::{
-    BLOCK, Blocks, Columns, FORMAT, FORMAT_ROW, FileIndex, FileRow, KINDS, MOST_UNSTORED, Part,
-    Sign, part_key, parts_of, rows_between, stored_part, stores_names,
+    BLOCK, BlockMeta, Blocks, Columns, FORMAT, FORMAT_ROW, FileIndex, FileRow, KINDS,
+    MOST_UNSTORED, Part, Sign, part_key, parts_of, rows_between, stored_part, stores_names,
 };
 use crate::catalog::{SqliteCatalog, posted_size::look_up, repository::persistence};
 use bindiggity_contracts::ContractError;
@@ -58,6 +58,8 @@ pub(super) struct Made {
     block: i64,
     version: i64,
     columns: Columns,
+    /// Clean-block zone map metadata written atomically with a full block store.
+    meta: Option<BlockMeta>,
     /// The changes that these columns have.
     changes: Arc<Vec<(i64, i64)>>,
     data: Vec<(i64, Option<Vec<u8>>)>,
@@ -131,7 +133,10 @@ fn make(db: &Connection, blocks: &Blocks, block: i64) -> Result<Made, ContractEr
         true => columns.with(Columns::POSTED),
         false => columns,
     };
-    let names = Columns::FIRST.with(Columns::NAMES).with(Columns::PATTERNS);
+    let names = Columns::FIRST
+        .with(Columns::NAMES)
+        .with(Columns::PATTERNS)
+        .with(Columns::SET_NUMBER);
     let mut data = Vec::new();
     for (kind, part) in parts_of(block, &rows, |kind| match stores_names(kind) {
         true => with(names),
@@ -144,16 +149,23 @@ fn make(db: &Connection, blocks: &Blocks, block: i64) -> Result<Made, ContractEr
         for (which, bytes) in [
             (Columns::FIRST, there.then(|| part.write_first())),
             (Columns::PATTERNS, part.write_patterns().filter(|_| there)),
+            (
+                Columns::SET_NUMBER,
+                part.write_set_number().filter(|_| there),
+            ),
             (Columns::NAMES, part.write_names().filter(|_| there)),
             (Columns::POSTED, part.write_posted().filter(|_| there)),
         ] {
             data.push((part_key(block, kind, which), bytes));
         }
     }
+    // New base version will be sign.version + 1 when stored.
+    let meta = BlockMeta::from_rows(sign.version + 1, &rows);
     Ok(Made {
         block,
         version: sign.version,
         columns: with(names),
+        meta: Some(meta),
         changes: sign.changes.clone(),
         data,
     })
@@ -209,7 +221,8 @@ fn make_sizes(db: &Connection, blocks: &Blocks, block: i64) -> Result<Made, Cont
     Ok(Made {
         block,
         version: sign.version,
-        columns: Columns(sign.stored).with(Columns::POSTED),
+        columns: Columns::POSTED,
+        meta: None,
         changes: Arc::default(),
         data,
     })
@@ -225,6 +238,15 @@ fn store(tx: &Connection, made: &[Made], sizes: bool) -> rusqlite::Result<()> {
         "INSERT INTO file_index_blocks(block,version,stored) VALUES(?1,?2,?3)
          ON CONFLICT(block) DO UPDATE SET version=excluded.version,stored=excluded.stored",
     )?;
+    let mut note_optional = tx.prepare_cached(
+        "UPDATE file_index_blocks SET stored = stored | ?2 WHERE block=?1 AND version=?3",
+    )?;
+    let mut put_meta = tx.prepare_cached(
+        "INSERT OR REPLACE INTO file_index_block_meta(
+            block,base_version,kinds_mask,min_date,max_date,has_null_date,
+            min_bytes,max_bytes,has_null_bytes,groups_overflow,group_ids_blob
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+    )?;
     let mut done =
         tx.prepare_cached("DELETE FROM file_index_changes WHERE file_id=?1 AND change=?2")?;
     for made in made {
@@ -238,11 +260,31 @@ fn store(tx: &Connection, made: &[Made], sizes: bool) -> rusqlite::Result<()> {
                 None => remove.execute([part])?,
             };
         }
-        // The sizes don't change anything that a list has in memory.
-        let version = made.version + i64::from(!sizes);
-        note.execute(params![made.block, version, made.columns.0])?;
-        for (file, change) in made.changes.iter() {
-            done.execute([file, change])?;
+        if sizes {
+            // L2: Transactional OR only when base version still matches.
+            // Never clear file_index_changes on optional-only backfill.
+            note_optional.execute(params![made.block, made.columns.0, made.version])?;
+        } else {
+            let new_version = made.version + 1;
+            note.execute(params![made.block, new_version, made.columns.0])?;
+            if let Some(meta) = &made.meta {
+                put_meta.execute(params![
+                    made.block,
+                    new_version,
+                    i64::from(meta.kinds_mask),
+                    meta.min_date,
+                    meta.max_date,
+                    i64::from(meta.has_null_date),
+                    meta.min_bytes,
+                    meta.max_bytes,
+                    i64::from(meta.has_null_bytes),
+                    i64::from(meta.groups_overflow),
+                    meta.encode_groups(),
+                ])?;
+            }
+            for (file, change) in made.changes.iter() {
+                done.execute([file, change])?;
+            }
         }
     }
     Ok(())
@@ -284,6 +326,14 @@ impl SqliteCatalog {
             index.sized.fetch_add(1, Ordering::Relaxed);
         }
         let sizes = to_store.is_empty();
+        // Skip optional backfill writes under low-disk pressure.
+        if sizes && crate::storage::lifecycle::disk_is_low(self.catalog_dir()) {
+            return Ok(FileIndexStep {
+                stored: (count - blocks.unstored()) as u64,
+                blocks: count as u64,
+                finished: true,
+            });
+        }
         let work = if sizes { &to_size } else { &to_store };
         let mut step = FileIndexStep {
             stored: (count - blocks.unstored()) as u64,
@@ -378,6 +428,7 @@ impl SqliteCatalog {
         tx.execute_batch(&format!(
             "UPDATE file_index_blocks SET version=version+1,stored=0 WHERE block>=0;
              DELETE FROM file_index;
+             DELETE FROM file_index_block_meta;
              INSERT OR REPLACE INTO file_index_blocks(block,version,stored) VALUES({FORMAT_ROW},{FORMAT},0);"
         ))
         .map_err(persistence)?;

@@ -511,7 +511,7 @@ fn lists_are_the_same_as_from_the_tables() {
     assert_eq!(
         count(
             cat,
-            "SELECT count(*) FROM file_index_blocks WHERE block>=0 AND stored=15"
+            "SELECT count(*) FROM file_index_blocks WHERE block>=0 AND stored=31"
         ),
         last
     );
@@ -1096,5 +1096,163 @@ fn manual_group_aliases_match_sql_without_double_counting_crossposts() {
         .unwrap();
     assert_eq!(group_browse.branches.len(), 1);
     assert_eq!(group_browse.branches[0].file_count, 2);
+    fx.cleanup();
+}
+
+#[test]
+fn optional_columns_do_not_redecode_first_and_corrupt_set_number_falls_back() {
+    let (fx, _, _) = catalog(40);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET content_type='photos',
+            normalized_subject='Collection Set 03 - 01/10 yEnc',
+            display_filename='pic_01.jpg';",
+    );
+    store_all(cat);
+    cat.file_index.forget();
+    cat.file_index.first_decodes.store(0, Ordering::Relaxed);
+
+    let spec_first = PopulationSpec {
+        scope: QueryScope::FollowedGroups,
+        content_type: Some(ContentType::Photos),
+        selector: None,
+        hide_known_incomplete: false,
+        search_phrase: None,
+        max_crosspost_groups: None,
+        rules: vec![],
+        now: 0,
+        offset: 0,
+        mode: PopulationMode::GroupedBrowse,
+        path: vec![],
+    };
+    let reader = cat.checkout_reader().unwrap();
+    let list = spec_first
+        .indexed(&reader, &cat.file_index, false)
+        .unwrap()
+        .unwrap();
+    list.tally(&[Grouping::Attribute(AttributeKey::Extension)], None)
+        .unwrap()
+        .unwrap();
+    let after_first = cat.file_index.first_decodes.load(Ordering::Relaxed);
+    assert!(after_first > 0, "should decode FIRST on cold cache");
+
+    // Requesting SET_NUMBER & PATTERNS on the already-cached clean block must NOT re-decode FIRST.
+    list.tally(&[Grouping::SetNumber, Grouping::SubjectPattern], None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cat.file_index.first_decodes.load(Ordering::Relaxed),
+        after_first,
+        "L22: optional columns must attach without re-decoding FIRST"
+    );
+    drop(reader);
+
+    // Corrupt the persisted SET_NUMBER blob for block 0, kind 0 and confirm safe on-demand fallback.
+    let key = super::part_key(0, 0, Columns::SET_NUMBER);
+    sql(
+        cat,
+        &format!("UPDATE file_index SET data = X'DEADBEEF' WHERE part = {key}"),
+    );
+    cat.file_index.forget();
+    let reader = cat.checkout_reader().unwrap();
+    let list = spec_first
+        .indexed(&reader, &cat.file_index, false)
+        .unwrap()
+        .unwrap();
+    let (_, buckets) = list.tally(&[Grouping::SetNumber], None).unwrap().unwrap();
+    assert!(
+        !buckets[0].is_empty(),
+        "corrupt SET_NUMBER must fall back safely"
+    );
+    assert!(
+        buckets[0]
+            .iter()
+            .any(|b| b.value.as_deref() == Some("Set 3"))
+    );
+    drop(reader);
+    fx.cleanup();
+}
+
+#[test]
+fn zone_maps_skip_out_of_scope_clean_blocks_and_keep_dirty_blocks_eligible() {
+    let (fx, groups, _) = catalog(40);
+    let cat = &fx.catalog;
+    let g0 = groups[0].get();
+    let g1 = groups[1].get();
+    // Put block 0 (file_id 1..15) strictly in group 0 (videos), rest in group 1 (photos).
+    sql(
+        cat,
+        &format!(
+            "UPDATE files SET content_type = CASE WHEN file_id < 16 THEN 'videos' ELSE 'photos' END;
+             DELETE FROM file_groups;
+             INSERT INTO file_groups(group_id, kind, file_id, post_date_utc)
+             SELECT CASE WHEN file_id < 16 THEN {g0} ELSE {g1} END,
+                    CASE WHEN file_id < 16 THEN 1 ELSE 0 END,
+                    file_id, post_date_utc FROM files;"
+        ),
+    );
+    store_all(cat);
+    cat.file_index.forget();
+    cat.file_index
+        .blocks_skipped_zone_map
+        .store(0, Ordering::Relaxed);
+
+    let spec = PopulationSpec {
+        scope: QueryScope::Group(groups[1]),
+        content_type: Some(ContentType::Photos),
+        selector: None,
+        hide_known_incomplete: false,
+        search_phrase: None,
+        max_crosspost_groups: None,
+        rules: vec![],
+        now: 0,
+        offset: 0,
+        mode: PopulationMode::GroupedBrowse,
+        path: vec![],
+    };
+    let reader = cat.checkout_reader().unwrap();
+    let list = spec
+        .indexed(&reader, &cat.file_index, false)
+        .unwrap()
+        .unwrap();
+    let (total, _) = list
+        .tally(&[Grouping::Attribute(AttributeKey::Extension)], None)
+        .unwrap()
+        .unwrap();
+    assert!(total > 0);
+    assert!(
+        cat.file_index
+            .blocks_skipped_zone_map
+            .load(Ordering::Relaxed)
+            >= 1,
+        "L3: clean out-of-scope block 0 must be skipped by zone map"
+    );
+    drop(reader);
+
+    // Now dirty block 0 by moving file 1 into group 1 photos; zone map must fail open and include it.
+    sql(
+        cat,
+        &format!(
+            "UPDATE files SET content_type = 'photos' WHERE file_id = 1;
+             DELETE FROM file_groups WHERE file_id = 1;
+             INSERT INTO file_groups(group_id, kind, file_id, post_date_utc) VALUES ({g1}, 0, 1, 1);"
+        ),
+    );
+    let reader = cat.checkout_reader().unwrap();
+    let list = spec
+        .indexed(&reader, &cat.file_index, false)
+        .unwrap()
+        .unwrap();
+    let (new_total, _) = list
+        .tally(&[Grouping::Attribute(AttributeKey::Extension)], None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        new_total,
+        total + 1,
+        "dirty block 0 must never be pruned by stale zone map"
+    );
+    drop(reader);
     fx.cleanup();
 }

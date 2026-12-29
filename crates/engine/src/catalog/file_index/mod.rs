@@ -122,9 +122,112 @@ impl Sign {
     }
 }
 
+/// Maximum distinct `group_id`s stored per clean block zone map before marking overflow.
+pub(super) const MAX_META_GROUPS: usize = 64;
+
+/// Clean-block zone map metadata loaded once per snapshot to skip impossible blocks
+/// before decoding `FIRST` or optional columns (`L3`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BlockMeta {
+    pub base_version: i64,
+    pub kinds_mask: u8,
+    pub min_date: Option<i64>,
+    pub max_date: Option<i64>,
+    pub has_null_date: bool,
+    pub min_bytes: Option<i64>,
+    pub max_bytes: Option<i64>,
+    pub has_null_bytes: bool,
+    pub groups_overflow: bool,
+    pub groups: Vec<i64>,
+}
+
+impl BlockMeta {
+    pub(super) fn from_rows(base_version: i64, rows: &[FileRow]) -> Self {
+        let mut meta = Self {
+            base_version,
+            ..Self::default()
+        };
+        let mut groups = std::collections::BTreeSet::new();
+        for row in rows {
+            meta.kinds_mask |= 1u8 << row.kind;
+            match row.date {
+                Some(d) => {
+                    meta.min_date = Some(meta.min_date.map_or(d, |m| m.min(d)));
+                    meta.max_date = Some(meta.max_date.map_or(d, |m| m.max(d)));
+                }
+                None => meta.has_null_date = true,
+            }
+            match row.bytes {
+                Some(b) => {
+                    meta.min_bytes = Some(meta.min_bytes.map_or(b, |m| m.min(b)));
+                    meta.max_bytes = Some(meta.max_bytes.map_or(b, |m| m.max(b)));
+                }
+                None => meta.has_null_bytes = true,
+            }
+            if !meta.groups_overflow {
+                for &g in &row.groups {
+                    groups.insert(g);
+                    if groups.len() > MAX_META_GROUPS {
+                        meta.groups_overflow = true;
+                        groups.clear();
+                        break;
+                    }
+                }
+            }
+        }
+        if !meta.groups_overflow {
+            meta.groups = groups.into_iter().collect();
+        }
+        meta
+    }
+
+    pub fn encode_groups(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.groups.len() * 8);
+        for &g in &self.groups {
+            out.extend_from_slice(&g.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn decode_groups(blob: &[u8]) -> Option<Vec<i64>> {
+        if !blob.len().is_multiple_of(8) {
+            return None;
+        }
+        Some(
+            blob.as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| i64::from_le_bytes(*c))
+                .collect(),
+        )
+    }
+
+    /// Conservatively returns true ONLY when no file in this clean block can possibly
+    /// satisfy the requested kinds or scope.
+    pub(super) fn can_skip(
+        &self,
+        sign: &Sign,
+        kinds: &[usize],
+        scope: &std::collections::HashSet<i64>,
+    ) -> bool {
+        if !sign.is_near() || !sign.changes.is_empty() || self.base_version != sign.version {
+            return false;
+        }
+        if !kinds.iter().any(|&k| (self.kinds_mask & (1u8 << k)) != 0) {
+            return true;
+        }
+        if !self.groups_overflow && !self.groups.iter().any(|g| scope.contains(g)) {
+            return true;
+        }
+        false
+    }
+}
+
 /// All blocks in the snapshot of a reader.
 struct Blocks {
     all: Vec<Sign>,
+    /// Optional clean-block zone maps indexed by block number.
+    metas: Vec<Option<BlockMeta>>,
 }
 
 impl Blocks {
@@ -138,50 +241,82 @@ impl Blocks {
             return Err(persistence("file IDs are out of range"));
         }
         let mut all = vec![Sign::default(); count as usize];
-        let read = |all: &mut Vec<Sign>| -> rusqlite::Result<()> {
-            let format: Option<i64> = db
-                .prepare_cached("SELECT version FROM file_index_blocks WHERE block=?1")?
-                .query_row([FORMAT_ROW], |r| r.get(0))
-                .optional()?;
-            let mut blocks = db.prepare_cached(
+        let mut metas = vec![None; count as usize];
+        let read =
+            |all: &mut Vec<Sign>, metas: &mut Vec<Option<BlockMeta>>| -> rusqlite::Result<()> {
+                let format: Option<i64> = db
+                    .prepare_cached("SELECT version FROM file_index_blocks WHERE block=?1")?
+                    .query_row([FORMAT_ROW], |r| r.get(0))
+                    .optional()?;
+                let mut blocks = db.prepare_cached(
                 "SELECT block,version,stored FROM file_index_blocks WHERE block>=0 AND block<?1",
             )?;
-            let mut rows = blocks.query([count])?;
-            while let Some(row) = rows.next()? {
-                let sign = &mut all[row.get::<_, i64>(0)? as usize];
-                sign.version = row.get(1)?;
-                if format == Some(FORMAT) {
-                    sign.stored = row.get(2)?;
+                let mut rows = blocks.query([count])?;
+                while let Some(row) = rows.next()? {
+                    let sign = &mut all[row.get::<_, i64>(0)? as usize];
+                    sign.version = row.get(1)?;
+                    if format == Some(FORMAT) {
+                        sign.stored = row.get(2)?;
+                    }
                 }
-            }
-            let mut changes = db.prepare_cached(
+                let mut changes = db.prepare_cached(
                 "SELECT file_id,change FROM file_index_changes WHERE file_id>=0 ORDER BY file_id",
             )?;
-            let mut rows = changes.query([])?;
-            let mut open: Option<(i64, Vec<(i64, i64)>)> = None;
-            let mut close = |open: Option<(i64, Vec<(i64, i64)>)>| {
-                if let Some((block, changes)) = open
-                    && let Some(sign) = all.get_mut(block as usize)
-                {
-                    sign.changes = Arc::new(changes);
+                let mut rows = changes.query([])?;
+                let mut open: Option<(i64, Vec<(i64, i64)>)> = None;
+                let mut close = |open: Option<(i64, Vec<(i64, i64)>)>| {
+                    if let Some((block, changes)) = open
+                        && let Some(sign) = all.get_mut(block as usize)
+                    {
+                        sign.changes = Arc::new(changes);
+                    }
+                };
+                while let Some(row) = rows.next()? {
+                    let (file, change): (i64, i64) = (row.get(0)?, row.get(1)?);
+                    let block = file >> BLOCK_BITS;
+                    match &mut open {
+                        Some((now, changes)) if *now == block => changes.push((file, change)),
+                        _ => close(open.replace((block, vec![(file, change)]))),
+                    }
                 }
+                close(open);
+                // Load clean-block zone maps when table exists; missing/stale entries fail open.
+                if let Ok(mut mq) = db.prepare_cached(
+                    "SELECT block,base_version,kinds_mask,min_date,max_date,has_null_date,
+                        min_bytes,max_bytes,has_null_bytes,groups_overflow,group_ids_blob
+                 FROM file_index_block_meta WHERE block>=0 AND block<?1",
+                ) {
+                    let mut rows = mq.query([count])?;
+                    while let Some(row) = rows.next()? {
+                        let b: i64 = row.get(0)?;
+                        let overflow: i64 = row.get(9)?;
+                        let blob: Vec<u8> = row.get(10)?;
+                        let Some(groups) = BlockMeta::decode_groups(&blob) else {
+                            continue;
+                        };
+                        if let Some(slot) = metas.get_mut(b as usize) {
+                            *slot = Some(BlockMeta {
+                                base_version: row.get(1)?,
+                                kinds_mask: row.get::<_, i64>(2)? as u8,
+                                min_date: row.get(3)?,
+                                max_date: row.get(4)?,
+                                has_null_date: row.get::<_, i64>(5)? != 0,
+                                min_bytes: row.get(6)?,
+                                max_bytes: row.get(7)?,
+                                has_null_bytes: row.get::<_, i64>(8)? != 0,
+                                groups_overflow: overflow != 0,
+                                groups,
+                            });
+                        }
+                    }
+                }
+                Ok(())
             };
-            while let Some(row) = rows.next()? {
-                let (file, change): (i64, i64) = (row.get(0)?, row.get(1)?);
-                let block = file >> BLOCK_BITS;
-                match &mut open {
-                    Some((now, changes)) if *now == block => changes.push((file, change)),
-                    _ => close(open.replace((block, vec![(file, change)]))),
-                }
-            }
-            close(open);
-            Ok(())
-        };
-        read(&mut all).map_err(persistence)?;
+        read(&mut all, &mut metas).map_err(persistence)?;
         if let Some(sign) = all.last_mut() {
             sign.until = last;
         }
-        Ok(Self { all })
+        Ok(Self { all, metas })
     }
 
     /// Blocks that have to be read from the tables.
@@ -237,6 +372,10 @@ pub(super) struct FileIndex {
     sized: AtomicU64,
     /// Whether the last list could be made from the index at once.
     ready: AtomicBool,
+    /// Telemetry counters for verifying L3/L22 optimizations in tests and benchmarks.
+    pub first_decodes: AtomicU64,
+    pub blocks_skipped_zone_map: AtomicU64,
+    pub blocks_skipped_dict: AtomicU64,
 }
 
 impl FileIndex {
@@ -322,12 +461,22 @@ impl FileIndex {
                     let files: Vec<i64> = sign.changes.iter().map(|(file, _)| *file).collect();
                     new.changed = Arc::new(rows_of(db, &files)?);
                 }
-                let had = new.parts[kind]
-                    .as_ref()
-                    .map_or(Columns::FIRST, |p| p.columns());
-                let part = stored_part(db, block, kind, sign, columns.with(had))?;
-                let part = with_changes(part, block, kind, &new.changed, columns.with(had));
-                new.parts[kind] = Some(Arc::new(part));
+                // L22: If this clean block's base `FIRST` is already decoded in memory,
+                // attach ONLY the missing optional column blobs without re-decoding `FIRST`.
+                if sign.changes.is_empty()
+                    && let Some(existing) = new.parts[kind].clone()
+                    && !columns.has(Columns::NAMES)
+                {
+                    attach_missing_optional(db, block, kind, sign, &existing, columns)?;
+                } else {
+                    let had = new.parts[kind]
+                        .as_ref()
+                        .map_or(Columns::FIRST, |p| p.columns());
+                    self.first_decodes.fetch_add(1, Ordering::Relaxed);
+                    let part = stored_part(db, block, kind, sign, columns.with(had))?;
+                    let part = with_changes(part, block, kind, &new.changed, columns.with(had));
+                    new.parts[kind] = Some(Arc::new(part));
+                }
             } else {
                 let mut wanted = columns;
                 for part in new.parts.iter().flatten() {
@@ -464,6 +613,67 @@ fn parts_of(
     })
 }
 
+/// Attaches missing optional column blobs (`POSTED`, `PATTERNS`, `SET_NUMBER`) to an
+/// already-decoded clean `Part` without re-reading or re-decoding `FIRST` (L22).
+fn attach_missing_optional(
+    db: &Connection,
+    block: i64,
+    kind: usize,
+    sign: &Sign,
+    part: &Part,
+    columns: Columns,
+) -> Result<(), ContractError> {
+    if part.len() == 0 {
+        return Ok(());
+    }
+    let read = |which: Columns| -> Result<Option<Vec<u8>>, ContractError> {
+        db.prepare_cached("SELECT data FROM file_index WHERE part=?1")
+            .and_then(|mut q| {
+                q.query_row([part_key(block, kind, which)], |r| r.get(0))
+                    .optional()
+            })
+            .map_err(persistence)
+    };
+    if columns.has(Columns::POSTED)
+        && Columns(sign.stored).has(Columns::POSTED)
+        && part.posted_col().is_none()
+        && let Some(bytes) = read(Columns::POSTED)?
+        && let Some(col) = columns::Ints::read(&mut columns::Reader(&bytes))
+        && col.len() == part.len()
+    {
+        let _ = part.posted_lazy.set(col);
+    }
+    if columns.has(Columns::PATTERNS)
+        && part.patterns_col().is_none()
+        && let Some(bytes) = read(Columns::PATTERNS)?
+    {
+        let from = &mut columns::Reader(&bytes);
+        if let (Some(a), Some(b), Some(c)) =
+            (Texts::read(from), Texts::read(from), Texts::read(from))
+            && a.index.len() == part.len()
+            && b.index.len() == part.len()
+            && c.index.len() == part.len()
+        {
+            let _ = part.patterns_lazy.set([a, b, c]);
+        }
+    }
+    if columns.has(Columns::SET_NUMBER)
+        && Columns(sign.stored).has(Columns::SET_NUMBER)
+        && part.set_number_col().is_none()
+        && let Some(bytes) = read(Columns::SET_NUMBER)?
+    {
+        let from = &mut columns::Reader(&bytes);
+        if from.u8() == Some(part::SET_NUMBER_VERSION)
+            && let Some(col) = Texts::read(from)
+            && col.index.len() == part.len()
+            && from.0.is_empty()
+        {
+            let _ = part.set_number_lazy.set(col);
+        }
+    }
+    Ok(())
+}
+
 /// A part from the stored columns. What is not stored of the names is read from the files.
 fn stored_part(
     db: &Connection,
@@ -497,8 +707,16 @@ fn stored_part(
     {
         part.read_patterns(&patterns).ok_or_else(damaged)?;
     }
+    if columns.has(Columns::SET_NUMBER)
+        && Columns(sign.stored).has(Columns::SET_NUMBER)
+        && let Some(set_nums) = read(Columns::SET_NUMBER)?
+    {
+        // Isolate corrupt/mismatched optional SET_NUMBER blob to safe on-demand fallback.
+        let _ = part.read_set_number(&set_nums);
+    }
     let patterns = columns.has(Columns::PATTERNS) && part.patterns.is_none();
-    if columns.has(Columns::NAMES) || patterns {
+    let set_number = columns.has(Columns::SET_NUMBER) && part.set_number.is_none();
+    if columns.has(Columns::NAMES) || patterns || set_number {
         if let Some(names) = read(Columns::NAMES)? {
             part.read_names(&names).ok_or_else(damaged)?;
         } else {
@@ -507,6 +725,9 @@ fn stored_part(
     }
     if patterns {
         part.add_patterns();
+    }
+    if set_number {
+        part.add_set_number();
     }
     if !columns.has(Columns::NAMES) {
         part.names = None;
@@ -579,14 +800,18 @@ fn with_changes_shared(
     );
     rows.sort_by_key(|row| row.id);
     let each: Vec<&FileRow> = rows.iter().collect();
-    // Without the names of the files that stay, their patterns come from the old part.
-    let lacks_names = columns.has(Columns::PATTERNS) && part.names.is_none() && kept > 0;
+    // Without the names of the files that stay, their patterns and set numbers come from the old part.
+    let lacks_names = (columns.has(Columns::PATTERNS) || columns.has(Columns::SET_NUMBER))
+        && part.names.is_none()
+        && kept > 0;
     let mut wanted = columns;
     if lacks_names {
-        wanted = wanted.without(Columns::PATTERNS);
+        wanted = wanted
+            .without(Columns::PATTERNS)
+            .without(Columns::SET_NUMBER);
     }
     let mut new = Part::new(first, &each, wanted);
-    if lacks_names && let Some(old) = &part.patterns {
+    if lacks_names && (part.patterns.is_some() || part.set_number.is_some()) {
         let places: HashMap<i64, usize> = (0..part.len())
             .map(|at| (first + part.id(at), at))
             .collect();
@@ -595,20 +820,38 @@ fn with_changes_shared(
             .flatten()
             .filter(|r| r.kind == kind)
             .collect();
-        let fresh = Part::new(first, &only, Columns::FIRST.with(Columns::PATTERNS));
+        let fresh = Part::new(
+            first,
+            &only,
+            Columns::FIRST
+                .with(Columns::PATTERNS)
+                .with(Columns::SET_NUMBER),
+        );
         let fresh_at: HashMap<i64, usize> = only
             .iter()
             .enumerate()
             .map(|(at, row)| (row.id, at))
             .collect();
-        new.patterns = fresh.patterns.as_ref().map(|fresh| {
-            std::array::from_fn(|which| {
+        if let Some(old) = &part.patterns {
+            new.patterns = fresh.patterns.as_ref().map(|fresh| {
+                std::array::from_fn(|which| {
+                    Texts::new(rows.iter().map(|row| match fresh_at.get(&row.id) {
+                        Some(&at) => fresh[which].get(at),
+                        None => places.get(&row.id).and_then(|&at| old[which].get(at)),
+                    }))
+                })
+            });
+        }
+        if columns.has(Columns::SET_NUMBER)
+            && let Some(old) = &part.set_number
+        {
+            new.set_number = fresh.set_number.as_ref().map(|fresh| {
                 Texts::new(rows.iter().map(|row| match fresh_at.get(&row.id) {
-                    Some(&at) => fresh[which].get(at),
-                    None => places.get(&row.id).and_then(|&at| old[which].get(at)),
+                    Some(&at) => fresh.get(at),
+                    None => places.get(&row.id).and_then(|&at| old.get(at)),
                 }))
-            })
-        });
+            });
+        }
     }
     new
 }

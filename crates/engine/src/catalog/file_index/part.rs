@@ -8,7 +8,7 @@ use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 use std::{
     collections::HashMap,
     io::{Read, Write},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 /// By their number in `file_groups.kind`.
@@ -57,6 +57,8 @@ impl Columns {
     pub const NAMES: Self = Self(4);
     /// Sizes by the posts.
     pub const POSTED: Self = Self(8);
+    /// Derived `set_number` column (additive, versioned independently; keeps FORMAT = 1).
+    pub const SET_NUMBER: Self = Self(16);
 
     pub fn has(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -113,6 +115,8 @@ pub(super) enum NameTest {
 
 /// Conditions whose results are kept.
 const MOST_TESTS: usize = 24;
+/// Independent version byte for persisted `SET_NUMBER` column blobs.
+pub(super) const SET_NUMBER_VERSION: u8 = 1;
 
 pub(super) struct Part {
     /// IDs less the first one of the block.
@@ -120,6 +124,8 @@ pub(super) struct Part {
     pub date: Ints,
     pub bytes: Ints,
     pub sender: Texts,
+    /// Lazily computed canonical `senders::key()` for each distinct `sender` dictionary entry.
+    pub sender_keys: OnceLock<Vec<String>>,
     pub extension: Texts,
     pub completeness: Texts,
     pub availability: Texts,
@@ -128,6 +134,11 @@ pub(super) struct Part {
     pub ordinal: Ints,
     pub posted: Option<Ints>,
     pub patterns: Option<Patterns>,
+    pub set_number: Option<Texts>,
+    /// Lazily attached optional projections loaded independently without re-decoding `FIRST` (L22).
+    pub posted_lazy: OnceLock<Ints>,
+    pub patterns_lazy: OnceLock<Patterns>,
+    pub set_number_lazy: OnceLock<Texts>,
     pub names: Option<Names>,
     tested: Mutex<HashMap<(bool, NameTest), Arc<Tested>>>,
 }
@@ -200,6 +211,7 @@ impl Part {
             date: ints(rows, |row| row.date),
             bytes: ints(rows, |row| row.bytes),
             sender: Texts::new(rows.iter().map(|row| row.sender.as_deref())),
+            sender_keys: OnceLock::new(),
             extension: Texts::new(rows.iter().map(|row| row.extension.as_deref())),
             completeness: Texts::new(rows.iter().map(|row| Some(&*row.completeness))),
             availability: Texts::new(rows.iter().map(|row| Some(&*row.availability))),
@@ -210,6 +222,12 @@ impl Part {
                 .has(Columns::POSTED)
                 .then(|| ints(rows, |row| row.posted.filter(|_| row.bytes.is_none()))),
             patterns: columns.has(Columns::PATTERNS).then(|| patterns(names())),
+            set_number: columns
+                .has(Columns::SET_NUMBER)
+                .then(|| pattern_of(crate::grouping::set_number, names())),
+            posted_lazy: OnceLock::new(),
+            patterns_lazy: OnceLock::new(),
+            set_number_lazy: OnceLock::new(),
             names: columns.has(Columns::NAMES).then(|| Names {
                 subject: Texts::new(names().map(|(subject, _)| subject)),
                 filename: Texts::new(names().map(|(_, filename)| filename)),
@@ -218,15 +236,39 @@ impl Part {
         }
     }
 
+    /// Lazily computes and caches canonical sender identities for each distinct dictionary entry.
+    pub fn sender_keys(&self) -> &[String] {
+        self.sender_keys.get_or_init(|| {
+            (0..self.sender.count())
+                .map(|i| crate::catalog::senders::key(self.sender.text(i)))
+                .collect()
+        })
+    }
+
     pub fn len(&self) -> usize {
         self.ids.len()
+    }
+
+    pub fn posted_col(&self) -> Option<&Ints> {
+        self.posted.as_ref().or_else(|| self.posted_lazy.get())
+    }
+
+    pub fn patterns_col(&self) -> Option<&Patterns> {
+        self.patterns.as_ref().or_else(|| self.patterns_lazy.get())
+    }
+
+    pub fn set_number_col(&self) -> Option<&Texts> {
+        self.set_number
+            .as_ref()
+            .or_else(|| self.set_number_lazy.get())
     }
 
     pub fn columns(&self) -> Columns {
         let mut columns = Columns::FIRST;
         for (there, which) in [
-            (self.posted.is_some(), Columns::POSTED),
-            (self.patterns.is_some(), Columns::PATTERNS),
+            (self.posted_col().is_some(), Columns::POSTED),
+            (self.patterns_col().is_some(), Columns::PATTERNS),
+            (self.set_number_col().is_some(), Columns::SET_NUMBER),
             (self.names.is_some(), Columns::NAMES),
         ] {
             if there {
@@ -274,6 +316,14 @@ impl Part {
         if let Some(names) = &self.names {
             let each = (0..self.len()).map(|at| (names.subject.get(at), names.filename.get(at)));
             self.patterns = Some(patterns(each));
+        }
+    }
+
+    /// Works out the set numbers from the names, which must be there.
+    pub fn add_set_number(&mut self) {
+        if let Some(names) = &self.names {
+            let each = (0..self.len()).map(|at| (names.subject.get(at), names.filename.get(at)));
+            self.set_number = Some(pattern_of(crate::grouping::set_number, each));
         }
     }
 
@@ -352,6 +402,7 @@ impl Part {
             date,
             bytes,
             sender,
+            sender_keys: OnceLock::new(),
             extension,
             completeness,
             availability,
@@ -360,9 +411,22 @@ impl Part {
             ordinal: Ints::read(from)?,
             posted: None,
             patterns: None,
+            set_number: None,
+            posted_lazy: OnceLock::new(),
+            patterns_lazy: OnceLock::new(),
+            set_number_lazy: OnceLock::new(),
             names: None,
             tested: Mutex::default(),
         };
+        // Validate strictly ascending packed IDs (required for safe binary/galloping search).
+        let mut prev_id: Option<i64> = None;
+        for id in part.ids.iter() {
+            let id = id?;
+            if prev_id.is_some_and(|p| id <= p) {
+                return None;
+            }
+            prev_id = Some(id);
+        }
         let len = part.len();
         let texts = [
             &part.sender,
@@ -427,6 +491,24 @@ impl Part {
         self.names.is_some().then_some(())
     }
 
+    pub fn write_set_number(&self) -> Option<Vec<u8>> {
+        let mut out = Writer::default();
+        out.u8(SET_NUMBER_VERSION);
+        self.set_number.as_ref()?.write(&mut out);
+        Some(out.0)
+    }
+
+    pub fn read_set_number(&mut self, bytes: &[u8]) -> Option<()> {
+        let from = &mut Reader(bytes);
+        if from.u8()? != SET_NUMBER_VERSION {
+            return None;
+        }
+        let read = Texts::read(from)?;
+        let sound = read.index.len() == self.len() && from.0.is_empty();
+        self.set_number = sound.then_some(read);
+        self.set_number.is_some().then_some(())
+    }
+
     pub fn write_posted(&self) -> Option<Vec<u8>> {
         let mut out = Writer::default();
         self.posted.as_ref()?.write(&mut out);
@@ -461,15 +543,21 @@ impl Part {
                 &self.availability,
             ])
             + lists
-            + self.posted.as_ref().map_or(0, Ints::held_bytes)
+            + self.posted_col().map_or(0, Ints::held_bytes)
             + self
-                .patterns
-                .as_ref()
+                .patterns_col()
                 .map_or(0, |p| texts(&[&p[0], &p[1], &p[2]]))
+            + self.set_number_col().map_or(0, Texts::held_bytes)
+            + self
+                .sender_keys
+                .get()
+                .map_or(0, |keys| keys.iter().map(|s| s.len() + 24).sum())
             + self
                 .names
                 .as_ref()
                 .map_or(0, |n| texts(&[&n.subject, &n.filename]))
+            + self.tested.lock().unwrap_or_else(|e| e.into_inner()).len()
+                * (self.len().div_ceil(4) + 64)
     }
 }
 
@@ -506,11 +594,13 @@ mod tests {
     fn a_part_is_the_same_after_it_was_written() {
         let rows = rows();
         let each: Vec<&FileRow> = rows.iter().collect();
-        let all = Columns(15);
+        let all = Columns(31);
         let part = Part::new(160, &each, all);
         assert_eq!(part.columns(), all);
         let mut read = Part::read_first(&part.write_first()).unwrap();
         read.read_patterns(&part.write_patterns().unwrap()).unwrap();
+        read.read_set_number(&part.write_set_number().unwrap())
+            .unwrap();
         read.read_names(&part.write_names().unwrap()).unwrap();
         read.read_posted(&part.write_posted().unwrap()).unwrap();
         let back: Vec<FileRow> = (0..read.len()).map(|at| read.row(160, 2, at)).collect();
@@ -519,6 +609,10 @@ mod tests {
         assert_eq!(patterns, *part.patterns.as_ref().unwrap());
         read.add_patterns();
         assert_eq!(read.patterns.as_ref(), part.patterns.as_ref());
+        let set_nums = read.set_number.take().unwrap();
+        assert_eq!(set_nums, *part.set_number.as_ref().unwrap());
+        read.add_set_number();
+        assert_eq!(read.set_number.as_ref(), part.set_number.as_ref());
     }
 
     #[test]
