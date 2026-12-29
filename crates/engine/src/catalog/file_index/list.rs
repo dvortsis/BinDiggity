@@ -52,6 +52,7 @@ struct Plan {
     names: HashMap<i64, String>,
     newsgroups: NamedNewsgroups,
     complete_only: bool,
+    max_crosspost_groups: Option<usize>,
     /// The only files that can belong to the list, in order: what the search found, and those of
     /// a sender or a set.
     found: Option<Vec<i64>>,
@@ -338,6 +339,7 @@ impl Plan {
             names: pairs(db, "SELECT group_id,group_name FROM newsgroups")?,
             newsgroups: Newsgroups::of(&spec.scope, spec.selector.as_ref(), &spec.path).read(db)?,
             complete_only: spec.hide_known_incomplete,
+            max_crosspost_groups: spec.max_crosspost_groups.map(|n| n as usize),
             found,
             hidden,
             hidden_sets: all(db, &denied("real_set"), [])?,
@@ -500,7 +502,11 @@ impl IndexedList<'_> {
     fn select<'v>(&self, mut view: View<'v>) -> Result<View<'v>, ContractError> {
         let (plan, part) = (&self.plan, view.part);
         let inside: Vec<bool> = (part.groups.all.iter())
-            .map(|groups| groups.iter().any(|group| plan.scope.contains(group)))
+            .map(|groups| {
+                plan.max_crosspost_groups
+                    .is_none_or(|limit| groups.len() <= limit)
+                    && groups.iter().any(|group| plan.scope.contains(group))
+            })
             .collect();
         view.at.retain(|&at| inside[part.groups.place(at as usize)]);
         if plan.complete_only {

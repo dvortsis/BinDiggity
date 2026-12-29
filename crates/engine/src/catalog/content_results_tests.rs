@@ -401,6 +401,80 @@ fn a_repair_file_names_files_that_were_all_posted_under_names_of_their_own() {
 }
 
 #[test]
+fn par2_names_scrambled_media_in_both_orders_only_when_enabled() {
+    for enabled in [true, false] {
+        let (db, dir) = open("par2_media");
+        store(
+            &db,
+            &[
+                header(1, &format!("\"{}.bin\" yEnc (1/2)", random(1)), 740_000),
+                header(2, &random(2), 80_000),
+                header(3, &random(3), 70_000),
+                header(4, "\"Chosen.jpg\" yEnc (1/1)", 50_000),
+                header(5, &random(5), 20_000),
+            ],
+        );
+        let media = |id: u8, format| {
+            let mut found = contents(format, None, Volume::Whole);
+            found.head_md5 = Some([id; 16]);
+            read(i64::from(id), found)
+        };
+        let record = |checks: &[Checked]| {
+            db.record_content_checks_with_par2(checks, DAY, 0, enabled)
+                .unwrap()
+        };
+        record(&[media(1, Format::Photo), media(3, Format::Other)]);
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM content_checks WHERE head_md5 IS NOT NULL"
+            ),
+            if enabled { 2 } else { 0 }
+        );
+        let mut list = contents(Format::Par2, Some("Oslo"), Volume::Whole);
+        list.protects = ["Harbour.jpg", "Harbour.MKV", "Map.png", "Different.png"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| Protected {
+                head_md5: [i as u8 + 1; 16],
+                bytes: 80_000,
+                name: name.into(),
+            })
+            .collect();
+        record(&[read(5, list)]);
+        let changes = record(&[media(2, Format::Video), media(4, Format::Photo)]);
+        assert_eq!(changes.archives, 0);
+        let rows = files(&db);
+        assert_eq!(rows[3], "photos Chosen.jpg jpg 1");
+        if enabled {
+            assert_eq!(
+                &rows[..3],
+                [
+                    "photos Harbour.jpg jpg 1",
+                    "videos Harbour.MKV mkv 1",
+                    "photos Map.png png 1"
+                ]
+            );
+            for id in 1..=3 {
+                let facts = db.content_facts(FileId(id)).unwrap().unwrap();
+                assert_eq!(facts.source.as_deref(), Some("repair"));
+                assert!(facts.renamed);
+            }
+            assert_eq!(
+                db.content_facts(FileId(1)).unwrap().unwrap().posted_name,
+                Some(format!("{}.bin", random(1)))
+            );
+        } else {
+            assert_eq!(rows[0], format!("unidentified {}.bin bin 1", random(1)));
+            assert_eq!(&rows[1..3], ["unidentified - - 1", "unidentified - - 1"]);
+        }
+        assert_sound(&db);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
 fn files_in_a_set_that_the_user_made_keep_their_type() {
     let (db, dir) = open("content_kept");
     store(&db, &[header(1, &random(1), 50_000)]);

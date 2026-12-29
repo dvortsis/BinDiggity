@@ -93,6 +93,7 @@ impl Default for AggregateWait {
 pub struct FileBrowseRequest<'a> {
     pub ast: &'a QueryAst,
     pub search_phrase: Option<&'a str>,
+    pub max_crosspost_groups: Option<u32>,
     pub branch: Option<&'a MemberExpr>,
     pub cursor: Option<&'a str>,
 }
@@ -723,6 +724,7 @@ pub(super) struct PopulationSpec {
     pub selector: Option<MemberExpr>,
     pub hide_known_incomplete: bool,
     pub search_phrase: Option<String>,
+    pub max_crosspost_groups: Option<u32>,
     pub rules: Vec<(i64, String)>,
     pub now: i64,
     pub offset: i32,
@@ -1008,6 +1010,7 @@ impl PopulationSpec {
         let inputs = QueryInputs {
             lead_group: self.lead_group(),
             search_phrase: self.search_phrase.as_deref(),
+            max_crosspost_groups: self.max_crosspost_groups,
             inline_predicate_rules: Some(self.rules.clone()),
             drive,
             ..Default::default()
@@ -1034,6 +1037,7 @@ impl PopulationSpec {
         self.selector.is_none()
             && !self.hide_known_incomplete
             && self.search_phrase.is_none()
+            && self.max_crosspost_groups.is_none()
             && self.path.is_empty()
     }
 
@@ -1044,7 +1048,7 @@ impl PopulationSpec {
             .iter()
             .map(|(key, value, set)| format!("{key:?}/{value:?}/{set:?}"))
             .collect();
-        let text = format!(
+        let mut text = format!(
             "{kind}|{detail}|{policy_generation}|{:?}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{path:?}",
             self.scope,
             self.content_type,
@@ -1056,6 +1060,10 @@ impl PopulationSpec {
             self.offset,
             self.mode,
         );
+        if let Some(limit) = self.max_crosspost_groups {
+            use std::fmt::Write;
+            write!(text, "|max_crosspost_groups={limit}").unwrap();
+        }
         *blake3::hash(text.as_bytes()).as_bytes()
     }
 
@@ -1579,6 +1587,7 @@ impl SqliteCatalog {
         db: &Connection,
         req: &FileBrowseRequest<'_>,
     ) -> Result<(PopulationSpec, ScopeSize, QueryPublicationMeta), ContractError> {
+        crate::query::validate_crosspost_limit(req.max_crosspost_groups)?;
         let ast = req.ast;
         if ast.semantic_version != CURRENT_SEMANTIC_VERSION || ast.page_size == 0 {
             return Err(ContractError::InvalidQuery(
@@ -1603,6 +1612,7 @@ impl SqliteCatalog {
                 selector,
                 hide_known_incomplete: ast.hide_known_incomplete,
                 search_phrase: req.search_phrase.map(str::to_owned),
+                max_crosspost_groups: req.max_crosspost_groups,
                 rules: crate::policies::inline_rules(db)?,
                 // File queries have no relative dates, so the clock is left out
                 // of the cache key.

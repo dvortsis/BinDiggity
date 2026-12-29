@@ -197,7 +197,7 @@ pub(crate) fn split_archive(filename: &str) -> Option<(&str, &'static str)> {
     (number.len() >= 3 && number.bytes().all(|b| b.is_ascii_digit())).then_some((stem, format))
 }
 
-fn classify_extension(filename: Option<&str>) -> ContentType {
+pub(crate) fn classify_extension(filename: Option<&str>) -> ContentType {
     let Some(ext) = filename
         .and_then(|f| std::path::Path::new(f).extension()?.to_str())
         .map(str::to_ascii_lowercase)

@@ -80,6 +80,7 @@ impl ThreadDownload {
                     selector: None,
                     hide_known_incomplete: false,
                     search_phrase: None,
+                    max_crosspost_groups: None,
                     path: vec![],
                     rules: crate::policies::inline_rules(db)?,
                     now: self.evaluated_at_utc_secs,
@@ -221,6 +222,8 @@ pub struct ThreadNodesRequest {
     pub content_type: Option<ContentType>,
     pub member_selector: Option<MemberExpr>,
     pub search_phrase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_crosspost_groups: Option<u32>,
     pub hide_known_incomplete: bool,
     pub evaluated_at_utc_secs: i64,
     pub timezone_offset_secs: i32,
@@ -314,6 +317,7 @@ pub(super) fn narrowing(
 
 impl ThreadNodesRequest {
     fn validate(&self) -> Result<(), ContractError> {
+        crate::query::validate_crosspost_limit(self.max_crosspost_groups)?;
         if !(1..=6).contains(&self.levels.len())
             || self.path.len() > self.levels.len()
             || (self.path.iter().zip(&self.levels)).any(|(p, l)| p.key != l.key)
@@ -337,6 +341,7 @@ impl ThreadNodesRequest {
             selector: self.member_selector.clone(),
             hide_known_incomplete: self.hide_known_incomplete,
             search_phrase: self.search_phrase.clone(),
+            max_crosspost_groups: self.max_crosspost_groups,
             rules: rules.to_vec(),
             now: self.evaluated_at_utc_secs,
             offset: self.timezone_offset_secs,

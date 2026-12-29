@@ -93,15 +93,40 @@ struct Stored {
     name: Option<String>,
 }
 
-fn stored(tx: &Connection, file: i64) -> rusqlite::Result<Option<Stored>> {
-    tx.prepare_cached("SELECT content_type,display_filename FROM files WHERE file_id=?1")?
-        .query_row([file], |r| {
-            Ok(Stored {
+impl Stored {
+    fn needs_name(&self) -> bool {
+        self.name.as_deref().is_none_or(is_scrambled)
+    }
+
+    fn repaired_kind(&self, name: &str) -> ContentType {
+        if self.kind == ContentType::Unidentified {
+            crate::jobs::crawl::classify_extension(Some(name))
+        } else {
+            self.kind
+        }
+    }
+}
+
+// Look up any matching FileDesc in the same read as the current file.
+fn stored(
+    tx: &Connection,
+    file: i64,
+    head: Option<&[u8]>,
+) -> rusqlite::Result<Option<(Stored, Option<String>)>> {
+    tx.prepare_cached(
+        "SELECT content_type,display_filename,
+        (SELECT name FROM content_names WHERE head_md5=?2) FROM files WHERE file_id=?1",
+    )?
+    .query_row(params![file, head], |r| {
+        Ok((
+            Stored {
                 kind: content_type(r)?,
                 name: r.get(1)?,
-            })
-        })
-        .optional()
+            },
+            r.get(2)?,
+        ))
+    })
+    .optional()
 }
 
 /// Changes files, and with them the sets that they are in.
@@ -247,30 +272,67 @@ impl<'a> Changes<'a> {
 
     /// Keeps the names of a repair set whose files were all posted under names of their own, and
     /// gives them to the files that have been looked into already.
-    fn learn_names(&mut self, contents: &Contents) -> Result<(), ContractError> {
-        for file in &contents.protects {
-            if is_scrambled(&file.name) {
+    fn learn_names(
+        &mut self,
+        contents: &Contents,
+        par2_enabled: bool,
+    ) -> Result<(), ContractError> {
+        use rusqlite::{params_from_iter, types::Value};
+        // Bound both the number of parameters and the waiting rows held during a write.
+        for chunk in contents.protects.chunks(32) {
+            let files: Vec<_> = chunk.iter().filter(|f| !is_scrambled(&f.name)).collect();
+            if files.is_empty() {
                 continue;
             }
-            let head = &file.head_md5[..];
-            (self.tx)
-                .prepare_cached(
-                    "INSERT OR REPLACE INTO content_names(head_md5,name,bytes) VALUES(?1,?2,?3)",
-                )
+            let values = vec!["(?,?,?)"; files.len()].join(",");
+            let args = files.iter().flat_map(|file| {
+                [
+                    Value::Blob(file.head_md5.to_vec()),
+                    Value::Text(file.name.clone()),
+                    Value::Integer(i64::try_from(file.bytes).unwrap_or(i64::MAX)),
+                ]
+            });
+            self.tx
+                .prepare_cached(&format!(
+                    "INSERT OR REPLACE INTO content_names(head_md5,name,bytes) VALUES {values}"
+                ))
+                .and_then(|mut q| q.execute(params_from_iter(args)))
+                .map_err(persistence)?;
+
+            // Use the head index for at most 100 matches per descriptor. Read all
+            // current names and types together before modifying the matching files.
+            let heads = vec!["?"; files.len()].join(",");
+            let sql = format!(
+                "SELECT f.file_id,f.content_type,f.display_filename,n.name
+                 FROM content_names n CROSS JOIN files f
+                 WHERE n.head_md5 IN ({heads}) AND f.file_id IN (
+                    SELECT file_id FROM content_checks WHERE head_md5=n.head_md5 LIMIT 100)"
+            );
+            let waiting = self
+                .tx
+                .prepare_cached(&sql)
                 .and_then(|mut q| {
-                    let bytes = i64::try_from(file.bytes).unwrap_or(i64::MAX);
-                    q.execute(params![head, file.name, bytes])
+                    q.query_map(
+                        params_from_iter(files.iter().map(|f| &f.head_md5[..])),
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                Stored {
+                                    kind: content_type(r)?,
+                                    name: r.get(2)?,
+                                },
+                                r.get::<_, String>(3)?,
+                            ))
+                        },
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()
                 })
                 .map_err(persistence)?;
-            let waiting: Vec<i64> = (self.tx)
-                .prepare_cached("SELECT file_id FROM content_checks WHERE head_md5=?1 LIMIT 100")
-                .and_then(|mut q| q.query_map([head], |r| r.get(0))?.collect())
-                .map_err(persistence)?;
-            for id in waiting {
-                let Some(before) = stored(self.tx, id).map_err(persistence)? else {
+            for (id, before, name) in waiting {
+                if (!par2_enabled && before.kind != ContentType::Archives) || !before.needs_name() {
                     continue;
-                };
-                if self.change(id, &before, before.kind, Some(&file.name), None)? {
+                }
+                if self.change(id, &before, before.repaired_kind(&name), Some(&name), None)? {
                     self.note_name(id, before.name.as_deref(), NameSource::Repair.as_str())?;
                 }
             }
@@ -278,35 +340,39 @@ impl<'a> Changes<'a> {
         Ok(())
     }
 
-    fn proven_name(&self, contents: &Contents) -> rusqlite::Result<Option<String>> {
-        let Some(head) = contents.head_md5.filter(|_| is_find(contents.format)) else {
-            return Ok(None);
-        };
-        self.tx
-            .prepare_cached("SELECT name FROM content_names WHERE head_md5=?1")?
-            .query_row([&head[..]], |r| r.get(0))
-            .optional()
-    }
-
     fn apply(
         &mut self,
         file: i64,
         contents: &Contents,
         in_post: Option<&str>,
+        par2_enabled: bool,
     ) -> Result<(), ContractError> {
-        let Some(before) = stored(self.tx, file).map_err(persistence)? else {
+        let format = contents.format;
+        let non_archive =
+            par2_enabled && matches!(format, Format::Photo | Format::Video | Format::Other);
+        let head = contents
+            .head_md5
+            .as_ref()
+            .filter(|_| is_find(format) || non_archive);
+        let Some((before, proven)) =
+            stored(self.tx, file, head.map(|h| &h[..])).map_err(persistence)?
+        else {
             return Ok(());
         };
-        let format = contents.format;
+        let proven = proven.filter(|_| before.needs_name());
         // A name that says something about its type is believed, whatever the start looks like.
-        let kind = match format.content_type() {
+        let mut kind = match format.content_type() {
             Some(kind) if [ContentType::Unidentified, kind].contains(&before.kind) => Some(kind),
             _ => None,
         };
         let posted_stem = before.name.as_deref().and_then(random_stem);
         let mut new_name = None;
-        if let Some(kind) = kind {
-            let proven = self.proven_name(contents).map_err(persistence)?;
+        if non_archive {
+            if let Some(name) = proven {
+                kind = Some(before.repaired_kind(&name));
+                new_name = Some((name, NameSource::Repair));
+            }
+        } else if let Some(kind) = kind {
             let known = match posted_stem.filter(|_| kind == ContentType::Archives) {
                 Some(posted) => self.title_of(posted).map_err(persistence)?,
                 None => None,
@@ -340,7 +406,9 @@ impl<'a> Changes<'a> {
             .transpose()
             .map_err(persistence)?;
         // Another file of the post may still tell its name.
-        let head = (contents.head_md5).filter(|_| kind == Some(ContentType::Archives) && !is_named);
+        let head = contents
+            .head_md5
+            .filter(|_| (kind == Some(ContentType::Archives) || non_archive) && !is_named);
         (self.tx)
             .prepare_cached(
                 "INSERT INTO content_checks(file_id,found,renamed,posted_name,source,head_md5,details,
@@ -370,7 +438,8 @@ impl<'a> Changes<'a> {
         if kind.is_some() {
             match kind {
                 Some(ContentType::Nzb) => self.result.nzb += 1,
-                _ => self.result.archives += 1,
+                Some(ContentType::Archives) => self.result.archives += 1,
+                _ => {}
             }
             self.result.finds.push(Find {
                 file_id: FileId(file),
@@ -380,7 +449,7 @@ impl<'a> Changes<'a> {
                 posted_name: before.name.clone(),
             });
         }
-        if kind != Some(ContentType::Archives) {
+        if non_archive || kind != Some(ContentType::Archives) {
             return Ok(());
         }
         // A name that the post itself gives names only this file.
@@ -402,7 +471,7 @@ impl<'a> Changes<'a> {
             siblings = files.iter().filter(of_the_archive).count();
         }
         if format == Format::Par2 && siblings < ENOUGH_SIBLINGS {
-            self.learn_names(contents)?;
+            self.learn_names(contents, par2_enabled)?;
         }
         Ok(())
     }
@@ -457,6 +526,21 @@ impl SqliteCatalog {
         day: i64,
         bytes: u64,
     ) -> Result<ContentChanges, ContractError> {
+        self.record_content_checks_with_par2(
+            checks,
+            day,
+            bytes,
+            crate::qol::par2_deobfuscation_enabled(),
+        )
+    }
+
+    fn record_content_checks_with_par2(
+        &self,
+        checks: &[Checked],
+        day: i64,
+        bytes: u64,
+        par2_enabled: bool,
+    ) -> Result<ContentChanges, ContractError> {
         let mut handle = self.lock_after_others()?;
         let tx = handle
             .conn
@@ -469,7 +553,7 @@ impl SqliteCatalog {
             let mut is_found = false;
             match &check.outcome {
                 Outcome::Read { contents, in_post } => {
-                    changes.apply(file, contents, in_post.as_deref())?;
+                    changes.apply(file, contents, in_post.as_deref(), par2_enabled)?;
                     is_found = is_find(contents.format);
                 }
                 // It comes back when the user takes the block away and asks for it.

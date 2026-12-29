@@ -112,6 +112,7 @@ impl Plan {
         };
         let inputs = QueryInputs {
             inline_predicate_rules: Some(self.files.rules.clone()),
+            max_crosspost_groups: self.files.max_crosspost_groups,
             unbounded: true,
             ..Default::default()
         };
@@ -132,6 +133,7 @@ impl Plan {
             .key("set-list", &detail, self.meta.policy_generation);
         let (ast, _) = self.sets();
         let rules = self.files.rules.clone();
+        let max_crosspost_groups = self.files.max_crosspost_groups;
         let (search, branch) = (self.search_phrase.clone(), self.branch.clone());
         let files = self.size.files;
         let list = catalog
@@ -142,6 +144,7 @@ impl Plan {
                     &ast,
                     &QueryInputs {
                         search_phrase: search.as_deref(),
+                        max_crosspost_groups,
                         branch: branch.as_ref(),
                         set_ids_only: true,
                         drive,

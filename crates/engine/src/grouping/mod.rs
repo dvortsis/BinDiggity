@@ -3,7 +3,9 @@
 
 mod set_number;
 mod subject;
+mod volume_gaps;
 pub use set_number::set_number;
+pub use volume_gaps::{VolumeGap, VolumeGapReport, detect_volume_gaps};
 
 pub use subject::{file_pattern, shared_names, subject_pattern, subject_start, subject_title};
 

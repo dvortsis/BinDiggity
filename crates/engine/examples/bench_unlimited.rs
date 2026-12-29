@@ -378,6 +378,7 @@ fn read_under_ingest(
     let request = FileBrowseRequest {
         ast: &ast,
         search_phrase: None,
+        max_crosspost_groups: None,
         branch: None,
         cursor: None,
     };
@@ -388,6 +389,7 @@ fn read_under_ingest(
         content_type: Some(ast.content_type),
         member_selector: None,
         search_phrase: None,
+        max_crosspost_groups: None,
         hide_known_incomplete: false,
         evaluated_at_utc_secs: ast.evaluated_at_utc_secs,
         timezone_offset_secs: 0,
@@ -568,6 +570,7 @@ fn growth_reads(cat: &SqliteCatalog, group: GroupId) -> Result<Value> {
         let request = FileBrowseRequest {
             ast,
             search_phrase: *search_phrase,
+            max_crosspost_groups: None,
             branch: None,
             cursor: None,
         };

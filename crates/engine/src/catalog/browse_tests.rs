@@ -96,6 +96,7 @@ fn request<'a>(ast: &'a QueryAst, cursor: Option<&'a str>) -> FileBrowseRequest<
     FileBrowseRequest {
         ast,
         search_phrase: None,
+        max_crosspost_groups: None,
         branch: None,
         cursor,
     }
@@ -321,6 +322,7 @@ fn filters_search_and_hide_rules_apply_to_the_walk() {
     let request = super::FileBrowseRequest {
         ast: &query,
         search_phrase: Some("photo"),
+        max_crosspost_groups: None,
         branch: None,
         cursor: None,
     };
@@ -532,6 +534,7 @@ fn threads_page_and_count_like_the_exact_query() {
         content_type: Some(ContentType::Photos),
         member_selector: None,
         search_phrase: None,
+        max_crosspost_groups: None,
         hide_known_incomplete: false,
         evaluated_at_utc_secs: 0,
         timezone_offset_secs: 0,
@@ -1215,6 +1218,7 @@ fn sets_page_like_the_exact_query() {
                     let request = FileBrowseRequest {
                         ast: &ast,
                         search_phrase: search,
+                        max_crosspost_groups: None,
                         branch,
                         cursor: None,
                     };
@@ -1315,6 +1319,7 @@ fn the_files_of_a_sender_are_the_same_through_the_index_and_through_a_scan() {
             content_type,
             member_selector: None,
             search_phrase: None,
+            max_crosspost_groups: None,
             hide_known_incomplete: false,
             evaluated_at_utc_secs: 0,
             timezone_offset_secs: 0,
@@ -1369,6 +1374,7 @@ fn tree(scope: QueryScope, keys: &[ThreadGroupKey]) -> ThreadNodesRequest {
         content_type: Some(ContentType::Photos),
         member_selector: None,
         search_phrase: None,
+        max_crosspost_groups: None,
         hide_known_incomplete: false,
         evaluated_at_utc_secs: 0,
         timezone_offset_secs: 0,

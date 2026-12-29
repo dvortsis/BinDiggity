@@ -177,6 +177,7 @@ fn specs(groups: &[GroupId], rules: &[(i64, String)]) -> Vec<PopulationSpec> {
         selector: None,
         hide_known_incomplete: at % 3 == 1,
         search_phrase: None,
+        max_crosspost_groups: None,
         rules: rules.to_vec(),
         now: 1_700_090_000,
         offset: [0, 7_200, -34_200][at % 3],
@@ -325,6 +326,79 @@ fn mixed(files: usize) -> (crate::catalog::tests::Fixture, Vec<GroupId>, Vec<Epo
     (fx, groups, epochs)
 }
 
+#[test]
+fn crosspost_limit_matches_sql_and_partitions_cache_keys() {
+    let (fx, groups, epochs) = catalog(40);
+    let cat = &fx.catalog;
+    // Article 1 already belongs to the second group. Add the other two.
+    let mut first = crate::catalog::generate_synthetic_corpus(99, 1).remove(0);
+    for epoch in [epochs[0], epochs[2]] {
+        first.epoch_id = epoch;
+        cat.ingest_batch(std::slice::from_ref(&first)).unwrap();
+    }
+    assert_eq!(
+        count(cat, "SELECT count(*) FROM file_groups WHERE file_id=1"),
+        3
+    );
+    store_all(cat);
+    let mut spec = PopulationSpec {
+        scope: QueryScope::VirtualGroups(groups),
+        content_type: Some(ContentType::Photos),
+        selector: None,
+        hide_known_incomplete: false,
+        search_phrase: None,
+        max_crosspost_groups: None,
+        rules: vec![],
+        now: 0,
+        offset: 0,
+        mode: PopulationMode::GroupedBrowse,
+        path: vec![],
+    };
+    let db = cat.checkout_reader().unwrap();
+    let mut keys = std::collections::HashSet::new();
+    for limit in [None, Some(2), Some(3), Some(50)] {
+        spec.max_crosspost_groups = limit;
+        assert!(keys.insert(spec.key("branches", "test", 1)));
+        assert_eq!(spec.whole_scope(), limit.is_none());
+        let (pop, source) = spec.cheapest(&db).unwrap();
+        assert_eq!(
+            pop.sql.contains("json_array_length(f.groups_json)"),
+            limit.is_some()
+        );
+        let query = format!(
+            "{} SELECT f.file_id FROM {source} f ORDER BY f.file_id",
+            pop.sql
+        );
+        let rows = db
+            .prepare(&query)
+            .unwrap()
+            .query_map(params_from_iter(&pop.args), |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<i64>>>()
+            .unwrap();
+        let mut indexed = spec
+            .indexed(&db, &cat.file_index, false)
+            .unwrap()
+            .unwrap()
+            .up_to(40)
+            .unwrap()
+            .unwrap();
+        indexed.sort_unstable();
+        assert_eq!(rows, indexed);
+        assert_eq!(
+            rows,
+            (if limit == Some(2) { 2 } else { 1 }..=40).collect::<Vec<_>>()
+        );
+    }
+    for invalid in [0, 1, 51] {
+        spec.max_crosspost_groups = Some(invalid);
+        assert!(matches!(
+            spec.cheapest(&db),
+            Err(ContractError::InvalidQuery(_))
+        ));
+    }
+}
+
 fn store_all(cat: &SqliteCatalog) {
     for _ in 0..1_000 {
         let step = cat.file_index_step().unwrap();
@@ -375,6 +449,7 @@ fn a_page_in_any_order_is_the_same_from_the_index() {
         })),
         hide_known_incomplete: false,
         search_phrase: None,
+        max_crosspost_groups: None,
         rules: Vec::new(),
         now: 1_700_090_000,
         offset: 0,
@@ -723,6 +798,7 @@ fn set_numbers_match_sql_and_drill_down_without_new_columns() {
         selector: None,
         hide_known_incomplete: false,
         search_phrase: None,
+        max_crosspost_groups: None,
         rules: vec![],
         now: 0,
         offset: 0,
@@ -809,6 +885,7 @@ fn sender_branches_and_filters_agree_across_existing_spellings() {
         selector: None,
         hide_known_incomplete: false,
         search_phrase: None,
+        max_crosspost_groups: None,
         rules: vec![],
         now: 0,
         offset: 0,

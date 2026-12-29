@@ -41,10 +41,21 @@ struct Limits<'a> {
     within: Value,
     /// Every other filter.
     filters: Value,
+    max_crosspost_groups: Option<u32>,
 }
 
 /// `shape` is how the list is arranged, which is `levels`, `sort` or both.
-fn listing(view: &str, limits: Limits<'_>, shape: Value, request: Value, opens: bool) -> Listing {
+fn listing(
+    view: &str,
+    mut limits: Limits<'_>,
+    shape: Value,
+    mut request: Value,
+    opens: bool,
+) -> Listing {
+    if let Some(limit) = limits.max_crosspost_groups {
+        limits.filters.as_array_mut().unwrap().push(json!(limit));
+        request["max_crosspost_groups"] = json!(limit);
+    }
     let phrase = limits.phrase.map(str::trim).filter(|p| !p.is_empty());
     let empty = |value: &Value| match value {
         Value::Null | Value::Bool(false) => true,
@@ -92,6 +103,7 @@ fn of_query<'a>(request: &FileBrowseRequest<'a>, within: Value) -> Limits<'a> {
     Limits {
         scope: &ast.scope,
         content_type: Some(ast.content_type),
+        max_crosspost_groups: request.max_crosspost_groups,
         phrase: request.search_phrase,
         within,
         filters: json!([
@@ -126,7 +138,10 @@ pub(crate) fn grouped(
         "ast": request.ast, "search_phrase": request.search_phrase, "branch": request.branch,
         "levels": options.levels, "within": options.within,
     });
-    let limits = of_query(request, json!(options.within));
+    let mut limits = of_query(request, json!(options.within));
+    limits.max_crosspost_groups = options
+        .max_crosspost_groups
+        .or(request.max_crosspost_groups);
     listing(view, limits, shape, again, opens)
 }
 
@@ -134,6 +149,7 @@ pub(crate) fn threaded(request: &ThreadNodesRequest, opens: bool) -> Listing {
     let limits = Limits {
         scope: &request.scope,
         content_type: request.content_type,
+        max_crosspost_groups: request.max_crosspost_groups,
         phrase: request.search_phrase.as_deref(),
         within: json!(request.within),
         filters: json!([request.member_selector, request.hide_known_incomplete]),
@@ -170,6 +186,7 @@ pub(crate) fn counts(request: &FacetQueryRequest, opens: bool) -> Listing {
     let limits = Limits {
         scope: &request.scope,
         content_type: request.content_type,
+        max_crosspost_groups: request.max_crosspost_groups,
         phrase: request.search_phrase.as_deref(),
         within: json!(request.within),
         filters: json!([request.member_selector, request.hide_known_incomplete]),

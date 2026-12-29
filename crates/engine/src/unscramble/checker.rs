@@ -107,7 +107,7 @@ pub struct CheckSummary {
     pub nzb: usize,
     pub archives: usize,
     pub named: usize,
-    /// Recognised, but they stay in Unidentified.
+    /// Recognised by their headers. A matching PAR2 name can also establish their type.
     pub photos: usize,
     pub videos: usize,
     /// Pieces of a larger upload, which only its NZB can put together.

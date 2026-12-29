@@ -33,6 +33,8 @@ pub struct QueryInputs<'a> {
     pub branch: Option<&'a MemberExpr>,
     /// Optional literal FTS5 phrase filter on the population.
     pub search_phrase: Option<&'a str>,
+    /// Maximum number of visible newsgroups for a file, including those outside the scope.
+    pub max_crosspost_groups: Option<u32>,
     /// Omit SQL `LIMIT` so repository pagination can count total matches and slice arbitrary pages.
     pub unbounded: bool,
     /// Logical files denied by enabled hide/block `predicate` rules, already resolved by
@@ -320,6 +322,15 @@ pub(crate) enum PopulationMode {
     CategoryDelete,
 }
 
+pub(crate) fn validate_crosspost_limit(limit: Option<u32>) -> Result<(), ContractError> {
+    if limit.is_some_and(|n| !(2..=50).contains(&n)) {
+        return Err(ContractError::InvalidQuery(
+            "max_crosspost_groups must be between 2 and 50".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn scoped_ctes(
     c: &mut Compiler,
     scope: &QueryScope,
@@ -527,6 +538,19 @@ fn scoped_ctes(
             "(SELECT CASE WHEN count(*)>0 THEN json_group_array(DISTINCT ng.group_name) END {group_sources})"
         )
     };
+    // Reuse the policy-aware group projection. Keep the original SQL for unrestricted requests.
+    let (scope_name, filter) = if let Some(limit) = inputs.max_crosspost_groups {
+        validate_crosspost_limit(Some(limit))?;
+        let bound = c.integer(i64::from(limit));
+        (
+            "with_groups",
+            format!(
+                ", scoped AS (SELECT f.* FROM with_groups f WHERE coalesce(json_array_length(f.groups_json), 0) <= {bound})"
+            ),
+        )
+    } else {
+        ("scoped", String::new())
+    };
     Ok(format!("WITH denied AS (
         SELECT rule_id,axis,target_kind,target_id FROM policy_rules WHERE enabled=1 AND axis IN ('hide','block')
       ), visible_members AS (
@@ -535,13 +559,13 @@ fn scoped_ctes(
           AND NOT EXISTS (SELECT 1 FROM denied d WHERE d.target_kind='real_set' AND d.target_id=s.set_id{set_exempt})
       ), facts AS (
         SELECT value->>0 AS id,value->>1 AS tags,value->>2 AS na,value->>3 AS conflict FROM json_each({facts})
-      ), scoped AS (
+      ), {scope_name} AS (
         SELECT raw.*,{tags} AS tags_json,coalesce(facts.na,0) AS na,coalesce(facts.conflict,0) AS conflict,
           {groups} AS groups_json
         FROM {files} LEFT JOIN facts ON facts.id=raw.file_id
         WHERE {type_filter}{leading} AND {scope} AND {complete} AND {search}
         {file_denial}
-      )"))
+      ){filter}"))
 }
 
 /// Base CTEs for grouped readers. Each matching file appears exactly once.

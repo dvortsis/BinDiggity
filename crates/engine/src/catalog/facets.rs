@@ -49,6 +49,8 @@ pub struct FacetQueryRequest {
     pub content_type: Option<ContentType>,
     pub member_selector: Option<MemberExpr>,
     pub search_phrase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_crosspost_groups: Option<u32>,
     pub hide_known_incomplete: bool,
     pub evaluated_at_utc_secs: i64,
     pub timezone_offset_secs: i32,
@@ -203,6 +205,7 @@ impl FacetQueryRequest {
             selector: self.member_selector.clone(),
             hide_known_incomplete: self.hide_known_incomplete,
             search_phrase: self.search_phrase.clone(),
+            max_crosspost_groups: self.max_crosspost_groups,
             rules: rules.to_vec(),
             now: self.evaluated_at_utc_secs,
             offset: self.timezone_offset_secs,
@@ -436,6 +439,7 @@ impl SqliteCatalog {
         let reader = self.checkout_reader()?;
         let tx = reader.unchecked_transaction().map_err(persistence)?;
         let meta = publication(&tx).map_err(persistence)?;
+        crate::query::validate_crosspost_limit(req.max_crosspost_groups)?;
         check_path(&req.within)?;
         let sizer = Sizer::patient(&tx, &self.posted_sizes)?;
         let index = Some(&*self.file_index);
@@ -456,6 +460,7 @@ impl SqliteCatalog {
         req: &FacetQueryRequest,
         wait: Duration,
     ) -> Result<FacetQueryResponse, ContractError> {
+        crate::query::validate_crosspost_limit(req.max_crosspost_groups)?;
         check_path(&req.within)?;
         let (meta, rules) = self.with_reader(|db| {
             let tx = db.unchecked_transaction().map_err(persistence)?;

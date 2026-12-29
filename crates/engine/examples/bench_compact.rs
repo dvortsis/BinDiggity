@@ -39,6 +39,7 @@ fn load_page(catalog: &SqliteCatalog, group: i64) -> Result<usize> {
     let request = FileBrowseRequest {
         ast: &ast,
         search_phrase: None,
+        max_crosspost_groups: None,
         branch: None,
         cursor: None,
     };

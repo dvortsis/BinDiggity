@@ -129,6 +129,7 @@ fn first_page(catalog: &SqliteCatalog) -> Result<usize, ContractError> {
     let request = FileBrowseRequest {
         ast: &everything(),
         search_phrase: None,
+        max_crosspost_groups: None,
         branch: None,
         cursor: None,
     };

@@ -1375,7 +1375,7 @@ async fn nzb_reconciliation_and_archive_headers() {
             id,
             DestinationRoot::Downloads,
             "archive.zip",
-            zip(&[("clear", 0, b"a"), ("secret", 1, b"b")]).as_slice(),
+            zip(&[("clear", 0, b"a"), ("secret.EXE", 1, b"b")]).as_slice(),
         )
         .unwrap();
     copies
@@ -1402,11 +1402,24 @@ async fn nzb_reconciliation_and_archive_headers() {
             .api("GET", &format!("archives/{file}/entries"), None, 200)
             .await;
         assert_eq!(stored, inspected);
+        assert_eq!(stored["has_dangerous_entries"], file == 1);
         if file == 1 {
+            assert_eq!(stored["dangerous_entries"], json!(["secret.EXE"]));
             assert!(!stored["entries"][0]["encrypted"].as_bool().unwrap());
             assert_eq!(stored["entries"][1]["encrypted"], true);
         }
     }
+    c.api(
+        "PUT",
+        "settings/usenet-qol",
+        Some(json!({"archive_trap_warnings":{"enabled":false}})),
+        200,
+    )
+    .await;
+    let off = c.api("GET", "archives/1/entries", None, 200).await;
+    assert_eq!(off["has_dangerous_entries"], false);
+    assert_eq!(off["dangerous_entries"], json!([]));
+    assert_eq!(off["entries"].as_array().unwrap().len(), 2);
     assert!(!f.root.path().join("downloads/clear").exists());
     c.api(
         "POST",
@@ -1417,6 +1430,47 @@ async fn nzb_reconciliation_and_archive_headers() {
     .await;
     c.api("POST", "nzb/export", Some(json!({"file_ids":["1"]})), 403)
         .await;
+}
+
+#[tokio::test]
+async fn set_members_report_gaps_only_for_visible_volumes_when_enabled() {
+    use bindiggity_contracts::{ContentType, MembershipId, SetId};
+    let f = fixture().await;
+    let c = &f.client;
+    let mut xml = String::from("<nzb>");
+    for part in [1, 3] {
+        xml.push_str(&format!(r#"<file subject="Post - &quot;Trip.part0{part}.rar&quot; yEnc (1/1)" poster="poster@test"><groups><group>alt.binaries.photos</group></groups><segments><segment number="1" bytes="35">vol{part}@test</segment></segments></file>"#));
+    }
+    xml.push_str("</nzb>");
+    c.api("POST", "nzb/import", Some(json!({"xml":xml})), 200)
+        .await;
+    f.state
+        .catalog
+        .upsert_set_with_members(
+            SetId(77),
+            "Trip",
+            ContentType::Archives,
+            &[
+                (MembershipId(101), FileId(1), 0),
+                (MembershipId(102), FileId(2), 1),
+            ],
+        )
+        .unwrap();
+    let path = "sets/77/members?content_type=archives";
+    let all = c.api("GET", path, None, 200).await;
+    assert_eq!(all["volume_gaps"]["gaps"][0]["missing_parts"], json!([2]));
+    let one = c.api("GET", &format!("{path}&limit=1"), None, 200).await;
+    assert_eq!(one.get("volume_gaps"), Some(&Value::Null));
+    c.api(
+        "PUT",
+        "settings/usenet-qol",
+        Some(json!({"volume_gap_detection":{"enabled":false}})),
+        200,
+    )
+    .await;
+    let disabled = c.api("GET", path, None, 200).await;
+    assert_eq!(disabled.get("volume_gaps"), Some(&Value::Null));
+    assert_eq!(disabled["members"], all["members"]);
 }
 
 #[tokio::test]
@@ -1697,6 +1751,26 @@ async fn contextual_facets_thread_pages_and_bulk_category_actions() {
     let mut facets = base.clone();
     facets["dimensions"] = json!(["content_type", "extension", "group_name"]);
     facets["content_type"] = json!("photos");
+    for limit in [0, 1, 51] {
+        let mut bad = facets.clone();
+        bad["max_crosspost_groups"] = json!(limit);
+        c.api("POST", "query/facets", Some(bad), 400).await;
+        c.api(
+            "POST",
+            "query",
+            Some(json!({"ast":ast(),"max_crosspost_groups":limit})),
+            400,
+        )
+        .await;
+        c.api(
+            "POST",
+            "query/grouped",
+            Some(json!({"query":ast(),"max_crosspost_groups":limit,
+            "evaluated_at_utc_secs":1797163200,"timezone_offset_secs":3600})),
+            400,
+        )
+        .await;
+    }
     let grouped = c.api("POST", "query/facets", Some(facets), 200).await;
     assert_eq!(grouped["total_matching"], 3);
     let types = grouped["facets"][0]["buckets"].as_array().unwrap();
@@ -1712,6 +1786,9 @@ async fn contextual_facets_thread_pages_and_bulk_category_actions() {
     thread["path"] = json!([]);
     thread["leaf_sort_keys"] = json!([]);
     thread["page_size"] = json!(1);
+    let mut bad = thread.clone();
+    bad["max_crosspost_groups"] = json!(1);
+    c.api("POST", "query/thread-nodes", Some(bad), 400).await;
     let page = c
         .api("POST", "query/thread-nodes", Some(thread.clone()), 200)
         .await;

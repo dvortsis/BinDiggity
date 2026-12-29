@@ -47,6 +47,8 @@ thread_local! {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GroupedOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_crosspost_groups: Option<u32>,
     /// Empty for a plain list of the files under `within`.
     #[serde(default)]
     pub levels: Vec<ThreadLevelSpec>,
@@ -850,6 +852,7 @@ impl ListCursor {
 }
 
 fn check(options: &GroupedOptions) -> Result<(), ContractError> {
+    crate::query::validate_crosspost_limit(options.max_crosspost_groups)?;
     let repeated = matches!(&options.levels[..], [a, b] if a.key == b.key);
     if options.levels.len() > MAX_LEVELS || repeated {
         return Err(ContractError::InvalidQuery(format!(
@@ -1140,6 +1143,7 @@ impl SqliteCatalog {
 
 /// Limits a list to the groups that the user chose.
 fn limit(spec: &mut PopulationSpec, options: &GroupedOptions) {
+    spec.max_crosspost_groups = options.max_crosspost_groups.or(spec.max_crosspost_groups);
     spec.mode = PopulationMode::GroupedBrowse;
     spec.offset = options.timezone_offset_secs;
     let keys = options.levels.iter().map(|l| l.key);

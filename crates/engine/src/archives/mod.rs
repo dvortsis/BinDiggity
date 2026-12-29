@@ -11,6 +11,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+const MAX_DANGEROUS_REPORTED: usize = 50;
 const MAX_MEMBER_PATH_BYTES: usize = 4096;
 const MAX_RAR5_HEADER_BYTES: u64 = 2 * 1024 * 1024;
 const SEVEN_Z_SIGNATURE: &[u8] = b"7z\xBC\xAF\x27\x1C";
@@ -44,6 +45,43 @@ pub struct ArchiveInspection {
     /// True when any member is encrypted or the archive encrypts its own headers.
     pub encrypted: bool,
     pub entries: Vec<InspectedArchiveEntry>,
+}
+
+/// Return original paths so identical basenames in different folders remain distinct.
+pub fn dangerous_entries(
+    entries: &[ArchiveEntryRow],
+    dangerous_extensions: &[String],
+) -> Vec<String> {
+    use std::collections::HashSet;
+    if dangerous_extensions.is_empty() {
+        return Vec::new();
+    }
+    let extensions: HashSet<_> = dangerous_extensions
+        .iter()
+        .map(|ext| ext.trim().trim_start_matches('.').to_ascii_lowercase())
+        .collect();
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for entry in entries {
+        let path = entry.member_path.as_str();
+        let basename = path
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default();
+        if let Some((stem, ext)) = basename.rsplit_once('.')
+            && !stem.is_empty()
+            && !ext.is_empty()
+            && extensions.contains(&ext.to_ascii_lowercase())
+            && seen.insert(path)
+        {
+            result.push(path.to_owned());
+            if result.len() == MAX_DANGEROUS_REPORTED {
+                break;
+            }
+        }
+    }
+    result
 }
 
 fn unsupported() -> ContractError {
@@ -637,6 +675,41 @@ pub fn list_archive_entries(
 mod tests {
     use super::*;
     use crate::catalog::test_support::{count, unique_temp_dir};
+
+    #[test]
+    fn dangerous_paths_preserve_order_and_stop_at_fifty() {
+        let row = |path: &str| ArchiveEntryRow {
+            entry_id: 1,
+            file_id: FileId(1),
+            format: "zip".into(),
+            member_path: path.into(),
+            uncompressed_bytes: None,
+            compressed_bytes: None,
+            encrypted: false,
+            observed_at_utc: 0,
+        };
+        let entries = [
+            "dir/a.ExE",
+            r"folder\test.BAT",
+            ".exe",
+            "dir.exe/a",
+            r"a\.hide.exe/",
+            "dir/a.ExE",
+            "safe.txt",
+            "x.",
+        ]
+        .map(row);
+        assert!(dangerous_entries(&entries, &[]).is_empty());
+        let exts = [".EXE".into(), "bat".into()];
+        assert_eq!(
+            dangerous_entries(&entries, &exts),
+            ["dir/a.ExE", r"folder\test.BAT", r"a\.hide.exe/"]
+        );
+        let many: Vec<_> = (0..60).map(|n| row(&format!("{n}.exe"))).collect();
+        let reported = dangerous_entries(&many, &exts);
+        assert_eq!(reported.len(), 50);
+        assert_eq!(reported[49], "49.exe");
+    }
 
     fn zip(members: &[(&str, u16, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();

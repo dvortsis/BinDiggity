@@ -25,7 +25,7 @@ use bindiggity_engine::catalog::{
     grouped_list::GroupedOptions,
     threaded::{ThreadDownload, ThreadNodesRequest},
 };
-use bindiggity_engine::grouping::{subject_pattern, subject_title};
+use bindiggity_engine::grouping::{self, subject_pattern, subject_title};
 use bindiggity_engine::jobs::coordinator::{Coordinator, EffectiveLimits, ResourceProfile};
 use bindiggity_engine::jobs::{JobKind, JobStore};
 use bindiggity_engine::media::{DEFAULT_THUMBNAIL_RAM_BYTES, MediaCoordinator, ThumbnailDecoder};
@@ -889,26 +889,49 @@ fn format_cursor(meta: &QueryPublicationMeta, raw_next: Option<String>) -> Optio
 enum QueryPayload {
     WithInputs {
         ast: QueryAst,
+        #[serde(default)]
+        max_crosspost_groups: Option<u32>,
         search_phrase: Option<String>,
         branch: Option<MemberExpr>,
         cursor: Option<String>,
         #[serde(default)]
         opens: Option<bool>,
     },
-    Plain(QueryAst),
+    Plain {
+        #[serde(default)]
+        max_crosspost_groups: Option<u32>,
+        #[serde(flatten)]
+        ast: QueryAst,
+    },
 }
 
 impl QueryPayload {
-    fn into_parts(self) -> (QueryAst, Option<String>, Option<MemberExpr>, Option<String>) {
+    fn request(&self) -> FileBrowseRequest<'_> {
         match self {
             Self::WithInputs {
                 ast,
                 search_phrase,
+                max_crosspost_groups,
                 branch,
                 cursor,
                 ..
-            } => (ast, search_phrase, branch, cursor),
-            Self::Plain(ast) => (ast, None, None, None),
+            } => FileBrowseRequest {
+                ast,
+                search_phrase: search_phrase.as_deref(),
+                max_crosspost_groups: *max_crosspost_groups,
+                branch: branch.as_ref(),
+                cursor: cursor.as_deref(),
+            },
+            Self::Plain {
+                ast,
+                max_crosspost_groups,
+            } => FileBrowseRequest {
+                ast,
+                max_crosspost_groups: *max_crosspost_groups,
+                search_phrase: None,
+                branch: None,
+                cursor: None,
+            },
         }
     }
 
@@ -916,7 +939,7 @@ impl QueryPayload {
     fn opens(&self) -> Option<bool> {
         match self {
             Self::WithInputs { opens, .. } => *opens,
-            Self::Plain(_) => None,
+            Self::Plain { .. } => None,
         }
     }
 }
@@ -962,18 +985,15 @@ async fn query_summary(
 ) -> ApiResult {
     off_the_runtime(move || {
         let opens = payload.opens();
-        let (ast, search_phrase, branch, _) = payload.into_parts();
         let request = FileBrowseRequest {
-            ast: &ast,
-            search_phrase: search_phrase.as_deref(),
-            branch: branch.as_ref(),
             cursor: None,
+            ..payload.request()
         };
         let wait = AggregateWait {
             small: SUMMARY_WAIT,
             large: SUMMARY_WAIT,
         };
-        let (meta, summary) = if SqliteCatalog::browses_sets_by_position(&ast) {
+        let (meta, summary) = if SqliteCatalog::browses_sets_by_position(request.ast) {
             // These are the counts of the list that `query_handler` gives.
             let listing = opens.map(|opens| list_jobs_api::sets(&request, opens));
             let body = list_jobs_api::with_job(listing, || {
@@ -983,7 +1003,7 @@ async fn query_summary(
                 Ok(body)
             });
             return Ok(json_ok(body?));
-        } else if SqliteCatalog::browses_by_position(&ast) {
+        } else if SqliteCatalog::browses_by_position(request.ast) {
             s.catalog.browse_summary(request, wait)?
         } else {
             return Err(invalid("this query always returns its counts with the page").into());
@@ -1006,16 +1026,13 @@ async fn query_matches(
     State(s): State<Arc<AppState>>,
     Json(MatchRequest { query, file_ids }): Json<MatchRequest>,
 ) -> ApiResult {
-    let (ast, search_phrase, branch, _) = query.into_parts();
-    if !SqliteCatalog::browses_by_position(&ast) {
+    let request = FileBrowseRequest {
+        cursor: None,
+        ..query.request()
+    };
+    if !SqliteCatalog::browses_by_position(request.ast) {
         return Err(invalid("only a file query can be matched against files").into());
     }
-    let request = FileBrowseRequest {
-        ast: &ast,
-        search_phrase: search_phrase.as_deref(),
-        branch: branch.as_ref(),
-        cursor: None,
-    };
     let (meta, file_ids) = s.catalog.matching_files(request, &file_ids)?;
     Ok(json_ok(json!({ "meta": meta, "file_ids": file_ids })))
 }
@@ -1056,25 +1073,12 @@ async fn query_handler(
         return auth_error_response(err);
     }
     let opens = payload.opens();
-    let (ast, search_phrase, branch, cursor) = payload.into_parts();
-    if SqliteCatalog::browses_by_position(&ast) {
-        return browse_page(
-            &state,
-            FileBrowseRequest {
-                ast: &ast,
-                search_phrase: search_phrase.as_deref(),
-                branch: branch.as_ref(),
-                cursor: cursor.as_deref(),
-            },
-        );
+    let request = payload.request();
+    let ast = request.ast;
+    if SqliteCatalog::browses_by_position(ast) {
+        return browse_page(&state, request);
     }
-    if SqliteCatalog::browses_sets_by_position(&ast) {
-        let request = FileBrowseRequest {
-            ast: &ast,
-            search_phrase: search_phrase.as_deref(),
-            branch: branch.as_ref(),
-            cursor: cursor.as_deref(),
-        };
+    if SqliteCatalog::browses_sets_by_position(ast) {
         let listing = opens.map(|opens| list_jobs_api::sets(&request, opens));
         let body = list_jobs_api::with_job(listing, || {
             let page = state
@@ -1088,7 +1092,7 @@ async fn query_handler(
         });
         return body.map_or_else(contract_err_response, json_ok);
     }
-    let (offset, expected_snapshot) = match parse_cursor(cursor.as_deref()) {
+    let (offset, expected_snapshot) = match parse_cursor(request.cursor) {
         Ok(parsed) => parsed,
         Err(resp) => return resp,
     };
@@ -1106,12 +1110,13 @@ async fn query_handler(
     let expected_snapshot = Some(snapshot);
     let inputs = QueryInputs {
         inline_predicate_rules: Some(rules),
-        search_phrase: search_phrase.as_deref(),
-        branch: branch.as_ref(),
+        search_phrase: request.search_phrase,
+        max_crosspost_groups: request.max_crosspost_groups,
+        branch: request.branch,
         unbounded: true,
         ..Default::default()
     };
-    let compiled = match bindiggity_engine::query::compile_browse(&ast, &inputs) {
+    let compiled = match bindiggity_engine::query::compile_browse(ast, &inputs) {
         Ok(c) => c,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, "invalid_query", err.to_string()),
     };
@@ -2552,6 +2557,15 @@ async fn set_members_handler(
         });
     match page {
         Ok((rows, posted)) => {
+            let volume_gaps = if state.qol.read().unwrap().volume_gap_detection.enabled {
+                let names: Vec<_> = rows
+                    .iter()
+                    .filter_map(|(_, f)| f.display_filename.as_deref())
+                    .collect();
+                grouping::detect_volume_gaps(&names)
+            } else {
+                None
+            };
             let members: Vec<Value> = rows
                 .into_iter()
                 .map(|(m, f)| {
@@ -2573,7 +2587,7 @@ async fn set_members_handler(
                     })
                 })
                 .collect();
-            json_ok(json!({ "set_id": set_id, "members": members }))
+            json_ok(json!({ "set_id": set_id, "members": members, "volume_gaps": volume_gaps }))
         }
         Err(err) => contract_err_response(err),
     }
@@ -3055,13 +3069,7 @@ async fn query_grouped(
     Json(req): Json<GroupedRequest>,
 ) -> ApiResult {
     let opens = req.query.opens();
-    let (ast, search_phrase, branch, cursor) = req.query.into_parts();
-    let request = FileBrowseRequest {
-        ast: &ast,
-        search_phrase: search_phrase.as_deref(),
-        branch: branch.as_ref(),
-        cursor: cursor.as_deref(),
-    };
+    let request = req.query.request();
     let listing = opens.map(|opens| list_jobs_api::grouped(&request, &req.options, opens));
     Ok(json_ok(list_jobs_api::with_job(listing, || {
         let page = s.catalog.browse_grouped(request, &req.options)?;
@@ -3086,12 +3094,9 @@ async fn query_grouped_files(
     State(s): State<Arc<AppState>>,
     Json(req): Json<GroupedRequest>,
 ) -> ApiResult {
-    let (ast, search_phrase, branch, _) = req.query.into_parts();
     let request = FileBrowseRequest {
-        ast: &ast,
-        search_phrase: search_phrase.as_deref(),
-        branch: branch.as_ref(),
         cursor: None,
+        ..req.query.request()
     };
     let ids = s.catalog.grouped_files(request, &req.options, &req.group)?;
     Ok(json_ok(json!({
@@ -3476,9 +3481,8 @@ async fn discard_partial(State(s): State<Arc<AppState>>, Path(id): Path<String>)
 async fn archive_entries(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
     let id = file_id(&id)?;
     require_retrieval(&s, id)?;
-    Ok(json_ok(
-        json!({"file_id":id,"entries":archives::list_archive_entries(&s.catalog,id)?}),
-    ))
+    let entries = archives::list_archive_entries(&s.catalog, id)?;
+    Ok(archive_response(&s, id, &entries))
 }
 
 async fn inspect_archive(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
@@ -3505,7 +3509,20 @@ async fn inspect_archive(State(s): State<Arc<AppState>>, Path(id): Path<String>)
     let inspection = archives::inspect_archive_bytes(&bytes[..bytes.len().min(MAX_HEADER)])?;
     require_retrieval(&s, id)?;
     let entries = archives::record_archive_entries(&s.catalog, id, &inspection)?;
-    Ok(json_ok(json!({"file_id":id,"entries":entries})))
+    Ok(archive_response(&s, id, &entries))
+}
+
+fn archive_response(s: &AppState, id: FileId, entries: &[archives::ArchiveEntryRow]) -> Response {
+    let dangerous = {
+        let cfg = &s.qol.read().unwrap().archive_trap_warnings;
+        if cfg.enabled {
+            archives::dangerous_entries(entries, &cfg.dangerous_extensions)
+        } else {
+            Vec::new()
+        }
+    };
+    json_ok(json!({"file_id":id, "entries":entries,
+        "has_dangerous_entries": !dangerous.is_empty(), "dangerous_entries": dangerous}))
 }
 
 pub(crate) async fn read_prefix(

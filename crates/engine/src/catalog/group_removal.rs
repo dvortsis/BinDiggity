@@ -946,6 +946,7 @@ fn stage_category(
         selector,
         hide_known_incomplete: false,
         search_phrase: req.search_phrase.clone(),
+        max_crosspost_groups: None,
         rules: Vec::new(),
         now: req.evaluated_at_utc_secs,
         offset: req.timezone_offset_secs,

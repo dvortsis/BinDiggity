@@ -1,4 +1,4 @@
-//! Persisted preferences and the three process-wide controls read by background workers.
+//! Persisted preferences and the process-wide controls read by background workers.
 
 use crate::catalog::SqliteCatalog;
 use bindiggity_contracts::ContractError;
@@ -12,6 +12,7 @@ const MIB: u64 = 1024 * 1024;
 const DEFAULT_CRAWL: u64 = 5120 * MIB;
 static DOWNLOAD: AtomicU64 = AtomicU64::new(crate::retrieval::FREE_RESERVE);
 static CRAWL: AtomicU64 = AtomicU64::new(DEFAULT_CRAWL);
+static PAR2_DEOBFUSCATION: AtomicBool = AtomicBool::new(true);
 static BACKGROUND: AtomicBool = AtomicBool::new(true);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -284,6 +285,7 @@ pub fn apply_runtime(s: &UsenetQolSettings) {
     };
     DOWNLOAD.store(download, Ordering::Relaxed);
     CRAWL.store(crawl, Ordering::Relaxed);
+    PAR2_DEOBFUSCATION.store(s.par2_deobfuscation.enabled, Ordering::Relaxed);
     BACKGROUND.store(d.background_io_priority_enabled, Ordering::Relaxed);
 }
 pub fn download_free_reserve_bytes() -> u64 {
@@ -291,6 +293,9 @@ pub fn download_free_reserve_bytes() -> u64 {
 }
 pub fn crawl_free_reserve_bytes() -> u64 {
     CRAWL.load(Ordering::Relaxed)
+}
+pub fn par2_deobfuscation_enabled() -> bool {
+    PAR2_DEOBFUSCATION.load(Ordering::Relaxed)
 }
 pub fn background_io_priority_enabled() -> bool {
     BACKGROUND.load(Ordering::Relaxed)
