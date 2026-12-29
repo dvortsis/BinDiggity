@@ -376,6 +376,8 @@ pub(super) struct FileIndex {
     pub first_decodes: AtomicU64,
     pub blocks_skipped_zone_map: AtomicU64,
     pub blocks_skipped_dict: AtomicU64,
+    /// Contained scratch storage for exact high-cardinality spill (L4).
+    pub scratch: std::sync::OnceLock<Arc<super::resources::ScratchSpace>>,
 }
 
 impl FileIndex {

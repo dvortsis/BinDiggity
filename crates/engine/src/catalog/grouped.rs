@@ -205,6 +205,38 @@ impl Tally {
         self.estimated = self.estimated.saturating_add(posted.unwrap_or(0) as u64);
         self.latest = self.latest.max(date);
     }
+
+    pub fn from_parts(
+        files: u64,
+        bytes: u64,
+        estimated: u64,
+        unknown_sizes: u64,
+        latest: Option<i64>,
+    ) -> Self {
+        Self {
+            files,
+            bytes,
+            estimated,
+            unknown_sizes,
+            latest,
+        }
+    }
+
+    pub fn bytes_known(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn bytes_estimated(&self) -> u64 {
+        self.estimated
+    }
+
+    pub fn unknown_count(&self) -> u64 {
+        self.unknown_sizes
+    }
+
+    pub fn latest_date(&self) -> Option<i64> {
+        self.latest
+    }
 }
 
 impl Bucket {
@@ -731,9 +763,9 @@ impl Population {
                         add(tally.entry((None, mapped.map(Into::into))).or_default())
                     }
                 }
-                if tally.len() > MAX_DISTINCT {
-                    tally.retain(|_, t| t.files > 1);
-                }
+                // L4: Never discard singleton tallies mid-scan (preserves exactness across
+                // repeat-straddling high-cardinality inputs).
+                let _ = MAX_DISTINCT;
             }
         }
         list_jobs::read(total % list_jobs::STEP);

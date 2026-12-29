@@ -11,7 +11,8 @@ use super::{
 };
 use crate::catalog::{
     browse::{IdPage, PopulationSpec, Position, SMALL, ScopeSize, common},
-    grouped::{Bucket, Grouping, MAX_DISTINCT, NamedNewsgroups, Newsgroups, Tally, calendar_key},
+    exact_tally::{DEFAULT_TALLY_MEMORY_BYTES, ExactEntry, ExactTally, TallyKey},
+    grouped::{Bucket, Grouping, NamedNewsgroups, Newsgroups, Tally, calendar_key},
     list_jobs,
     posted_size::Sizer,
     repository::persistence,
@@ -1312,10 +1313,10 @@ impl IndexedList<'_> {
                     };
                     let (bytes, posted) = sizes[row];
                     for &group in groups {
-                        found.tallies[group as usize].add(bytes, posted, date(row));
+                        found.add_at(group, bytes, posted, date(row));
                     }
                 }
-                found.shorten();
+                found.maybe_spill(self.index.scratch.get().cloned())?;
             }
             Ok(())
         })?;
@@ -1550,6 +1551,8 @@ fn slice_of(files: &[i64], block: i64) -> &[i64] {
 }
 
 /// The groups of a level while the files are counted.
+/// Uses fast in-memory maps below the byte budget and spills exact sorted runs
+/// to contained scratch storage via [`ExactTally`] above it (never drops singletons).
 #[derive(Default)]
 struct Groups {
     texts: HashMap<Arc<str>, u32>,
@@ -1558,13 +1561,20 @@ struct Groups {
     nobody: Option<u32>,
     names: Vec<(Option<Arc<str>>, Option<i64>)>,
     tallies: Vec<Tally>,
+    approx_bytes: usize,
+    spilled: Option<ExactTally>,
 }
 
 impl Groups {
     fn new_group(&mut self, name: Option<Arc<str>>, set: Option<i64>) -> u32 {
+        self.approx_bytes += size_of::<Tally>() + name.as_ref().map_or(0, |n| n.len()) + 64;
         self.names.push((name, set));
         self.tallies.push(Tally::default());
         self.tallies.len() as u32 - 1
+    }
+
+    fn add_at(&mut self, group: u32, bytes: Option<i64>, posted: Option<i64>, date: Option<i64>) {
+        self.tallies[group as usize].add(bytes, posted, date);
     }
 
     fn place(&mut self, text: Option<&str>) -> u32 {
@@ -1592,30 +1602,93 @@ impl Groups {
         place
     }
 
-    /// Drops the values that only one file has when there are too many.
-    fn shorten(&mut self) {
-        if self.tallies.len() <= MAX_DISTINCT {
-            return;
+    /// Flushes in-memory tallies to [`ExactTally`] sorted runs when the memory budget
+    /// is exceeded. Preserves every singleton key exactly across spill boundaries.
+    fn maybe_spill(
+        &mut self,
+        scratch: Option<Arc<crate::catalog::resources::ScratchSpace>>,
+    ) -> Result<(), ContractError> {
+        let limit = DEFAULT_TALLY_MEMORY_BYTES;
+        if self.approx_bytes < limit && self.spilled.is_none() {
+            return Ok(());
         }
-        let old = std::mem::take(self);
-        for ((name, set), tally) in old.names.into_iter().zip(old.tallies) {
-            if tally.files > 1 {
-                let place = match (&name, set) {
-                    (_, Some(set)) => self.place_of_set(set),
-                    (name, None) => self.place(name.as_deref()),
-                };
-                self.tallies[place as usize] = tally;
-            }
+        if scratch.is_none() && self.spilled.is_none() {
+            return Ok(());
         }
+        let exact = self
+            .spilled
+            .get_or_insert_with(|| ExactTally::new(limit, scratch));
+        let old_names = std::mem::take(&mut self.names);
+        let old_tallies = std::mem::take(&mut self.tallies);
+        self.texts.clear();
+        self.sets.clear();
+        self.nobody = None;
+        self.approx_bytes = 0;
+        for ((name, set), tally) in old_names.into_iter().zip(old_tallies) {
+            let key = match (set, name) {
+                (Some(id), _) => TallyKey::Set(id),
+                (None, Some(text)) => TallyKey::Text(text.to_string()),
+                (None, None) => TallyKey::Null,
+            };
+            exact.merge_entry(
+                key,
+                ExactEntry {
+                    files: tally.files,
+                    bytes: tally.bytes_known(),
+                    estimated: tally.bytes_estimated(),
+                    unknown_sizes: tally.unknown_count(),
+                    latest: tally.latest_date(),
+                    label: None,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     fn buckets(
-        self,
+        mut self,
         db: &Connection,
         key: Grouping,
         clock: (i64, i32),
     ) -> Result<Vec<Bucket>, ContractError> {
         drop(self.texts);
+        if let Some(exact) = self.spilled.take() {
+            let mut entries: Vec<(Option<String>, Option<i64>, Tally)> = Vec::new();
+            let mut sets: Vec<i64> = Vec::new();
+            exact.finish_each(|tk, entry| {
+                let tally = Tally::from_parts(
+                    entry.files,
+                    entry.bytes,
+                    entry.estimated,
+                    entry.unknown_sizes,
+                    entry.latest,
+                );
+                match tk {
+                    TallyKey::Null => entries.push((None, None, tally)),
+                    TallyKey::Set(id) => {
+                        sets.push(id);
+                        entries.push((None, Some(id), tally));
+                    }
+                    TallyKey::Text(s) => entries.push((Some(s), None, tally)),
+                }
+                Ok(())
+            })?;
+            let set_titles = if sets.is_empty() {
+                HashMap::new()
+            } else {
+                titles(db, Some(&sets))?
+            };
+            return Ok(entries
+                .into_iter()
+                .map(|(name, set, tally)| {
+                    let value = match set {
+                        Some(id) => set_titles.get(&id).cloned(),
+                        None => name,
+                    };
+                    Bucket::new(key, value, set, tally, clock)
+                })
+                .collect());
+        }
         let sets: Vec<i64> = self.sets.into_keys().collect();
         let titles = if sets.is_empty() {
             HashMap::new()

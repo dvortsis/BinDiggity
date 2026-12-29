@@ -304,6 +304,23 @@ impl ExactTally {
         !self.runs.is_empty()
     }
 
+    /// Merges a pre-aggregated [`ExactEntry`] into this accumulator, spilling when over budget.
+    pub fn merge_entry(&mut self, key: TallyKey, entry: ExactEntry) -> Result<(), ContractError> {
+        if let Some(existing) = self.map.get_mut(&key) {
+            existing.merge(&entry);
+        } else {
+            self.mem_bytes += entry.approx_bytes(match &key {
+                TallyKey::Text(s) => s.as_str(),
+                _ => "",
+            });
+            self.map.insert(key, entry);
+        }
+        if self.mem_bytes >= self.mem_limit && self.scratch.is_some() {
+            self.flush_run()?;
+        }
+        Ok(())
+    }
+
     /// Sorts the in-memory accumulator and flushes it to a contained scratch run file.
     pub fn flush_run(&mut self) -> Result<(), ContractError> {
         if self.map.is_empty() {

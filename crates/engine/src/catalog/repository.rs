@@ -882,6 +882,9 @@ impl SqliteCatalog {
         let checkpoints = Checkpoints::new(catalog_dir.to_owned(), config.clone());
         let (handle, thread_revisions) = Self::open_writer(catalog_dir, &config, &checkpoints)?;
         let switch = super::list_jobs::read_switch(&handle.conn)?;
+        let scratch = Arc::new(super::resources::ScratchSpace::new(catalog_dir));
+        let file_index: Arc<super::file_index::FileIndex> = Default::default();
+        let _ = file_index.scratch.set(Arc::clone(&scratch));
         let catalog = Self {
             checkpoints,
             runtime: handle.runtime.clone(),
@@ -910,12 +913,12 @@ impl SqliteCatalog {
             writing: AtomicU8::new(WRITABLE),
             aggregates: super::aggregate::Aggregates::new(catalog_dir.to_owned(), config.clone()),
             posted_sizes: Default::default(),
-            file_index: Default::default(),
+            file_index,
             post_counts_asked: Default::default(),
             directory: Default::default(),
             opt_flags: Arc::default(),
             memory_budget: Arc::default(),
-            scratch: Arc::new(super::resources::ScratchSpace::new(catalog_dir)),
+            scratch,
             telemetry: Arc::default(),
             config,
         };
