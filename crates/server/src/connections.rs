@@ -8,6 +8,7 @@ use axum::response::Response;
 use bindiggity_contracts::{ContractError, JobId, ProviderEndpointId};
 use bindiggity_engine::jobs::coordinator::Coordinator;
 use bindiggity_engine::jobs::schedule::{OpenScan, ScheduleStore};
+use bindiggity_engine::qol::PropagationDelaySettings;
 use serde::Serialize;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -40,6 +41,9 @@ pub(crate) struct NetworkWaits {
     /// Failures in a row and the end of the pause, for the crawls of each provider. Downloads
     /// use every provider and count as `None`.
     pauses: HashMap<Option<ProviderEndpointId>, (u32, Instant)>,
+    propagation: PropagationDelaySettings,
+    // Expired entries retain the retry count until completion or cancellation.
+    propagation_waits: HashMap<JobId, (i64, u32)>,
     /// Jobs that need one of these providers, which could not be reached.
     parked: HashMap<JobId, Vec<ProviderEndpointId>>,
     /// Failures in a row and the end of the pause, for jobs that fail for another reason.
@@ -92,14 +96,61 @@ impl NetworkWaits {
         *until = Instant::now() + pause.min(LONGEST_JOB_PAUSE);
     }
 
+    fn propagation_deadline(
+        &self,
+        job: JobId,
+        post: i64,
+        now: i64,
+        absent: bool,
+    ) -> Option<(i64, u32)> {
+        let p = &self.propagation;
+        if !p.enabled || post > now.saturating_add(300) {
+            return None;
+        }
+        let retries = self.propagation_waits.get(&job).map_or(0, |v| v.1);
+        if absent {
+            return (retries < 3
+                && now.saturating_sub(post) <= i64::from(p.retry_window_minutes) * 60)
+                .then(|| {
+                    (
+                        now.saturating_add(i64::from(p.retry_delay_minutes) * 60),
+                        retries + 1,
+                    )
+                });
+        }
+        let ready = post.saturating_add(i64::from(p.min_post_age_minutes) * 60);
+        (p.min_post_age_minutes > 0 && ready > now).then_some((ready, retries))
+    }
+
+    pub fn propagation_wait_until_utc(&self, job: JobId) -> Option<i64> {
+        self.propagation_waits
+            .get(&job)
+            .map(|v| v.0)
+            .filter(|&t| t > crate::automation::now())
+    }
+
+    pub fn propagation_jobs(&self) -> impl Iterator<Item = (JobId, i64)> + '_ {
+        let now = if self.propagation_waits.is_empty() {
+            0
+        } else {
+            crate::automation::now()
+        };
+        self.propagation_waits
+            .iter()
+            .filter_map(move |(&id, &(until, _))| (until > now).then_some((id, until)))
+    }
+
     pub fn forget(&mut self, job: JobId) {
+        self.propagation_waits.remove(&job);
         self.put_off.remove(&job);
         self.parked.remove(&job);
     }
 
     /// Ends every pause.
     pub fn clear(&mut self) {
-        *self = Self::default();
+        self.pauses.clear();
+        self.parked.clear();
+        self.put_off.clear();
     }
 
     /// Time until the first pause ends.
@@ -107,7 +158,20 @@ impl NetworkWaits {
         let now = Instant::now();
         let put_off = self.put_off.values();
         let ends = self.pauses.values().chain(put_off).map(|p| p.1);
-        Some(ends.filter(|until| *until > now).min()? - now)
+        let network = ends
+            .filter(|until| *until > now)
+            .map(|until| until - now)
+            .min();
+        if self.propagation_waits.is_empty() {
+            return network;
+        }
+        let utc = crate::automation::now();
+        let delays = self
+            .propagation_waits
+            .values()
+            .filter(|v| v.0 > utc)
+            .map(|v| Duration::from_secs((v.0 - utc) as u64));
+        network.into_iter().chain(delays).min()
     }
 
     fn is_paused(&self, provider: Option<ProviderEndpointId>) -> bool {
@@ -117,6 +181,36 @@ impl NetworkWaits {
 }
 
 impl JobRunner {
+    pub(crate) fn set_propagation(&self, p: &PropagationDelaySettings) {
+        let mut waits = self.waits();
+        waits.propagation = p.clone();
+        waits.propagation_waits.clear();
+        self.propagation_enabled.store(p.enabled, Ordering::Release);
+    }
+
+    pub(crate) fn defer_propagation(
+        &self,
+        id: JobId,
+        post: i64,
+        absent: bool,
+    ) -> Result<bool, ContractError> {
+        let mut waits = self.waits();
+        let Some(deadline) = waits.propagation_deadline(id, post, crate::automation::now(), absent)
+        else {
+            return Ok(false);
+        };
+        if !bindiggity_engine::jobs::JobStore(&self.catalog).requeue(id, None)? {
+            return Ok(false);
+        }
+        waits.propagation_waits.insert(id, deadline);
+        drop(waits);
+        self.events.publish(
+            "job_updated",
+            json!({"job_id":id,"state":"queued","propagation_wait_until_utc":deadline.0}),
+        );
+        Ok(true)
+    }
+
     pub(crate) fn held_now(&self) -> HeldNow {
         let pools = self.media_coordinator.pools();
         let mut waits = self.waits();
@@ -143,6 +237,7 @@ impl JobRunner {
             jobs: put_off
                 .map(|(id, _)| *id)
                 .chain(waits.parked.keys().copied())
+                .chain(waits.propagation_jobs().map(|(id, _)| id))
                 .collect(),
         }
     }
@@ -333,6 +428,80 @@ pub(crate) async fn try_now(State(state): State<Arc<AppState>>) -> Result<Respon
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn propagation_deadlines_and_source_absent_budget() {
+        let mut waits = NetworkWaits::default();
+        let id = JobId(5);
+        let now = crate::automation::now();
+        assert_eq!(waits.propagation_deadline(id, now, now, false), None);
+        assert_eq!(waits.propagation_deadline(id, now, now, true), None);
+        waits.propagation.enabled = true;
+        assert_eq!(
+            waits.propagation_deadline(id, now - 1, now, false),
+            Some((now + 899, 0))
+        );
+        assert_eq!(waits.propagation_deadline(id, now - 900, now, false), None);
+        assert_eq!(waits.propagation_deadline(id, now + 301, now, false), None);
+        assert_eq!(waits.propagation_deadline(id, now + 301, now, true), None);
+        assert_eq!(waits.propagation_deadline(id, now - 3601, now, true), None);
+        for retry in 1..=3 {
+            let wait = waits.propagation_deadline(id, now, now, true).unwrap();
+            assert_eq!(wait, (now + 600, retry));
+            waits.propagation_waits.insert(id, wait);
+        }
+        assert!(waits.next_end().unwrap() <= Duration::from_secs(600));
+        assert_eq!(waits.propagation_wait_until_utc(id), Some(now + 600));
+        assert_eq!(waits.propagation_deadline(id, now, now, true), None);
+        waits.forget(id);
+        assert_eq!(waits.next_end(), None);
+    }
+
+    #[test]
+    fn propagation_requeues_without_spending_attempts_and_cancellation_forgets_it() {
+        use bindiggity_engine::{
+            catalog::SqliteCatalog,
+            jobs::{JobKind, JobState, JobStore},
+            media::MediaCoordinator,
+        };
+        let dir = std::env::temp_dir().join(format!("bd-propagation-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let catalog = Arc::new(SqliteCatalog::open(&dir).unwrap());
+        catalog
+            .ensure_provider_group_epoch("primary", "news.example", 563, "alt.binaries.test")
+            .unwrap();
+        catalog
+            .ingest_batch(&bindiggity_engine::catalog::generate_synthetic_corpus(1, 1))
+            .unwrap();
+        let media = MediaCoordinator::new(catalog.clone(), 1024, 1024);
+        let runner = JobRunner::new(catalog.clone(), crate::EventBus::new(16), media);
+        let store = JobStore(&catalog);
+        let id = store
+            .enqueue(JobKind::FileDownload, r#"{"file_id":"1"}"#, None, 1)
+            .unwrap();
+        let now = crate::automation::now();
+        assert_eq!(store.claim_next().unwrap().unwrap().job_id, id);
+        assert!(!runner.defer_propagation(id, now, false).unwrap());
+        runner.set_propagation(&PropagationDelaySettings {
+            enabled: true,
+            ..Default::default()
+        });
+        assert!(runner.defer_propagation(id, now, false).unwrap());
+        let queued = store.get(id).unwrap().unwrap();
+        assert_eq!((queued.state, queued.attempts), (JobState::Queued, 0));
+        assert!(runner.held_now().jobs.contains(&id));
+        runner.set_propagation(&PropagationDelaySettings {
+            enabled: true,
+            min_post_age_minutes: 0,
+            ..Default::default()
+        });
+        assert!(!runner.held_now().jobs.contains(&id));
+        assert_eq!(store.claim_next().unwrap().unwrap().job_id, id);
+        assert!(runner.defer_propagation(id, now, true).unwrap());
+        assert_eq!(store.get(id).unwrap().unwrap().state, JobState::Queued);
+        assert!(runner.cancel_job(id).unwrap());
+        assert!(!runner.held_now().jobs.contains(&id));
+    }
 
     #[test]
     fn backoff_doubles_from_one_second_and_caps_at_a_minute() {

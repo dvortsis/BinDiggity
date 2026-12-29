@@ -292,11 +292,40 @@ fn is_lasting_failure(err: &ContractError) -> bool {
 
 #[derive(Default)]
 struct Sources {
+    routing: crate::qol::ProviderRoutingSettings,
     root: Option<Arc<PrivateRootManager>>,
     thumbnails: Option<Arc<ThumbStore>>,
     pools: Vec<Arc<Pool>>,
     decoder: Option<Arc<dyn ThumbnailDecoder>>,
     player: Option<Arc<dyn playback::PlaybackEngine>>,
+}
+
+impl Sources {
+    fn route(&mut self) {
+        let routing = &self.routing;
+        for pool in &self.pools {
+            let rule = routing.overrides.get(&pool.endpoint_id().get());
+            let priority =
+                rule.and_then(|r| r.priority)
+                    .unwrap_or(if pool.is_fill() { 10 } else { 0 });
+            pool.set_priority(priority);
+            pool.set_max_retention_days(
+                rule.filter(|_| routing.retention_skip_enabled)
+                    .and_then(|r| r.max_retention_days),
+            );
+        }
+        self.pools.sort_by_key(|p| {
+            (
+                if routing.priority_tiers_enabled {
+                    p.priority()
+                } else {
+                    0
+                },
+                p.is_fill(),
+                p.endpoint_id().get(),
+            )
+        });
+    }
 }
 
 pub struct MediaCoordinator {
@@ -379,6 +408,13 @@ impl MediaCoordinator {
         )));
         sources.root = Some(root);
         sources.pools = pools;
+        sources.route();
+    }
+
+    pub fn refresh_routing(&self, settings: &crate::qol::ProviderRoutingSettings) {
+        let mut sources = self.sources.lock().unwrap();
+        sources.routing = settings.clone();
+        sources.route();
     }
 
     pub fn attach_thumbnail_decoder(&self, decoder: Arc<dyn ThumbnailDecoder>) {
@@ -408,7 +444,9 @@ impl MediaCoordinator {
         self.govern(&pools);
         // Another provider may have what the earlier ones lacked.
         self.failed_thumbnails.purge(|_| true);
-        self.sources.lock().unwrap().pools = pools;
+        let mut sources = self.sources.lock().unwrap();
+        sources.pools = pools;
+        sources.route();
     }
 
     pub fn has_pools(&self) -> bool {

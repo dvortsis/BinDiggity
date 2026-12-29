@@ -325,11 +325,12 @@ impl Assembly<'_> {
 
     /// Brings `stage` to completion and returns the digest of the bytes on disk.
     pub async fn run(
-        &self,
+        mut self,
         file_id: FileId,
         stage: &mut StagedFile,
         report: &mut (dyn FnMut(DownloadProgress) + Send),
     ) -> Result<StageDigest, ContractError> {
+        super::fetch::route_file(self.catalog, file_id, &mut self.pools)?;
         let jobs = plan(self.catalog.get_file_segments(file_id)?);
         if jobs.is_empty() {
             return Err(ContractError::InvalidQuery(format!(
@@ -698,7 +699,7 @@ impl Assembly<'_> {
     /// What downloads may still take from the drive.
     fn free_space(&self) -> Result<u64, ContractError> {
         let (_, free) = crate::storage::lifecycle::volume_space(self.root.downloads_path())?;
-        Ok(free.saturating_sub(FREE_RESERVE))
+        Ok(free.saturating_sub(crate::qol::download_free_reserve_bytes()))
     }
 
     async fn append(

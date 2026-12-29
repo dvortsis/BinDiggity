@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -127,6 +127,9 @@ struct Session {
 }
 
 struct PoolInner {
+    fill: bool,
+    priority: AtomicU16,
+    max_retention_days: AtomicU32,
     endpoint: Endpoint,
     starttls: bool,
     max_connections: NonZeroUsize,
@@ -221,7 +224,58 @@ pub(crate) struct ReservedSlot(Slot);
 #[derive(Clone)]
 pub struct Pool(Arc<PoolInner>, Use);
 
+/// Keep caller order. An implausible date must never rule out every provider.
+pub fn pools_for_post_age(
+    pools: &[Arc<Pool>],
+    post_date_utc: Option<i64>,
+    now_utc: i64,
+    retention_skip_enabled: bool,
+) -> Vec<Arc<Pool>> {
+    let mut selected = pools.to_vec();
+    if retention_skip_enabled {
+        filter_post_age(&mut selected, post_date_utc, now_utc);
+    }
+    selected
+}
+
+pub(crate) fn filter_post_age<T: std::borrow::Borrow<Pool>>(
+    pools: &mut Vec<T>,
+    post: Option<i64>,
+    now: i64,
+) {
+    let Some(ts) = post.filter(|&ts| ts > 0 && ts <= now) else {
+        return;
+    };
+    let keep = |pool: &T| {
+        pool.borrow()
+            .max_retention_days()
+            .is_none_or(|days| now - ts <= i64::from(days) * 86_400)
+    };
+    if pools.iter().any(keep) {
+        pools.retain(keep);
+    }
+}
+
 impl Pool {
+    pub fn set_max_retention_days(&self, days: Option<u32>) {
+        self.0
+            .max_retention_days
+            .store(days.unwrap_or(0), Ordering::Relaxed);
+    }
+    pub fn max_retention_days(&self) -> Option<u32> {
+        let n = self.0.max_retention_days.load(Ordering::Relaxed);
+        (n != 0).then_some(n)
+    }
+    pub fn set_priority(&self, priority: u16) {
+        self.0.priority.store(priority, Ordering::Relaxed);
+    }
+    pub fn priority(&self) -> u16 {
+        self.0.priority.load(Ordering::Relaxed)
+    }
+    pub(crate) fn is_fill(&self) -> bool {
+        self.0.fill
+    }
+
     pub fn endpoint_id(&self) -> ProviderEndpointId {
         self.0.endpoint.id
     }
@@ -238,6 +292,15 @@ impl Pool {
         endpoint: Endpoint,
         max_connections: NonZeroUsize,
         starttls: bool,
+    ) -> Result<Self> {
+        Self::with_role(endpoint, max_connections, starttls, false)
+    }
+
+    pub(crate) fn with_role(
+        endpoint: Endpoint,
+        max_connections: NonZeroUsize,
+        starttls: bool,
+        fill: bool,
     ) -> Result<Self> {
         if endpoint.id.get() <= 0 {
             return Err(Error::Configuration);
@@ -257,6 +320,9 @@ impl Pool {
             governor,
         };
         let inner = Arc::new(PoolInner {
+            fill,
+            priority: AtomicU16::new(if fill { 10 } else { 0 }),
+            max_retention_days: AtomicU32::new(0),
             endpoint,
             starttls,
             max_connections,

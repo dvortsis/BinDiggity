@@ -354,6 +354,7 @@ pub struct JobRunner {
     cancels: Mutex<HashMap<JobId, Arc<CancelSignal>>>,
     /// What network jobs wait for after a failure that should pass.
     waits: Mutex<NetworkWaits>,
+    pub(crate) propagation_enabled: AtomicBool,
     /// Which running network jobs move on.
     pulses: Mutex<Pulses>,
     /// What downloads bring in.
@@ -443,6 +444,7 @@ impl JobRunner {
             download_transition: RwLock::new(()),
             cancels: Mutex::new(HashMap::new()),
             waits: Mutex::default(),
+            propagation_enabled: AtomicBool::new(false),
             pulses: Mutex::default(),
             meter: Mutex::default(),
             active: Mutex::default(),
@@ -501,6 +503,7 @@ impl JobRunner {
         let store = JobStore(&self.catalog);
         let changed = store.cancel(job_id)?;
         if changed {
+            self.waits().forget(job_id);
             self.signal_cancel(job_id);
             // A running download discards its own parts once it has stopped writing.
             if let Some(job) = store.get(job_id)?
@@ -1405,6 +1408,21 @@ impl JobRunner {
 
     async fn execute_pool_job(&self, job: DurableJob) -> Result<(), ContractError> {
         let id = job.job_id;
+        let post = if job.kind == JobKind::FileDownload
+            && self.propagation_enabled.load(Ordering::Acquire)
+        {
+            match serde_json::from_str::<DownloadRequest>(&job.payload_json) {
+                Ok(req) => bindiggity_engine::retrieval::post_date_utc(&self.catalog, req.file_id)?,
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        if let Some(post) = post
+            && self.defer_propagation(id, post, false)?
+        {
+            return Ok(());
+        }
         let flag = Arc::new(CancelSignal::default());
         {
             let mut cancels = self.cancels();
@@ -1467,6 +1485,12 @@ impl JobRunner {
             }
             Err(err) => {
                 let class = failure_text::classify(&err);
+                if class == FailureClass::SourceAbsent
+                    && let Some(post) = post
+                    && self.defer_propagation(id, post, true)?
+                {
+                    return Ok(());
+                }
                 tracing::warn!(job_id = %id, kind = ?job.kind, class = ?class, error = %failure_text::for_log(&err), "job failed");
                 transient = class == FailureClass::TransientRemote;
                 if transient {

@@ -58,6 +58,7 @@ struct ProviderRuntimeState {
 }
 
 pub struct AppState {
+    pub(crate) qol: RwLock<bindiggity_engine::qol::UsenetQolSettings>,
     pub catalog: Arc<SqliteCatalog>,
     pub auth: Arc<AuthManager>,
     pub events: Arc<EventBus>,
@@ -120,7 +121,10 @@ impl AppState {
             64 * 1024 * 1024,
             DEFAULT_THUMBNAIL_RAM_BYTES,
         );
-        Ok(Arc::new_cyclic(|state| Self {
+        let qol = catalog.with_reader(bindiggity_engine::qol::load)?;
+        bindiggity_engine::qol::apply_runtime(&qol);
+        media_coordinator.refresh_routing(&qol.provider_routing);
+        let app = Arc::new_cyclic(|state| Self {
             jobs_runner: JobRunner::with_state(
                 catalog.clone(),
                 events.clone(),
@@ -148,7 +152,11 @@ impl AppState {
             locations: Default::default(),
             file_opener: Default::default(),
             build: Default::default(),
-        }))
+            qol: RwLock::new(qol),
+        });
+        app.jobs_runner
+            .set_propagation(&app.qol.read().unwrap().propagation_delay);
+        Ok(app)
     }
 
     pub fn attach_storage_and_pools(
@@ -483,6 +491,10 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/v1/categories/delete/execute",
             post(crate::category_api::delete),
+        )
+        .route(
+            "/api/v1/settings/usenet-qol",
+            get(crate::qol_api::get).put(crate::qol_api::put),
         )
         .route(
             "/api/v1/settings/ui-preferences",
@@ -1486,7 +1498,11 @@ async fn downloads_list_handler(
             None => Vec::new(),
         };
         Ok(match JobStore(&state.catalog).list_downloads() {
-            Ok(jobs) => json_ok(json!({"local_copies":copies, "partials":partials, "jobs":jobs})),
+            Ok(jobs) => {
+                let mut reply = json!({"local_copies":copies,"partials":partials,"jobs":jobs});
+                crate::download_queue::annotate_waits(&state, &jobs, &mut reply["jobs"]);
+                json_ok(reply)
+            }
             Err(err) => unreadable_response(&err, "downloads_error", "The list of downloads"),
         })
     })

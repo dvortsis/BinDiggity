@@ -13,7 +13,7 @@ mod volume;
 use crate::downloads::DownloadOutcome;
 use crate::media::{MediaCoordinator, local_files};
 use crate::policies::PolicyEngine;
-use crate::retrieval::{DownloadProgress, FREE_RESERVE};
+use crate::retrieval::DownloadProgress;
 use crate::storage::{
     DestinationRoot, FilesystemIntentManager, PrivateRootManager, StageDigest, StagedExtent,
     StagedFile,
@@ -573,7 +573,7 @@ async fn rebuild_missing(
         .sum();
     let (_, free) = crate::storage::lifecycle::volume_space(root.downloads_path())?;
     let need_space = recovery_bytes.saturating_add(copied);
-    if need_space > free.saturating_sub(FREE_RESERVE) {
+    if need_space > free.saturating_sub(crate::qol::download_free_reserve_bytes()) {
         return Err(resource_pressure(format_args!(
             "it needs {need_space} bytes of free disk space"
         )));

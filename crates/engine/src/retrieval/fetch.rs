@@ -7,6 +7,20 @@ use crate::reconstruction::{
 };
 use bindiggity_contracts::{ContractError, FailureClass};
 
+/// Resolve routing once before any segment lanes are spawned. Unrestricted
+/// providers require no catalog lookup.
+pub(super) fn route_file(
+    catalog: &crate::catalog::SqliteCatalog,
+    file: bindiggity_contracts::FileId,
+    pools: &mut Vec<Pool>,
+) -> Result<(), ContractError> {
+    if pools.len() > 1 && pools.iter().any(|p| p.max_retention_days().is_some()) {
+        let date = super::post_date_utc(catalog, file)?;
+        crate::nntp::filter_post_age(pools, date, jiff::Timestamp::now().as_second());
+    }
+    Ok(())
+}
+
 /// Largest article body accepted from a provider. Real binary articles are below
 /// 4 MiB; the limit bounds what one hostile response can make us buffer.
 pub const MAX_ARTICLE_BYTES: usize = 32 * 1024 * 1024;

@@ -353,6 +353,7 @@ fn restore(s: &AppState, bundle_json: &str) -> ApiResult {
         restored_watches,
         restored_presets,
     } = lifecycle::restore_tier_a_bundle(&s.catalog, bundle_json)?;
+    crate::qol_api::install(s, s.catalog.with_reader(bindiggity_engine::qol::load)?);
     if Coordinator(&s.catalog).is_offline()? {
         s.jobs_runner.requeue_network_jobs()?;
     }

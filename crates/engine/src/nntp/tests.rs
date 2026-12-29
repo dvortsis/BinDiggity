@@ -6,6 +6,64 @@ use rustls_pki_types::CertificateDer;
 use std::collections::{BTreeMap, HashMap};
 
 #[test]
+fn pools_for_post_age_preserves_live_priority_and_falls_back() {
+    let pool = |id, fill| {
+        Arc::new(
+            Pool::with_role(
+                Endpoint {
+                    id: ProviderEndpointId::new(id).unwrap(),
+                    host: "localhost".into(),
+                    port: 563,
+                    server_name: "localhost".into(),
+                    roots: RootCertStore::empty(),
+                    credentials: None,
+                    compress: false,
+                },
+                NonZeroUsize::MIN,
+                false,
+                fill,
+            )
+            .unwrap(),
+        )
+    };
+    let (primary, fill) = (pool(1, false), pool(2, true));
+    assert_eq!((primary.priority(), fill.priority()), (0, 10));
+    let dir = crate::catalog::test_support::unique_temp_dir("routing");
+    let db = Arc::new(crate::catalog::SqliteCatalog::open(&dir).unwrap());
+    let media = crate::media::MediaCoordinator::new(db, 1024, 1024);
+    media.replace_pools(vec![primary.clone(), fill.clone()]);
+    let mut routing = crate::qol::ProviderRoutingSettings::default();
+    routing.overrides.insert(
+        1,
+        crate::qol::ProviderRoutingOverride {
+            priority: Some(20),
+            max_retention_days: Some(3),
+        },
+    );
+    media.refresh_routing(&routing);
+    let pools = media.pools();
+    assert!(Arc::ptr_eq(&pools[0], &fill));
+    let ids = |post, on| {
+        pools_for_post_age(&pools, post, 5 * 86400, on)
+            .iter()
+            .map(|p| p.endpoint_id().get())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(Some(86400), true), [2]);
+    assert_eq!(ids(Some(2 * 86400), true), [2, 1]);
+    assert_eq!(ids(Some(86400), false), [2, 1]);
+    fill.set_max_retention_days(Some(1));
+    for date in [Some(86400), None, Some(0), Some(999999)] {
+        assert_eq!(ids(date, true), [2, 1]);
+    }
+    routing.priority_tiers_enabled = false;
+    routing.retention_skip_enabled = false;
+    media.refresh_routing(&routing);
+    assert!(Arc::ptr_eq(&media.pools()[0], &primary));
+    assert_eq!(primary.max_retention_days(), None);
+}
+
+#[test]
 fn overview_reasons_preserve_in_range_numbers_and_opaque_columns() {
     use OverviewUnresolvedReason::*;
 

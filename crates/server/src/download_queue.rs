@@ -292,6 +292,7 @@ impl JobRunner {
             }
             if action == QueueAction::Cancel {
                 for &id in &changed {
+                    self.waits().forget(id);
                     if let Some(job) = store.get(id)? {
                         self.discard_partial(&job);
                     }
@@ -432,7 +433,12 @@ impl JobRunner {
                 JobState::Cancelled,
                 JobState::Paused,
             ];
-            store.clear(Some(&gone), &ended)?
+            let count = store.clear(Some(&gone), &ended)?;
+            let mut waits = self.waits();
+            for id in gone {
+                waits.forget(id);
+            }
+            count
         };
         evict_files(s, &result.deleted_file_ids);
         if !result.deleted_file_ids.is_empty() {
@@ -476,6 +482,23 @@ fn hold(s: &AppState, queue: &QueueSettings) -> Result<Option<&'static str>, Con
     Ok(None)
 }
 
+pub(crate) fn annotate_waits(s: &AppState, jobs: &[DurableJob], rows: &mut serde_json::Value) {
+    if s.jobs_runner
+        .propagation_enabled
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        let waits = s.jobs_runner.waits();
+        for (job, row) in jobs.iter().zip(rows.as_array_mut().unwrap()) {
+            if job.state == JobState::Queued
+                && let Some(until) = waits.propagation_wait_until_utc(job.job_id)
+            {
+                row["propagation_wait_until_utc"] = json!(until);
+                row["waiting_propagation"] = json!(true);
+            }
+        }
+    }
+}
+
 fn view(s: &AppState) -> ApiResult {
     let queue = JobStore(&s.catalog).queue_settings()?;
     let paused = queue.is_paused(now());
@@ -487,6 +510,10 @@ fn view(s: &AppState) -> ApiResult {
     }
     let speed = accounts::bandwidth_policy(&s.catalog)?;
     let mut reply = s.jobs_runner.meter().figures();
+    for (id, until) in s.jobs_runner.waits().propagation_jobs() {
+        reply["jobs"][id.to_string()] =
+            json!({"state":"queued","waiting_propagation":true,"propagation_wait_until_utc":until});
+    }
     let settings = json!({
         "now_utc": now(),
         "paused": paused,
@@ -667,7 +694,12 @@ async fn clear(State(s): State<Arc<AppState>>, Json(req): Json<ClearRequest>) ->
             state.jobs_runner.stop_downloads(&open)?;
             // One of them may have finished before it heard of it.
             let states = [JobState::Paused, JobState::Succeeded, JobState::Failed];
-            Ok(JobStore(&state.catalog).clear(Some(&open), &states)?)
+            let count = JobStore(&state.catalog).clear(Some(&open), &states)?;
+            let mut waits = state.jobs_runner.waits();
+            for id in open {
+                waits.forget(id);
+            }
+            Ok(count)
         })
         .await
         .map_err(|err| ContractError::Persistence(format!("clearing downloads: {err}")))??;

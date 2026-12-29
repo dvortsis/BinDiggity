@@ -3,6 +3,7 @@ pub mod credentials;
 mod directory;
 pub mod hybrid_backup;
 mod intents;
+pub mod io_priority;
 pub mod lifecycle;
 pub mod locations;
 pub mod pio;

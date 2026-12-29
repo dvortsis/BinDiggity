@@ -15,6 +15,21 @@ pub(crate) use fetch::{FileStart, fetch_file_start};
 
 use crate::catalog::SqliteCatalog;
 use crate::nntp::Pool;
+pub use crate::nntp::pools_for_post_age;
+
+pub fn post_date_utc(catalog: &SqliteCatalog, file: FileId) -> Result<Option<i64>, ContractError> {
+    use rusqlite::OptionalExtension;
+    catalog.with_reader(|db| {
+        db.query_row(
+            "SELECT post_date_utc FROM files WHERE file_id=?",
+            [file.get()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map(Option::flatten)
+        .map_err(|e| ContractError::Persistence(e.to_string()))
+    })
+}
 use crate::reconstruction::{DecodeError, ExtentMap, Part, VariantId};
 use crate::storage::{PrivateRootManager, StageDigest, StagedFile};
 use bindiggity_contracts::{ContractError, FailureClass, FileId};
@@ -108,7 +123,8 @@ pub(crate) async fn fetch_verified_file(
             file_id.get()
         )));
     }
-    let pools: Vec<Pool> = pools.iter().map(|p| (*p).clone()).collect();
+    let mut pools: Vec<Pool> = pools.iter().map(|p| (*p).clone()).collect();
+    fetch::route_file(catalog, file_id, &mut pools)?;
     let gap = segments
         .windows(2)
         .any(|pair| pair[1].part_number - pair[0].part_number > 1);
@@ -342,7 +358,8 @@ pub async fn retrieve_verified_range(
         ));
     }
 
-    let pools: Vec<Pool> = pools.iter().map(|p| (*p).clone()).collect();
+    let mut pools: Vec<Pool> = pools.iter().map(|p| (*p).clone()).collect();
+    fetch::route_file(catalog, file_id, &mut pools)?;
     let mut bytes = Vec::new();
     let mut size = None;
     for seg in segments

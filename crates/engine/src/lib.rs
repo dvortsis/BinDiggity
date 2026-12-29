@@ -15,6 +15,7 @@ pub mod nzb;
 pub mod passwords;
 pub mod policies;
 pub mod presets;
+pub mod qol;
 pub mod query;
 pub mod reconstruction;
 pub mod repair;

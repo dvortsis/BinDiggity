@@ -257,6 +257,7 @@ impl SqliteCatalog {
     /// Stores some blocks of the index of files that lists are made from. Lists are right
     /// without it, and this keeps other writes waiting for a moment only.
     pub fn file_index_step(&self) -> Result<FileIndexStep, ContractError> {
+        let _priority = crate::storage::io_priority::BackgroundIoGuard::enter_from_settings();
         let index = &self.file_index;
         index.forget_unused();
         let _at_work = index.work();
@@ -300,7 +301,14 @@ impl SqliteCatalog {
             std::thread::scope(|scope| {
                 let tasks: Vec<_> = work[..next]
                     .chunks(next.div_ceil(readers))
-                    .map(|work| scope.spawn(|| self.make_blocks(work, sizes)))
+                    .map(|work| {
+                        scope.spawn(|| {
+                            let _priority =
+                                crate::storage::io_priority::BackgroundIoGuard::enter_from_settings(
+                                );
+                            self.make_blocks(work, sizes)
+                        })
+                    })
                     .collect();
                 for task in tasks {
                     let part = task.join().map_err(|_| persistence("a reader panicked"))?;

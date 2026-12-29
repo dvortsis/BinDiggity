@@ -208,12 +208,9 @@ pub fn disk_is_low(path: &Path) -> bool {
     volume_space(path).is_ok_and(|(_, free)| free < LOW_DISK_BYTES)
 }
 
-/// Reading older posts ends earlier: one crawl can still add about 2 GB after this check.
-const HISTORY_DISK_BYTES: u64 = 5 * 1024 * 1024 * 1024;
-
 /// Whether the volume holding the catalog has room for more older posts.
 pub fn room_for_history(free_bytes: u64) -> bool {
-    free_bytes >= HISTORY_DISK_BYTES
+    free_bytes >= crate::qol::crawl_free_reserve_bytes()
 }
 
 /// Tables whose IDs span more than this are counted from a sample.
@@ -884,6 +881,8 @@ struct NewsgroupEntry {
 /// Non-secret endpoint configuration only; credentials never leave `<root>/credentials`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct ProviderEndpointEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoint_id: Option<i64>,
     name: String,
     host: String,
     port: i64,
@@ -929,6 +928,8 @@ struct TierABundle {
     policy_rules: Vec<PolicyRuleEntry>,
     policy_rule_exceptions: Vec<PolicyRuleExceptionEntry>,
     settings: Vec<SettingEntry>,
+    #[serde(default)]
+    pub usenet_qol: Option<crate::qol::UsenetQolSettings>,
     automation_switches: Vec<AutomationSwitchRow>,
     newsgroups: Vec<NewsgroupEntry>,
     provider_endpoints: Vec<ProviderEndpointEntry>,
@@ -1048,11 +1049,24 @@ fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
     let mut settings: Vec<SettingEntry> = select_json(
             conn,
             "SELECT key,user_value_json,profile_name,effective_value_json,updated_at_utc
-             FROM settings WHERE key NOT IN ('storage_downloads_identity','monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor','download_history','backup_status','catalog_retention','crawl_read_back','crawl_numbering_checked','crawl_group_bounds','catalog_rejoin_early_parts','catalog_nzb_names','catalog_content_search','catalog_grouping_rules','catalog_compact_speed','catalog_post_counts') ORDER BY key",
+             FROM settings WHERE key NOT IN ('usenet_qol','storage_downloads_identity','monotonic_file_id_floor','monotonic_group_id_floor','monotonic_epoch_id_floor','legacy_file_job_retry_floor','download_history','backup_status','catalog_retention','crawl_read_back','crawl_numbering_checked','crawl_group_bounds','catalog_rejoin_early_parts','catalog_nzb_names','catalog_content_search','catalog_grouping_rules','catalog_compact_speed','catalog_post_counts') ORDER BY key",
             &[],
         )?;
     settings.extend(unchanged_settings(&settings));
+    let qol = crate::qol::load(conn)?;
+    let mut provider_endpoints: Vec<ProviderEndpointEntry> = select_json(
+        conn,
+        "SELECT endpoint_id,name,host,port,tls_mode,role,max_connections
+             FROM provider_endpoints ORDER BY endpoint_id",
+        &[],
+    )?;
+    for endpoint in &mut provider_endpoints {
+        endpoint.endpoint_id = endpoint
+            .endpoint_id
+            .filter(|id| qol.provider_routing.overrides.contains_key(id));
+    }
     Ok(TierABundle {
+        usenet_qol: Some(qol),
         format_version: TIER_A_FORMAT_VERSION,
         schema_version,
         exported_at_utc: unix_now(),
@@ -1098,12 +1112,7 @@ fn export_bundle(conn: &Connection) -> Result<TierABundle, ContractError> {
             "SELECT group_name,followed=1 AS followed FROM newsgroups ORDER BY group_id",
             &["followed"],
         )?,
-        provider_endpoints: select_json(
-            conn,
-            "SELECT name,host,port,tls_mode,role,max_connections
-             FROM provider_endpoints ORDER BY endpoint_id",
-            &[],
-        )?,
+        provider_endpoints,
         sets: select_json(
             conn,
             "SELECT set_id,title,content_type,user_confirmed=1 AS user_confirmed,
@@ -1285,7 +1294,7 @@ fn validate_bundle(bundle: &TierABundle) -> Result<(), ContractError> {
         }
     }
     for s in &bundle.settings {
-        if s.key == "storage_downloads_identity" {
+        if s.key == "storage_downloads_identity" || s.key == crate::qol::KEY {
             continue;
         }
         require_text("setting key", &s.key)?;
@@ -1350,6 +1359,11 @@ pub fn restore_tier_a_bundle(
     }
     let mut bundle: TierABundle = serde_json::from_str(bundle_json).map_err(invalid_bundle)?;
     validate_bundle(&bundle)?;
+    let mut qol = bundle
+        .usenet_qol
+        .take()
+        .map(crate::qol::validate_and_normalize)
+        .transpose()?;
     if bundle.schema_version < NZB_TYPE_SCHEMA_VERSION {
         cover_nzb_files(&mut bundle);
     }
@@ -1454,8 +1468,27 @@ pub fn restore_tier_a_bundle(
             .map_err(persist)?;
         }
     }
+    if let Some(settings) = &mut qol {
+        // Endpoint IDs belong to the source catalog. Only restore overrides for an
+        // unambiguous match to an existing local endpoint, never by numeric ID alone.
+        let mut rules = std::mem::take(&mut settings.provider_routing.overrides);
+        for endpoint in &bundle.provider_endpoints {
+            if let Some(rule) = endpoint.endpoint_id.and_then(|id| rules.remove(&id)) {
+                let local: Option<i64> = tx.query_row(
+                    "SELECT CASE WHEN count(*)=1 THEN min(endpoint_id) END FROM provider_endpoints
+                     WHERE name=?1 AND host=?2 AND port=?3 AND tls_mode=?4",
+                    params![endpoint.name, endpoint.host, endpoint.port, endpoint.tls_mode],
+                    |row| row.get(0),
+                ).map_err(persist)?;
+                if let Some(id) = local {
+                    settings.provider_routing.overrides.insert(id, rule);
+                }
+            }
+        }
+        crate::qol::write(&tx, settings)?;
+    }
     for s in &bundle.settings {
-        if s.key == "storage_downloads_identity" {
+        if s.key == "storage_downloads_identity" || s.key == crate::qol::KEY {
             continue;
         }
         if matches!(
@@ -1506,6 +1539,9 @@ pub fn restore_tier_a_bundle(
     )
     .map_err(persist)?;
     tx.commit().map_err(persist)?;
+    if let Some(settings) = &qol {
+        crate::qol::apply_runtime(settings);
+    }
     drop(handle);
 
     // Both are replaced by name. A restored watch stays off until the user
@@ -1906,6 +1942,54 @@ mod tests {
             snap.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
                 .unwrap(),
             "ok"
+        );
+    }
+
+    #[test]
+    fn qol_tier_a_round_trip_and_legacy_restore() {
+        let (root, catalog) = open_root("qol_source");
+        let mut s = crate::qol::UsenetQolSettings::default();
+        s.propagation_delay.enabled = true;
+        let id: i64 = catalog
+            .lock()
+            .unwrap()
+            .conn
+            .query_row("SELECT endpoint_id FROM provider_endpoints", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        s.provider_routing.overrides.insert(
+            id,
+            crate::qol::ProviderRoutingOverride {
+                priority: Some(4),
+                max_retention_days: None,
+            },
+        );
+        crate::qol::save(&catalog, s.clone()).unwrap();
+        let (_, backup) = create_tier_a_backup(&root, &catalog).unwrap();
+        let (_, target) = open_root("qol_target");
+        restore_tier_a_bundle(&target, &backup).unwrap();
+        assert_eq!(target.with_reader(crate::qol::load).unwrap(), s);
+        let mut bundle: serde_json::Value = serde_json::from_str(&backup).unwrap();
+        bundle["usenet_qol"]["propagation_delay"]["retry_delay_minutes"] = json!(0);
+        assert!(restore_tier_a_bundle(&target, &bundle.to_string()).is_err());
+        bundle.as_object_mut().unwrap().remove("usenet_qol");
+        restore_tier_a_bundle(&target, &bundle.to_string()).unwrap();
+        assert_eq!(target.with_reader(crate::qol::load).unwrap(), s);
+        target
+            .lock()
+            .unwrap()
+            .conn
+            .execute("UPDATE provider_endpoints SET host='different.example'", [])
+            .unwrap();
+        restore_tier_a_bundle(&target, &backup).unwrap();
+        assert!(
+            target
+                .with_reader(crate::qol::load)
+                .unwrap()
+                .provider_routing
+                .overrides
+                .is_empty()
         );
     }
 

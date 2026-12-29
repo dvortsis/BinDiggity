@@ -124,11 +124,12 @@ impl MediaReader {
     /// the first `probes` articles for it.
     pub(crate) async fn open_remote(
         catalog: Arc<SqliteCatalog>,
-        pools: Vec<Pool>,
+        mut pools: Vec<Pool>,
         cache: Arc<ArticleCache>,
         file_id: FileId,
         probes: usize,
     ) -> Result<Self, ContractError> {
+        super::fetch::route_file(&catalog, file_id, &mut pools)?;
         let mut message_ids: Vec<(i64, i64, String)> = catalog
             .get_file_segments(file_id)?
             .into_iter()

@@ -19,6 +19,7 @@ mod library_api;
 mod list_jobs_api;
 mod passwords_api;
 mod playback_api;
+mod qol_api;
 pub mod range;
 mod rejoin;
 pub mod retention;

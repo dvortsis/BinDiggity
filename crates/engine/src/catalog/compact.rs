@@ -548,6 +548,7 @@ impl SqliteCatalog {
                 }),
             )
             .map_err(persistence)?;
+        let _priority = crate::storage::io_priority::BackgroundIoGuard::enter_from_settings();
         let result = reader
             .execute("VACUUM INTO ?1", [&target])
             .and_then(|_| Contents::read(&reader));

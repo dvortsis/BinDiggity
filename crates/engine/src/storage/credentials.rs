@@ -567,8 +567,13 @@ pub fn build_provider_pools(
             roots: roots.clone(),
             compress: true,
         };
-        let pool = Pool::new_with_tls_mode(endpoint, limit, row.tls_mode == "starttls")
-            .map_err(|e| ContractError::InvalidQuery(e.to_string()))?;
+        let pool = Pool::with_role(
+            endpoint,
+            limit,
+            row.tls_mode == "starttls",
+            row.role != "primary",
+        )
+        .map_err(|e| ContractError::InvalidQuery(e.to_string()))?;
         pool.set_connection_limit(limits.max_connections_per_provider as usize);
         pools.push(Arc::new(pool));
     }
