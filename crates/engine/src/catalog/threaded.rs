@@ -961,8 +961,13 @@ impl SqliteCatalog {
             };
             // An exhausted first page already gives the exact count, even for one file.
             if !bounded && answer.next_cursor.is_some() {
-                let wait = if req.cursor.is_some() || listed {
+                let wait = if req.cursor.is_some() {
                     AggregateWait::NONE
+                } else if listed {
+                    AggregateWait {
+                        small: wait.small,
+                        large: std::time::Duration::ZERO,
+                    }
                 } else {
                     wait
                 };
