@@ -8,6 +8,7 @@ import { useBrowsePage, type BrowsePage } from "./browseCatalog";
 import type { BrowseQuery } from "./BrowseQueryControls";
 import { isGrouped } from "./grouping";
 import { JobsView } from "./JobsView";
+import { useBackgroundWork, WorkRows } from "./backgroundWork";
 import { jobName, jobPercent, jobScope, jobTitle, ListJobNote, ListJobsProvider, ListJobStore, useJobOnPage, useListJobStore } from "./listJobs";
 import { ThreadedBrowseView } from "./ThreadedBrowseView";
 
@@ -118,6 +119,55 @@ it("keeps what happens to the first list when another one is opened", async () =
   expect(choice.value).toBe("queue");
 });
 
+const queued: WorkDto = { id: "12", kind: "build_selection", label: "trip", started_at_utc: 1_760_000_000,
+  state: "queued", queue_position: 1, stopping: false, done: 0, total: null, result: null, error: null };
+
+it("shows a cancellable queue position on Jobs", async () => {
+  const stop = vi.fn(async () => {});
+  await screen({ ...works, works: [queued], stop });
+  expect(host.querySelector('.job-row[data-state="queued"] .state-queued')?.textContent).toBe("Queued (#1)");
+  expect(host.querySelector(".job-row [role=progressbar]")).toBeNull();
+  await press("Cancel: Preparing large selection from “trip”");
+  expect(stop).toHaveBeenCalledExactlyOnceWith("12");
+});
+
+it("polls queued work, updates its position, permits cancellation and reports completion once", async () => {
+  vi.useFakeTimers();
+  const ended = vi.fn();
+  const list = vi.spyOn(client, "listWork").mockResolvedValue({ work: [{ ...queued, queue_position: 2 }] });
+  const stop = vi.spyOn(client, "stopWork").mockResolvedValue({ work: { ...queued, id: "13", state: "stopped" } });
+  let background!: ReturnType<typeof useBackgroundWork>;
+  function Tray() {
+    background = useBackgroundWork(client, true, ended);
+    return <WorkRows {...background} onStatus={status} />;
+  }
+  await act(async () => root.render(<Tray />));
+  expect(host.querySelector('[role="status"]')?.textContent).toBe("Preparing large selection from “trip” queued");
+  expect(host.querySelector(".tray-note .state-queued")?.textContent).toBe("Queued (#2)");
+  expect(host.querySelector(".tray-bar")).toBeNull();
+  list.mockResolvedValue({ work: [queued] });
+  await act(async () => vi.advanceTimersByTimeAsync(5000));
+  expect(host.textContent).toContain("Queued (#1)");
+  expect(button("Cancel: Preparing large selection from “trip”")).toBeDefined();
+  expect(button("Dismiss")).toBeUndefined();
+  await act(async () => background.put({ ...queued, state: "running" }));
+  expect(button("Stop: Preparing large selection from “trip”")).toBeDefined();
+  expect(host.textContent).not.toContain("Queued");
+  expect(ended).not.toHaveBeenCalled();
+  const done: WorkDto = { ...queued, state: "done", result: { manifest_id: "42", total_files: 100001 } };
+  await act(async () => {
+    background.put(done); background.put(queued); background.put({ ...queued, state: "running" }); background.put(done);
+  });
+  expect(ended).toHaveBeenCalledExactlyOnceWith(done);
+  expect(button("Dismiss")).toBeDefined();
+  expect(button("Stop: Preparing large selection from “trip”")).toBeUndefined();
+  await act(async () => background.put({ ...queued, id: "13" }));
+  expect(button("Dismiss all")).toBeUndefined();
+  await press("Cancel: Preparing large selection from “trip”");
+  expect(stop).toHaveBeenCalledExactlyOnceWith("13");
+  expect(ended).toHaveBeenLastCalledWith(expect.objectContaining({ id: "13", state: "stopped" }));
+});
+
 it("shows the other long work, too", async () => {
   const work: WorkDto = { id: "9", kind: "delete_files", label: "alice", started_at_utc: 1_760_000_000, state: "running", stopping: false, done: 300, total: 1200, result: null, error: null };
   await screen({ ...works, works: [work] });
@@ -185,6 +235,17 @@ it("opens a list once as a job, and only asks for it after that", async () => {
   read.mockClear();
   await act(async () => root.render(<Probe query={{ ...query, phrase: "harbour" }} jobs={false} />));
   expect(opens()[0]).toBeUndefined();
+});
+
+it("stops polling an empty pending branch when Jobs cancels it", async () => {
+  vi.useFakeTimers();
+  const read = vi.spyOn(client, "queryThreadNodes").mockResolvedValue({ meta, total_distinct: 0, next_cursor: null,
+    kind: "branches", branches: [], files: [], pending: true, job_id: "7" });
+  await threaded();
+  await put(job("7", { about: archives, state: "cancelled" }));
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(host.textContent).toContain("Branch load cancelled.");
 });
 
 it("opens the first level of the threaded view as a job, and shows what it does", async () => {

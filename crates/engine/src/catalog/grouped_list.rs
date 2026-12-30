@@ -1270,37 +1270,26 @@ impl SqliteCatalog {
                             .into(),
                     ));
                 };
-                let mut candidate_ids: Vec<i64> = Vec::new();
-                for section in &list.sections {
-                    if list.path(section, group.len() - 1) == group {
-                        candidate_ids.extend_from_slice(&list.ids[section.start..section.end]);
-                    }
-                    if should_stop() {
-                        return Err(ContractError::Persistence("selection cancelled".into()));
-                    }
-                }
+                // grouped_files returns a capped Vec. Walk the cached sections directly
+                // and keep only one staging chunk, even when a heading spans sections.
                 let reader = self.checkout_reader()?;
-                for chunk in candidate_ids.chunks(CHUNK) {
+                let mut stage = |batch: &mut Vec<i64>| -> Result<(), ContractError> {
                     if should_stop() {
                         return Err(ContractError::Persistence("selection cancelled".into()));
                     }
-                    let kept = spec_g.keep(&reader, chunk)?;
-                    let mut batch: Vec<i64> = chunk
-                        .iter()
-                        .copied()
-                        .filter(|id| kept.contains(id))
-                        .collect();
+                    let kept = spec_g.keep(&reader, batch)?;
+                    batch.retain(|id| kept.contains(id));
                     batch.sort_unstable();
                     batch.dedup();
                     if !batch.is_empty() {
-                        let inserted = self.append_manifest_batch(manifest_id, &batch)?;
-                        for &id in &batch {
+                        let inserted = self.append_manifest_batch(manifest_id, batch)?;
+                        for &id in batch.iter() {
                             hasher.update(&id.to_le_bytes());
                         }
                         let mut stmt = reader
                             .prepare_cached("SELECT known_bytes FROM files WHERE file_id=?1")
                             .map_err(persistence)?;
-                        for &id in &batch {
+                        for &id in batch.iter() {
                             let bytes: Option<i64> =
                                 stmt.query_row([id], |r| r.get(0)).ok().flatten();
                             match bytes {
@@ -1313,6 +1302,25 @@ impl SqliteCatalog {
                         total_files += inserted as u64;
                         on_progress(total_files, None);
                     }
+                    batch.clear();
+                    Ok(())
+                };
+                let mut batch = Vec::with_capacity(CHUNK);
+                for section in &list.sections {
+                    if should_stop() {
+                        return Err(ContractError::Persistence("selection cancelled".into()));
+                    }
+                    if list.path(section, group.len() - 1) == group {
+                        for &id in &list.ids[section.start..section.end] {
+                            batch.push(id);
+                            if batch.len() == CHUNK {
+                                stage(&mut batch)?;
+                            }
+                        }
+                    }
+                }
+                if !batch.is_empty() {
+                    stage(&mut batch)?;
                 }
             } else {
                 let reader = self.checkout_reader()?;
@@ -1353,20 +1361,14 @@ impl SqliteCatalog {
                 }
             }
 
-            // Revalidate policy and alias generations before finalizing.
-            {
-                let reader = self.checkout_reader()?;
-                let current_meta = publication(&reader).map_err(persistence)?;
-                let current_alias_gen = super::aliases::read_alias_generation(&reader)?;
-                if current_meta.policy_generation != start_meta.policy_generation
-                    || current_alias_gen != start_alias_gen
-                {
-                    return Err(ContractError::StaleRevision);
-                }
-            }
             let digest_hex = hasher.finalize().to_hex().to_string();
-            let final_meta =
-                self.finalize_staging_manifest(manifest_id, &digest_hex, total_files as i64)?;
+            let final_meta = self.finalize_staging_manifest(
+                manifest_id,
+                &digest_hex,
+                total_files as i64,
+                Some(start_meta.policy_generation),
+                Some(start_alias_gen),
+            )?;
             Ok(SelectionFromQueryResult {
                 manifest_id,
                 digest_hex,

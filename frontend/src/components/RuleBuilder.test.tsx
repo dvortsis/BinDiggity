@@ -204,7 +204,13 @@ it("drags a part from the side into the rule and between its groups", async () =
     return new DOMRect(0, line(this), 500, line(last) - line(this) + 10);
   });
   document.elementFromPoint = (_x, y) => canvas.querySelectorAll("*")[Math.floor(y / 10)] ?? canvas;
-  const pointer = (type: string, target: EventTarget, y: number) => act(async () => { target.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 1, pointerType: "mouse", clientX: 50, clientY: y })); });
+  const PtrEvent = globalThis.PointerEvent ?? MouseEvent;
+  const pointer = (type: string, target: EventTarget, y: number) => act(async () => {
+    const fields = { isPrimary: true, pointerId: 1, pointerType: "mouse" };
+    const event = new PtrEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: 50, clientY: y, ...fields });
+    if (PtrEvent === MouseEvent) Object.assign(event, fields);
+    target.dispatchEvent(event);
+  });
   const slot = (index: number) => line(all(".rule-group [data-slot]")[index]) + 5;
   await pointer("pointerdown", named("Subject", ".rule-block"), 5000); await pointer("pointermove", window, slot(1));
   expect(all(".rule-ghost")).toHaveLength(1);

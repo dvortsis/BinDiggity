@@ -2,18 +2,20 @@ import { useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, u
 import { errorText, isHandedOver, type ApiClient } from "../api";
 import type { ActionKind, AttributeKey, ContentType, DecimalId, FacetDimension, FileRowDto, GroupHeadingDto, NewsgroupDto, Presentation, SelectionResponse, SetRowDto, SortKey, ThreadLevelSpec, ThreadPathSegment } from "../contracts";
 import { DEFAULT_THREAD_LEVELS, buildDefaultQueryAst } from "../contracts";
-import { QueryControls, clearBrowseFilters, type BrowseQuery, type ToolbarPlace } from "./BrowseQueryControls";
+import { QueryControls, clearBrowseFilters, contentTypes, type BrowseQuery, type ToolbarPlace } from "./BrowseQueryControls";
+import { catalogQuery } from "./clutter";
+import { TrayRow } from "./backgroundWork";
 import { countLabel, policyKey, totalLabel, rowKey, resolveSelectionFiles, useBrowsePage, type BrowsePage, type Place } from "./browseCatalog";
-import { downloadStatus, QUEUING, FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge, useOperation } from "./FileDetails";
+import { downloadStatus, QUEUING, ArchiveToggle, FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge, useOperation } from "./FileDetails";
 import { VideoStill } from "./VideoStill";
 import { loadInView } from "./inView";
-import { takeTurns } from "../turns";
+import { askAgain, takeTurns } from "../turns";
 import { hasPictures, isListThumbnails, LIST_THUMBNAILS, type ListThumbnails } from "./listThumbnails";
 import { checkResult } from "./ContentChecks";
 import { ConfirmButton } from "./ConfirmButton";
 import { DEFAULT_CLICKS, type ClickActions, type FileClick, type SetClick } from "./clickActions";
 import { openMenu, openMenuBelow, usePageMenu } from "./contextMenu";
-import { filesOfGroup, headingLabel, isGrouped } from "./grouping";
+import { filesOfGroup, headingLabel, isGrouped, segments } from "./grouping";
 import { threadDownload, type ThreadOrigin } from "./threadRows";
 import { filesOfBranch, headingKey, headingMarks, knownGroups, MarkBox, shownFiles } from "./groupSelection";
 import { groupCopies, headingFacts, onlyGroup, useItemMenus } from "./itemMenus";
@@ -78,6 +80,7 @@ export interface BrowseViewProps {
   /** Reads the list again in place, from its button and the menu. */
   refresh?: ViewRefresh;
   onStatus: (message: string) => void;
+  onBranchSelection?: (selection: BranchSelection, response: Awaited<ReturnType<ApiClient["createSelectionFromQuery"]>>) => void;
   onFollowGroup: () => void;
   onProviders: () => void;
   initialSelection?: readonly DecimalId[];
@@ -103,13 +106,63 @@ export function selectionQueryKey({ levels: _, opened: __, ...query }: BrowseQue
 }
 
 /** What the list draws: the files and sets, and the headings between them. */
-type Entry = Row | GroupHeadingDto;
+type Entry = Row | GroupHeadingDto | { archiveId: DecimalId; member: FileRowDto; members: FileRowDto[] };
 const isHeading = (entry: Entry): entry is GroupHeadingDto => "path" in entry;
-const entryKey = (entry: Entry) => isHeading(entry) ? headingRow(entry) : rowKey(entry);
+const entryKey = (entry: Entry) => isHeading(entry) ? headingRow(entry) :
+  "archiveId" in entry ? `part/${entry.archiveId}/${entry.member.file_id}` : rowKey(entry);
 
 /** The server names the files of a group up to this number. */
 const MOST_FILES = 100_000;
-interface FrozenManifest extends SelectionResponse { thread?: ReturnType<typeof threadDownload>; kind: ActionKind; count: number }
+type Thread = ReturnType<typeof threadDownload>;
+export interface BranchSelection {
+  kind: "download_matching";
+  label: string;
+  thread: Thread;
+  query: Parameters<ApiClient["queryGrouped"]>[0];
+  options: Parameters<ApiClient["queryGrouped"]>[1];
+}
+type FrozenManifest = Omit<SelectionResponse, "digest_hex" | "meta"> & {
+  thread?: Thread; kind: ActionKind; count: number; branchSelection?: BranchSelection;
+};
+export type BranchManifest = FrozenManifest & { branchSelection: BranchSelection };
+
+/** The manifest response gives totals only. Thread destinations need the physical IDs,
+ * so read the same branch in pages on confirmation (the group IDs endpoint caps at 100k). */
+async function enqueueFrozen(client: ApiClient, manifest: FrozenManifest) {
+  let { thread } = manifest;
+  if (manifest.branchSelection) {
+    const { query, options, thread: destination } = manifest.branchSelection;
+    const ids = new Set<DecimalId>();
+    let cursor: string | null = null;
+    for (let turn = 0; ; turn++) {
+      const page = await client.queryGrouped({ ...query, ast: { ...query.ast, page_size: 5000 }, cursor }, options);
+      if (page.pending) { await askAgain(turn); continue; }
+      for (const row of page.items) if ("file_id" in row) ids.add(row.file_id);
+      if (!page.next_cursor) break;
+      if (cursor === page.next_cursor) throw new Error("The branch did not advance. Try again.");
+      cursor = page.next_cursor;
+    }
+    if (ids.size !== manifest.count) throw new Error("The branch changed. Prepare the download again.");
+    thread = { ...destination, starts: [{ ...destination.starts[0], files: [...ids] }] };
+  }
+  const receipt = await (thread ? client.enqueueManifestDownload(manifest.manifest_id, thread) : client.enqueueManifestDownload(manifest.manifest_id));
+  return isHandedOver(receipt) ? QUEUING : downloadStatus(receipt, `Queued ${plural(receipt.jobs.length, "download")}.`);
+}
+
+/** A prepared branch can finish after the reader has left Browse. */
+export function BranchQuestion({ client, manifest, onStatus, onDismiss, onRefresh }: {
+  client: ApiClient; manifest: BranchManifest; onStatus: (message: string) => void; onDismiss: () => void; onRefresh: () => void;
+}) {
+  const { busy, run, error, pending } = useOperation();
+  return <TrayRow label="Download branch" phase="question" title={`${manifest.branchSelection.label} · ${describeManifest(manifest)}`}
+    actions={<><button type="button" className="primary-btn" disabled={busy || !manifest.count}
+      onClick={() => void run(async () => {
+        onStatus(await enqueueFrozen(client, manifest)); onDismiss(); onRefresh();
+      }, "Preparing download folders")}>Start download</button>
+      <button type="button" disabled={busy} onClick={onDismiss}>Cancel</button></>}>
+    {error ? <span role="alert">{error}</span> : pending}
+  </TrayRow>;
+}
 const NO_IDS: readonly DecimalId[] = [];
 /** The value, when all have the same. */
 function shared(values: readonly (string | null | undefined)[]) { return values.length && values.every(value => value === values[0]) ? values[0] ?? "" : ""; }
@@ -119,6 +172,7 @@ function merge(old: readonly DecimalId[], ids: readonly DecimalId[], on: boolean
   return old.filter(id => !gone.has(id));
 }
 function rowId(row: Row) { return "file_id" in row ? row.file_id : row.set_id; }
+function memberIdsOf(row: FileRowDto) { return row.collapsed_archive?.member_file_ids ?? [row.file_id]; }
 function rowName(row: Row) { return "file_id" in row ? fileName(row) : row.title ?? "Set " + row.set_id; }
 /** What a frozen selection will do, before it is started. */
 function leftOut(m: FrozenManifest) { return (m.excluded_blocked_count ?? 0) + (m.excluded_hidden_count ?? 0); }
@@ -139,7 +193,7 @@ const COLUMNS: { id: string; label: string; field?: AttributeKey; first?: SortKe
   { id: "status", label: "Status", field: "completeness", first: "asc" }, { id: "actions", label: "Actions" },
 ];
 const VIEW_KEY = "bindiggity.browseView";
-function savedView(): { size: number; collapse: boolean; collapseArchives: boolean; rows: ListThumbnails } {
+export function savedView(): { size: number; collapse: boolean; collapseArchives: boolean; rows: ListThumbnails } {
   try {
     const { size, collapse, collapseArchives, rows } = JSON.parse(localStorage.getItem(VIEW_KEY) ?? "{}") as { size?: unknown; collapse?: unknown; collapseArchives?: unknown; rows?: unknown };
     return { size: typeof size === "number" && size >= 160 && size <= 340 ? size : 236, collapse: collapse === true, collapseArchives: collapseArchives === true, rows: isListThumbnails(rows) ? rows : "none" };
@@ -295,6 +349,7 @@ function Results(props: BrowseViewProps & {
   const fileIds = useMemo(() => (result?.items ?? []).flatMap(row => "file_id" in row ? [row.file_id] : []), [result]);
   const statuses = useFileStatuses(client, presentation === "threaded" ? NO_IDS : fileIds);
   const [unfolded, setUnfolded] = useState<ReadonlySet<DecimalId>>(new Set());
+  const [expandedArchives, setExpandedArchives] = useState<ReadonlySet<DecimalId>>(new Set());
   const { items, entries, places, copies } = useMemo(() => {
     const rows = result?.items ?? [], headings = result?.headings ?? [];
     const items: Row[] = [], entries: Entry[] = [], copies: ReturnType<typeof collapseDuplicates<Row>>["hidden"] = new Map();
@@ -302,18 +357,24 @@ function Results(props: BrowseViewProps & {
     for (let at = 0, next = 0; at < rows.length || next < headings.length;) {
       while (next < headings.length && headings[next].at <= at) entries.push(headings[next++]);
       const until = next < headings.length ? Math.min(headings[next].at, rows.length) : rows.length;
-      const folded = collapseDuplicates(rows.slice(at, until), row => props.collapse && "file_id" in row ? statuses.get(row.file_id) : undefined);
+      const folded = collapseDuplicates(rows.slice(at, until), row => props.collapse && "file_id" in row && !row.collapsed_archive ? statuses.get(row.file_id) : undefined);
       for (const row of folded.rows) {
         const hidden = folded.hidden.get(row);
         if (hidden) copies.set(row, hidden);
-        for (const shown of unfolded.has(rowId(row)) ? [row, ...hidden?.copies ?? []] : [row]) { items.push(shown); entries.push(shown); }
+        for (const shown of unfolded.has(rowId(row)) ? [row, ...hidden?.copies ?? []] : [row]) {
+          items.push(shown); entries.push(shown);
+          if (presentation === "details" && "file_id" in shown && shown.collapsed_archive && expandedArchives.has(shown.file_id)) {
+            const { members } = shown.collapsed_archive;
+            for (const member of members) entries.push({ archiveId: shown.file_id, member, members });
+          }
+        }
       }
       at = until;
       // A heading after the last file, which a list read during a crawl can have.
       if (at === rows.length) while (next < headings.length) entries.push(headings[next++]);
     }
     return { items, entries, places: new Map(items.map((row, index) => [row, index])), copies };
-  }, [result, props.collapse, statuses, unfolded]);
+  }, [result, props.collapse, statuses, unfolded, presentation, expandedArchives]);
   const threadShape = props.threadLevels?.map(level => level.key).join("/");
   const origins = useMemo(() => new Map<DecimalId, ThreadOrigin>(), [threadShape]);
   const [selected, setSelected] = useState<readonly DecimalId[]>(props.initialSelection);
@@ -321,7 +382,9 @@ function Results(props: BrowseViewProps & {
   const totalSelected = selected.length + singletons.length;
   const selectedIds = useMemo(() => new Set(selected), [selected]);
   const singletonIds = useMemo(() => new Set(singletons), [singletons]);
-  const isSelected = (row: Row) => (query.ast.projection === "sets" && "file_id" in row ? singletonIds : selectedIds).has(rowId(row));
+  const isSelected = (row: Row) => "file_id" in row
+    ? memberIdsOf(row).every(mid => (query.ast.projection === "sets" ? singletonIds : selectedIds).has(mid))
+    : selectedIds.has(row.set_id);
   const known = knownGroups(client, JSON.stringify([selectionQueryKey(query), presentation === "threaded"
     ? [props.allTypes, props.threadLevels?.map(level => level.key)] : query.levels?.map(level => level.key)]));
   const marks = useMemo(() => result?.headings?.length ? headingMarks(result, selectedIds, known) : null, [result, selectedIds, known]);
@@ -362,7 +425,7 @@ function Results(props: BrowseViewProps & {
   // The narrowest column the grid allows (`.items-grid` and `.items-gallery` in workspace.css).
   const tileWidth = presentation === "details" ? LIST_THUMBNAILS.find(({ id }) => id === props.rows)!.width :
     presentation === "gallery" ? props.size * 1.45 : props.size;
-  const visibleActive = items.some(r => rowKey(r) === active) ? active : items[0] && rowKey(items[0]);
+  const visibleActive = entries.some(entry => entryKey(entry) === active) ? active : items[0] && rowKey(items[0]);
   const pinned = entries.findIndex(entry => entryKey(entry) === visibleActive);
   /** The title of the page names the sender already. */
   const oneSender = !!query.opened?.parts.some(isOneSender);
@@ -371,10 +434,7 @@ function Results(props: BrowseViewProps & {
     setSelected(prev => prev.includes(id) ? prev.filter(value => value !== id) : [...prev, id]); setNotice(null); props.onManifest(null);
   }
   function toggleRow(row: Row) {
-    if (query.ast.projection === "sets" && "file_id" in row) {
-      setSingletons(ids => ids.includes(row.file_id) ? ids.filter(id => id !== row.file_id) : [...ids, row.file_id]);
-      setNotice(null); props.onManifest(null);
-    } else toggle(rowId(row));
+    selectRows([row], !isSelected(row));
   }
   const { place, waiting } = page;
   function readPlace(): Place {
@@ -406,11 +466,11 @@ function Results(props: BrowseViewProps & {
   }
   const awaited = useRef<string | null>(null);
   function focus(key: string | null | undefined) {
-    const entry = Array.from(list.current?.querySelectorAll<HTMLElement>("[data-result]") ?? [])
+    const entry = Array.from(list.current?.querySelectorAll<HTMLElement>("[data-row-key]") ?? [])
       .find(el => el.dataset.rowKey === key);
     if (entry) { entry.focus(); entry.scrollIntoView?.({ block: "nearest" }); }
     // A long list draws only what is near the screen, and always the active row.
-    else if (key && key !== active && items.some(row => rowKey(row) === key)) { awaited.current = key; setActive(key); }
+    else if (key && key !== active && entries.some(entry => entryKey(entry) === key)) { awaited.current = key; setActive(key); }
   }
   useLayoutEffect(() => {
     if (awaited.current === null || awaited.current !== active) return;
@@ -485,8 +545,8 @@ function Results(props: BrowseViewProps & {
   /** Selects or clears every row of this page. */
   function selectPage(on: boolean) { selectRows(items, on); }
   function selectRows(some: readonly Row[], on: boolean) {
-    const files = some.filter((row): row is FileRowDto => "file_id" in row && query.ast.projection === "sets").map(row => row.file_id);
-    const rows = some.filter(row => query.ast.projection === "files" || "set_id" in row).map(rowId);
+    const files = some.filter((row): row is FileRowDto => "file_id" in row && query.ast.projection === "sets").flatMap(memberIdsOf);
+    const rows = some.flatMap(row => "set_id" in row ? [row.set_id] : query.ast.projection === "files" ? memberIdsOf(row) : []);
     setSelected(old => merge(old, rows, on)); setSingletons(old => merge(old, files, on)); setNotice(null); props.onManifest(null);
   }
   /** Selects or clears a whole group. `shown` holds its files when all of them are in the list, and otherwise the server names them. */
@@ -515,7 +575,10 @@ function Results(props: BrowseViewProps & {
     }).finally(() => { if (current()) setSelecting(old => { const next = new Map(old); next.delete(key); return next; }); });
   }
   function selectHeading(heading: GroupHeadingDto, on: boolean) {
-    const shown = shownFiles(result!, result!.headings!.indexOf(heading));
+    const representatives = shownFiles(result!, result!.headings!.indexOf(heading));
+    const archives = new Map(result!.items.flatMap(row => "file_id" in row && row.collapsed_archive
+      ? [[row.file_id, memberIdsOf(row)] as const] : []));
+    const shown = [...new Set(representatives.flatMap(id => archives.get(id) ?? [id]))];
     // While the groups are still being counted, a group has more files than its heading says.
     const complete = !result!.pending && shown.length >= heading.file_count;
     selectGroup(headingKey(heading), heading.file_count, complete ? shown : null, () => filesOfGroup(client, query, heading.path, result!.headings), on);
@@ -535,12 +598,25 @@ function Results(props: BrowseViewProps & {
     document.addEventListener("keydown", escape);
     return () => document.removeEventListener("keydown", escape);
   });
+  // Expanded volumes are navigable entries, but never change selection range or page counts.
+  function moveInTable(e: KeyboardEvent<HTMLElement>, key: string) {
+    const down = e.key === "ArrowDown" || (singleChar && e.key === "j");
+    const up = e.key === "ArrowUp" || (singleChar && e.key === "k");
+    if (!down && !up && e.key !== "Home" && e.key !== "End") return false;
+    const step = up || e.key === "End" ? -1 : 1;
+    let at = e.key === "Home" ? 0 : e.key === "End" ? entries.length - 1 : entries.findIndex(entry => entryKey(entry) === key) + step;
+    while (entries[at] && isHeading(entries[at])) at += step;
+    if (entries[at]) focus(entryKey(entries[at]));
+    e.preventDefault();
+    return true;
+  }
   function keydown(e: KeyboardEvent<HTMLElement>, index: number) {
     const navigation = e.key.startsWith("Arrow") || (singleChar && (e.key === "j" || e.key === "k"));
     if (ignoreKey(e.nativeEvent, navigation) || e.altKey || e.ctrlKey || e.shiftKey) return;
     if (e.key === "Escape" && totalSelected && !busy) { e.preventDefault(); clearSelection(); return; }
     if (e.target !== e.currentTarget) return;
     const item = items[index];
+    if (presentation === "details" && moveInTable(e, rowKey(item))) return;
     if (e.key === " " || (singleChar && e.key === "x")) { if (!busy) toggleRow(item); }
     else if (e.key === "Enter") open(item);
     else if (e.key === "Home" || e.key === "End") focus(rowKey(items[e.key === "Home" ? 0 : items.length - 1]));
@@ -564,14 +640,8 @@ function Results(props: BrowseViewProps & {
     const members = selectionProjection === "sets" && selected.length && result
       ? await resolveSelectionFiles(client, query, result.meta, selected, kind, current) : selected;
     const ids = [...new Set([...members, ...singletons])];
-    // Expand collapsed archive representatives so actions apply to all physical parts.
-    const expanded = ids.flatMap(id => {
-      const match = items.find((row): row is FileRowDto => "file_id" in row && row.file_id === id);
-      return match?.collapsed_archive ? match.collapsed_archive.member_file_ids : [id];
-    });
-    const finalIds = [...new Set(expanded)];
-    if (!finalIds.length) throw new Error("No files match the selection.");
-    return finalIds;
+    if (!ids.length) throw new Error("No files match the selection.");
+    return ids;
   }
   function collectSelected() {
     menus.collect?.({ files: () => selectedFiles("download_entire_set"), count: selectionProjection === "files" ? selected.length : null,
@@ -600,8 +670,7 @@ function Results(props: BrowseViewProps & {
       props.onStatus(isHandedOver(outcome) ? "The downloaded copies are being deleted in the background." : `Deleted ${plural(outcome.changed, "local copy", "local copies")}.` + (outcome.failed_local_paths?.length ?
         ` ${outcome.failed_local_paths.length} could not be deleted.` : ""));
     } else {
-      const receipt = await (manifest.thread ? client.enqueueManifestDownload(manifest.manifest_id, manifest.thread) : client.enqueueManifestDownload(manifest.manifest_id));
-      props.onStatus(isHandedOver(receipt) ? QUEUING : downloadStatus(receipt, `Queued ${plural(receipt.jobs.length, "download")}.`));
+      props.onStatus(await enqueueFrozen(client, manifest));
     }
     props.onManifest(null);
     props.onRefresh();
@@ -668,6 +737,23 @@ function Results(props: BrowseViewProps & {
   }
   function renderEntry(entry: Entry) {
     if (isHeading(entry)) return renderHeading(entry);
+    if ("archiveId" in entry) {
+      const { member, members } = entry, posted = member.post_date_utc;
+      const key = entryKey(entry), name = fileName(member);
+      return <tr key={key} className="archive-member"><td className="col-select" />
+        <th scope="row"><span className="cell-name">
+          <button type="button" className="file-title" title={name} aria-label={`Preview archive part ${name}`} data-row-key={key}
+            onFocus={() => { setActive(key); props.onActiveItem(member); }}
+            onKeyDown={e => {
+              if (!e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !ignoreKey(e.nativeEvent, true)) moveInTable(e, key);
+            }} onClick={() => props.onPreview(member, members)}>{name}</button>
+        </span><span className="cell-status"><FileProblems file={member} /></span></th>
+        <td className="col-type">{member.extension?.toUpperCase() || "—"}</td>
+        <td className="col-size">{fileSize(member, statuses.get(member.file_id)) ?? "—"}</td>
+        <td className="col-posted" title={posted === null ? undefined : formatUtc(posted)}>{posted === null ? "—" : relativeAge(posted)}</td>
+        <td className="col-sender">{member.normalized_sender ? senderName(member.normalized_sender) : "—"}</td>
+        <td className="col-status" /><td className="col-actions" /></tr>;
+    }
     const index = places.get(entry)!;
     return "set_id" in entry
       ? <SetCard key={rowKey(entry)} set={entry} index={index} render={renderItem} client={client} showIcons={props.showFileTypeIcons} width={tileWidth} />
@@ -685,6 +771,9 @@ function Results(props: BrowseViewProps & {
         onClick={() => setUnfolded(old => { const next = new Set(old); if (!next.delete(id)) next.add(id); return next; })}>+{copyInfo.copies.length} {copyInfo.copies.length === 1 ? "copy" : "copies"}</button>}</>;
     const checked = isSelected(item);
     const check = <input type="checkbox" disabled={busy} aria-label={`Select ${file ? "file" : "set"} ${name}`}
+      ref={file?.collapsed_archive ? input => {
+        if (input) input.indeterminate = !checked && memberIdsOf(file).some(mid => (query.ast.projection === "sets" ? singletonIds : selectedIds).has(mid));
+      } : undefined}
       checked={checked} onChange={event => {
         const { shiftKey } = event.nativeEvent as globalThis.MouseEvent;
         if (!shiftKey || !selectByClick({ shiftKey, ctrlKey: false, metaKey: false }, item)) { toggleRow(item); rangeStart.current = rowKey(item); }
@@ -697,14 +786,10 @@ function Results(props: BrowseViewProps & {
     const partial = set && set.matching_count < set.eligible_count ? `${set.matching_count.toLocaleString()} of ${set.eligible_count.toLocaleString()} match` : null;
     // Only a problem is worth a badge. Nearly every file is complete and available.
     const archive = file?.collapsed_archive;
-    const archiveBadges = archive ? <>
-      <span className="pill" title={`${archive.present_count} archive parts collapsed`}>{plural(archive.present_count, "part")}</span>
-      {archive.missing_count > 0 && <span className="badge badge-warning status-badge" role="note"
-        title={`Missing parts: ${archive.missing_parts.join(", ")}`}>Missing {plural(archive.missing_count, "part")}</span>}
-      {archive.has_duplicates && <span className="badge badge-warning status-badge" role="note">Duplicate parts</span>}
-      {archive.unknown_completeness && <span className="badge status-badge tone-neutral" role="note">Completeness unknown</span>}
-    </> : null;
-    const problems = file ? <><FileProblems file={file} />{archiveBadges}{evidenceBadges}</> : partial && <span className="badge badge-info">{partial}</span>;
+    const expanded = expandedArchives.has(id);
+    const disclosure = archive && <ArchiveToggle name={archive.base_name || name} expanded={expanded}
+      onToggle={() => setExpandedArchives(old => { const next = new Set(old); if (!next.delete(id)) next.add(id); return next; })} />;
+    const problems = file ? <><FileProblems file={file} />{evidenceBadges}</> : partial && <span className="badge badge-info">{partial}</span>;
     const title = file ? <button type="button" className="file-title" aria-label={`Preview ${name}`} title={name}
       onClick={event => click(event, item)}>{name}</button> : <span className="set-title" title={name}>{name}</span>;
     const actions = <div className="card-actions">
@@ -731,13 +816,16 @@ function Results(props: BrowseViewProps & {
       onFocus: () => { setActive(key); props.onActiveItem(item); },
       onKeyDown: (e: KeyboardEvent<HTMLElement>) => keydown(e, index) };
     if (presentation === "details") return <tr key={id} {...attrs} ref={cardRef as React.Ref<HTMLTableRowElement>}><td className="col-select">{check}</td>
-      <th scope="row"><span className="cell-name">{props.rows !== "none" ? <span className="row-picture">{file ?? lead
+      <th scope="row"><span className="cell-name">
+        {disclosure}
+        {props.rows !== "none" ? <span className="row-picture">{file ?? lead
         ? <Thumb file={(file ?? lead)!} client={client} showIcons={props.showFileTypeIcons} width={tileWidth} /> : <LayersIcon />}</span>
-        : file ? <FileTypeIcon file={file} showIcons={props.showFileTypeIcons} /> : <LayersIcon />}{title}</span></th>
+        : file ? <FileTypeIcon file={file} showIcons={props.showFileTypeIcons} /> : <LayersIcon />}{title}</span>
+        {archive && <span className="cell-status">{problems}</span>}</th>
       <td className="col-type">{type}</td><td className="col-size">{size ?? "—"}</td>
       <td className="col-posted" title={posted === null ? undefined : formatUtc(posted)}>{posted === null ? "—" : relativeAge(posted)}</td>
       <td className="col-sender" title={sender ?? undefined}>{sender ? senderName(sender) : set?.set_tag ?? "—"}</td>
-      <td className="col-status"><span className="cell-status">{problems}</span></td>
+      <td className="col-status">{!archive && <span className="cell-status">{problems}</span>}</td>
       <td className="col-actions">{actions}</td></tr>;
     const facts = [posted !== null ? relativeAge(posted) : null, file ? type !== "—" && type : null, size].filter(Boolean);
     const origin = [oneSender ? null : sender ? senderName(sender) : set && sample === null ? "…" : "Unknown sender", scopeGroup ? null : set?.set_tag].filter(Boolean).join(" · ");
@@ -751,7 +839,14 @@ function Results(props: BrowseViewProps & {
         <strong className="card-title">{title}</strong>
         {origin && <span className="card-origin" title={sender ?? undefined}>{origin}</span>}
         <div className="card-facts">{facts.map((fact, i) => <span key={i}>{fact}</span>)}</div>
-        <div className="card-evidence">{problems}</div>
+        <div className="card-evidence">{disclosure}{problems}</div>
+        {archive && expanded && <ul className="archive-parts" aria-label={`Parts of ${archive.base_name || name}`}>
+          {archive.members.map(member => <li className="archive-member" key={member.file_id}>
+            <button type="button" className="file-title" aria-label={`Preview archive part ${fileName(member)}`}
+              onDoubleClick={event => event.stopPropagation()} onClick={() => props.onPreview(member, archive.members)}>{fileName(member)}</button>
+            <span className="cell-status"><FileProblems file={member} /></span>
+          </li>)}
+        </ul>}
       </div>
     </article>;
   }
@@ -790,25 +885,27 @@ function Results(props: BrowseViewProps & {
       onDownloadBranch={(path, count, origin) => {
         if (count > MOST_FILES && typeof client.createSelectionFromQuery === "function") {
           void aside(async () => {
-            const label = origin.label ?? `Branch (${count.toLocaleString()} files)`;
-            const created = await client.createSelectionFromQuery({
-              action_kind: "download_matching",
-              query: { ast: { ...query.ast, ...(props.allTypes ? {} : {}) }, search_phrase: query.phrase || null, branch: query.branch },
-              options: {
-                levels: [],
-                within: path,
-                evaluated_at_utc_secs: Math.floor(Date.now() / 1000),
-                timezone_offset_secs: -new Date().getTimezoneOffset() * 60,
-              },
-              expected_catalog_revision: result?.meta.catalog_revision,
-              expected_policy_generation: result?.meta.policy_generation,
-              label,
-            });
-            if ("work" in created) {
-              props.onStatus(`Queued large selection (${count.toLocaleString()} files) in Jobs.`);
-            } else {
-              props.onManifest({ ...created, kind: "download_matching", count: created.total_files });
-            }
+            const request = catalogQuery(query), { ast } = request;
+            const within = [...segments(query.within), ...path];
+            const named = within.find(part => part.key === "content_type")?.value;
+            // As in filesOfBranch, the catalog accepts one concrete file type per query.
+            const types = props.allTypes ? contentTypes.filter(type => !named || type === named) : [ast.content_type];
+            const thread = threadDownload(ast, props.threadLevels ?? DEFAULT_THREAD_LEVELS, [], new Map());
+            thread.starts.push({ ...origin, files: [] });
+            const options = { levels: [], within, evaluated_at_utc_secs: ast.evaluated_at_utc_secs, timezone_offset_secs: ast.timezone_offset_secs };
+            await Promise.all(types.map(async content_type => {
+              const label = (origin.label ?? "Branch") + (types.length > 1 ? ` · ${TYPE_NAMES[content_type]}` : "");
+              const selection: BranchSelection = { kind: "download_matching", label, thread, options,
+                query: { ...request, ast: { ...ast, content_type, projection: "files", set_gate: null } } };
+              const created = await client.createSelectionFromQuery({
+                action_kind: selection.kind, query: selection.query, options, label,
+                expected_catalog_revision: result?.meta.catalog_revision,
+                expected_policy_generation: result?.meta.policy_generation,
+              });
+              if (props.onBranchSelection) props.onBranchSelection(selection, created);
+              else if (!("work" in created)) props.onManifest({ ...created, kind: selection.kind, count: created.total_files, thread, branchSelection: selection });
+              if ("work" in created) props.onStatus(`Queued large selection from “${label}” in Jobs.`);
+            }));
           });
         } else {
           void aside(() => freeze("download_matching", { path, origin }));

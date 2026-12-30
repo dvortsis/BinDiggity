@@ -53,6 +53,7 @@ pub(crate) struct NetworkWaits {
 /// What may not be claimed now.
 pub(crate) struct HeldNow {
     pub downloads: bool,
+    pub crawls: bool,
     /// Providers whose crawls wait.
     pub providers: HashSet<ProviderEndpointId>,
     pub jobs: Vec<JobId>,
@@ -73,6 +74,7 @@ pub(crate) enum CrawlWait {
     Paused,
     Offline,
     QuietHours,
+    LowDisk,
 }
 
 impl NetworkWaits {
@@ -111,7 +113,8 @@ impl NetworkWaits {
         if absent {
             let retry_at = now.saturating_add(i64::from(p.retry_delay_minutes) * 60);
             let window_end = post.saturating_add(i64::from(p.retry_window_minutes) * 60);
-            return (retries < 3 && retry_at <= window_end).then_some((retry_at, retries + 1));
+            return (p.retry_delay_minutes > 0 && retry_at <= window_end)
+                .then_some((retry_at, retries.saturating_add(1)));
         }
         let ready = post.saturating_add(i64::from(p.min_post_age_minutes) * 60);
         (p.min_post_age_minutes > 0 && ready > now).then_some((ready, retries))
@@ -208,6 +211,13 @@ impl JobRunner {
 
     pub(crate) fn held_now(&self) -> HeldNow {
         let pools = self.media_coordinator.pools();
+        let storage = self.media_coordinator.storage_root();
+        let low_download_disk = storage.as_ref().is_some_and(|root| {
+            bindiggity_engine::storage::lifecycle::downloads_disk_is_low(root.downloads_path())
+        });
+        let crawls = storage
+            .as_ref()
+            .is_some_and(|root| bindiggity_engine::storage::lifecycle::disk_is_low(root.path()));
         let mut waits = self.waits();
         let lost: HashSet<_> = pools
             .iter()
@@ -224,11 +234,9 @@ impl JobRunner {
             .retain(|_, (_, until)| *until + LONGEST_JOB_PAUSE > now);
         let put_off = waits.put_off.iter().filter(|(_, p)| p.1 > now);
         let paused = pools.iter().map(|pool| pool.endpoint_id());
-        let low_download_disk = self.media_coordinator.storage_root().is_some_and(|root| {
-            bindiggity_engine::storage::lifecycle::downloads_disk_is_low(root.downloads_path())
-        });
         HeldNow {
             downloads: waits.is_paused(None) || low_download_disk,
+            crawls,
             providers: paused
                 .filter(|&id| lost.contains(&id) || waits.is_paused(Some(id)))
                 .collect(),
@@ -252,16 +260,18 @@ impl JobRunner {
         }
         let coordinator = Coordinator(&self.catalog);
         let schedule = store.load()?;
+        let held = self.held_now();
         let everything = if coordinator.is_paused_all()? {
             Some(CrawlWait::Paused)
         } else if coordinator.is_offline()? {
             Some(CrawlWait::Offline)
         } else if schedule.holds_queue(crate::automation::now()) {
             Some(CrawlWait::QuietHours)
+        } else if held.crawls {
+            Some(CrawlWait::LowDisk)
         } else {
             None
         };
-        let held = self.held_now();
         let reason = |scan: &OpenScan| {
             let of_group = |other: &&OpenScan| other.running && other.group_id == scan.group_id;
             if let Some(reason) = everything {
@@ -443,13 +453,23 @@ mod tests {
         assert_eq!(waits.propagation_deadline(id, now + 301, now, false), None);
         assert_eq!(waits.propagation_deadline(id, now + 301, now, true), None);
         assert_eq!(waits.propagation_deadline(id, now - 3601, now, true), None);
-        for retry in 1..=3 {
-            let wait = waits.propagation_deadline(id, now, now, true).unwrap();
-            assert_eq!(wait, (now + 600, retry));
+        waits.propagation.retry_window_minutes = 60;
+        let mut attempt = now;
+        for retry in 1..=6 {
+            let wait = waits.propagation_deadline(id, now, attempt, true).unwrap();
+            assert_eq!(wait, (attempt + 600, retry));
             waits.propagation_waits.insert(id, wait);
+            if retry == 1 {
+                assert!(waits.next_end().unwrap() <= Duration::from_secs(600));
+                assert_eq!(waits.propagation_wait_until_utc(id), Some(now + 600));
+            }
+            attempt = wait.0;
         }
-        assert!(waits.next_end().unwrap() <= Duration::from_secs(600));
-        assert_eq!(waits.propagation_wait_until_utc(id), Some(now + 600));
+        assert!(waits.next_end().unwrap() <= Duration::from_secs(3600));
+        assert_eq!(waits.propagation_wait_until_utc(id), Some(now + 3600));
+        assert_eq!(waits.propagation_deadline(id, now, now + 3001, true), None);
+        assert_eq!(waits.propagation_deadline(id, now, attempt, true), None);
+        waits.propagation.retry_delay_minutes = 0;
         assert_eq!(waits.propagation_deadline(id, now, now, true), None);
         waits.forget(id);
         assert_eq!(waits.next_end(), None);

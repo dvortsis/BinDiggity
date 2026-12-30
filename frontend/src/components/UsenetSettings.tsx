@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import type { ApiClient } from "../api";
 import type { ProviderDto, UsenetQolSettings } from "../contracts";
 import { useOperation } from "./FileDetails";
@@ -63,14 +63,17 @@ function SettingsForm({ tab, settings, providers, state }: {
   const title = titles[tab];
   const { provider_routing: routing, propagation_delay: delay, archive_trap_warnings: traps,
     clutter_hygiene: clutter, disk_and_io: disk } = settings;
-  const toggle = (label: string, name: string, checked: boolean) =>
-    <label className="check-row"><input type="checkbox" name={name} defaultChecked={checked} /> {label}</label>;
+  const prefix = useId();
+  const id = (name: string) => prefix + "-" + name;
+  const toggle = (label: string, name: string, checked: boolean, help?: string) =>
+    <label className="check-row" htmlFor={id(name)}><input id={id(name)} aria-describedby={help && id(help)} type="checkbox" name={name} defaultChecked={checked} /> {label}</label>;
   const number = (label: string, name: string, value: number | null, min: number, max: number, provider?: string) =>
-    <label>{label}<input type="number" name={name} min={min} max={max} step={1} required={provider === undefined}
+    <label htmlFor={id(name)}>{label}<input id={id(name)} aria-describedby={provider === undefined ? undefined : id("routing-help")} type="number" name={name} min={min} max={max} step={1} required={provider === undefined}
       aria-label={provider === undefined ? undefined : label + " for " + provider} defaultValue={value ?? ""} /></label>;
   const extensions = (label: string, name: string, list: string[]) =>
-    <label className="field wide">{label}<input type="text" name={name} defaultValue={list.join(", ")} />
-      <small>Up to 100 extensions without dots, separated by commas or spaces.</small></label>;
+    <div className="field wide"><label htmlFor={id(name)}>{label}</label>
+      <input id={id(name)} type="text" name={name} aria-describedby={id(name + "-help")} defaultValue={list.join(", ")} />
+      <small id={id(name + "-help")}>Up to 100 extensions without dots, separated by commas or spaces.</small></div>;
 
   function submit(data: FormData) {
     const checked = (key: string) => data.has(key);
@@ -105,10 +108,11 @@ function SettingsForm({ tab, settings, providers, state }: {
 
   return <form onChange={() => setDirty(true)} onSubmit={e => { e.preventDefault(); submit(new FormData(e.currentTarget)); }}>
     <fieldset className="provider-fields" disabled={state.saving || state.pending || state.stale}>
+      <legend className="visually-hidden">{title}</legend>
       {tab === "Providers" && <>
         {toggle("Use provider priority tiers", "tiers", routing.priority_tiers_enabled)}
         {toggle("Skip providers beyond their retention", "skip", routing.retention_skip_enabled)}
-        <small>Lower numbers go first. Leave a field blank to use the provider default.</small>
+        <small id={id("routing-help")}>Lower numbers go first. Leave a field blank to use the provider default.</small>
         {providers.map(({ endpoint_id: id, name }) => <div className="form-grid" key={id}>
           <h3 className="field-wide">{name}</h3>
           {number("Priority (0–99)", "priority-" + id, routing.overrides[id]?.priority ?? null, 0, 99, name)}
@@ -116,8 +120,8 @@ function SettingsForm({ tab, settings, providers, state }: {
         </div>)}
       </>}
       {tab === "Browsing" && <>
-        {toggle("Enable clutter filter", "clutter", clutter.enabled)}
-        <small>Choose what to hide. You can turn the filter off temporarily in Browse under Filters.</small>
+        {toggle("Enable clutter filter", "clutter", clutter.enabled, "clutter-help")}
+        <small id={id("clutter-help")}>Choose what to hide. You can turn the filter off temporarily in Browse under Filters.</small>
         {toggle("Hide tiny files", "tiny", clutter.hide_tiny_files)}
         {number("Maximum tiny file size (bytes)", "bytes", clutter.tiny_file_max_bytes, 1, 1073741824)}
         {toggle("Hide companion files", "companions", clutter.hide_companion_junk)}
@@ -130,8 +134,8 @@ function SettingsForm({ tab, settings, providers, state }: {
         {toggle("Warn about missing volumes in sets", "gaps", settings.volume_gap_detection.enabled)}
       </>}
       {tab === "Automation" && <>
-        {toggle("Enable propagation delay", "delay", delay.enabled)}
-        <small>Wait for new posts to reach providers before downloading. Retry missing articles within the window.</small>
+        {toggle("Enable propagation delay", "delay", delay.enabled, "delay-help")}
+        <small id={id("delay-help")}>Wait for new posts to reach providers before downloading. Retry missing articles within the window.</small>
         {number("Minimum post age (minutes)", "age", delay.min_post_age_minutes, 0, 1440)}
         {number("Retry window (minutes)", "window", delay.retry_window_minutes, 1, 1440)}
         {number("Retry delay (minutes)", "retry", delay.retry_delay_minutes, 1, 240)}

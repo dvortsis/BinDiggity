@@ -716,6 +716,14 @@ fn leaves(
         .map_err(persistence)
 }
 
+struct LeafCount(u64);
+
+impl Held for LeafCount {
+    fn held_bytes(&self) -> usize {
+        size_of::<Self>()
+    }
+}
+
 impl Held for ThreadNodesResponse {
     fn held_bytes(&self) -> usize {
         self.files
@@ -911,7 +919,10 @@ impl SqliteCatalog {
                 drop(reader);
                 let key = spec.key(
                     "thread-files",
-                    &format!("{:?}/{:?}/{limit}", req.leaf_sort_keys, req.cursor),
+                    &format!(
+                        "{:?}/{:?}/{limit}|alias={alias_gen}",
+                        req.leaf_sort_keys, req.cursor
+                    ),
                     meta.policy_generation,
                 );
                 let index = Arc::clone(&self.file_index);
@@ -924,56 +935,54 @@ impl SqliteCatalog {
                 } else {
                     wait.large
                 };
-                let generation = meta.policy_generation;
-                let found =
-                    self.aggregates
-                        .get(key, Rank::List, meta.clone(), patience, move |db| {
-                            let current = publication(db).map_err(persistence)?;
-                            if current.policy_generation != generation
-                                || super::aliases::read_alias_generation(db)? != alias_gen
-                            {
-                                return Err(ContractError::StaleRevision);
-                            }
-                            if let Some(c) = &cursor {
-                                c.check(&current)?;
-                            }
-                            if let Some(offset) = window {
-                                let (mut pop, source) = owned.cheapest(db)?;
-                                let total = pop.count(db, &source)?;
-                                let files =
-                                    leaves(db, &mut pop, &source, &request, Some((limit, offset)))?;
-                                super::list_jobs::read(files.len() as u64);
-                                let end = offset.saturating_add(limit);
-                                return Ok(ThreadNodesResponse {
-                                    next_cursor: ((end as u64) < total).then(|| {
-                                        format!(
-                                            "{}:{}:{end}",
-                                            current.catalog_revision, current.policy_generation
-                                        )
-                                    }),
-                                    meta: current,
-                                    total_distinct: total,
-                                    kind: "files".into(),
-                                    branches: vec![],
-                                    files,
-                                    pending: false,
-                                    sizes_pending: false,
-                                    total_is_exact: true,
-                                });
-                            }
-                            let size = ScopeSize::of(db, &owned)?
-                                .ok_or_else(|| persistence("missing scope"))?;
-                            leaf_page(
-                                db,
-                                &index,
-                                &size,
-                                &owned,
-                                &request,
-                                cursor.clone(),
-                                &current,
-                                around.as_deref(),
-                            )
-                        })?;
+                let found = self.aggregates.get_checked(
+                    key,
+                    Rank::List,
+                    meta.clone(),
+                    alias_gen,
+                    patience,
+                    move |db, current| {
+                        if let Some(c) = &cursor {
+                            c.check(&current)?;
+                        }
+                        if let Some(offset) = window {
+                            let (mut pop, source) = owned.cheapest(db)?;
+                            let total = pop.count(db, &source)?;
+                            let files =
+                                leaves(db, &mut pop, &source, &request, Some((limit, offset)))?;
+                            super::list_jobs::read(files.len() as u64);
+                            let end = offset.saturating_add(limit);
+                            return Ok(ThreadNodesResponse {
+                                next_cursor: ((end as u64) < total).then(|| {
+                                    format!(
+                                        "{}:{}:{end}",
+                                        current.catalog_revision, current.policy_generation
+                                    )
+                                }),
+                                meta: current,
+                                total_distinct: total,
+                                kind: "files".into(),
+                                branches: vec![],
+                                files,
+                                pending: false,
+                                sizes_pending: false,
+                                total_is_exact: true,
+                            });
+                        }
+                        let size = ScopeSize::of(db, &owned)?
+                            .ok_or_else(|| persistence("missing scope"))?;
+                        leaf_page(
+                            db,
+                            &index,
+                            &size,
+                            &owned,
+                            &request,
+                            cursor.clone(),
+                            &current,
+                            around.as_deref(),
+                        )
+                    },
+                )?;
                 let Some(found) = found else {
                     return Ok(ThreadNodesResponse {
                         meta,
@@ -1015,12 +1024,37 @@ impl SqliteCatalog {
                 } else {
                     wait
                 };
-                let summary = self
-                    .with_reader(|db| self.summary(db, spec, required_size()?, &meta, &[], wait))?;
-                answer.total_distinct = summary.total;
-                answer.total_is_exact = summary.total_is_exact;
+                // The generic file summary key omits aliases. All pages of this
+                // branch share a count only while its membership rules match.
+                let size = required_size()?;
+                let (rank, wait) = if size.files <= super::browse::SMALL {
+                    (Rank::Small, wait.small)
+                } else {
+                    (Rank::Beside, wait.large)
+                };
+                let key = spec.key(
+                    "thread-count",
+                    &format!("alias={alias_gen}"),
+                    meta.policy_generation,
+                );
+                let index = Arc::clone(&self.file_index);
+                let count = self.aggregates.get_checked(
+                    key,
+                    rank,
+                    meta.clone(),
+                    alias_gen,
+                    wait,
+                    move |db, _| {
+                        let (total, _) = spec.tally(db, &index, &[], None)?;
+                        Ok(LeafCount(total))
+                    },
+                )?;
+                answer.total_distinct = count.as_ref().map_or(size.files, |c| c.value.0);
+                answer.total_is_exact = count
+                    .as_ref()
+                    .is_some_and(|c| c.meta.catalog_revision == meta.catalog_revision);
                 // A count beside a delivered page is not a pending file job.
-                answer.pending = !listed && summary.pending;
+                answer.pending = !listed && count.is_none();
             }
             return Ok(answer);
         };
@@ -1064,7 +1098,6 @@ impl SqliteCatalog {
                 let level = level.clone();
                 let (owned, sizes) = (spec.clone(), Arc::clone(&self.posted_sizes));
                 let index = Arc::clone(&self.file_index);
-                let generation = meta.policy_generation;
                 let wait = self.aggregates.patience(&key, index.patience(wait));
                 let mut asker = Asker::current();
                 if counted {
@@ -1072,27 +1105,19 @@ impl SqliteCatalog {
                     asker = asker.map(Asker::having_the_list);
                 }
                 Asker::during(asker, || {
-                    (self.aggregates).get(key, rank, meta.clone(), wait, move |db| {
-                        // L9: resolve authoritative rules inside the computation snapshot
-                        // and reject stale policy or alias generations before scanning or publishing.
-                        let current = publication(db).map_err(persistence)?;
-                        if current.policy_generation != generation
-                            || super::aliases::read_alias_generation(db)? != alias_gen
-                        {
-                            return Err(ContractError::StaleRevision);
-                        }
-                        let mut fresh_spec = owned.clone();
-                        fresh_spec.rules = crate::policies::inline_rules(db)?;
-                        let sizer = Sizer::hurried(db, &sizes)?;
-                        let res = all_branches(db, &index, &fresh_spec, &level, sizer)?;
-                        let after = publication(db).map_err(persistence)?;
-                        if after.policy_generation != generation
-                            || super::aliases::read_alias_generation(db)? != alias_gen
-                        {
-                            return Err(ContractError::StaleRevision);
-                        }
-                        Ok(res)
-                    })
+                    self.aggregates.get_checked(
+                        key,
+                        rank,
+                        meta.clone(),
+                        alias_gen,
+                        wait,
+                        move |db, _| {
+                            let mut fresh_spec = owned.clone();
+                            fresh_spec.rules = crate::policies::inline_rules(db)?;
+                            let sizer = Sizer::hurried(db, &sizes)?;
+                            all_branches(db, &index, &fresh_spec, &level, sizer)
+                        },
+                    )
                 })?
             }
         };

@@ -8,6 +8,9 @@ import type { BrowseQuery } from "./BrowseQueryControls";
 import { catalogQuery, clutterFilter } from "./clutter";
 import { useBrowsePage } from "./browseCatalog";
 import { ThreadedBrowseView } from "./ThreadedBrowseView";
+import { BrowsingSettings } from "./BrowsingSettings";
+import { DEFAULT_CLICKS } from "./clickActions";
+import { DEFAULT_VIEWS } from "./views";
 import { UsenetPanel, useUsenetSettings } from "./UsenetSettings";
 
 const preset = { ...usenetSettings.clutter_hygiene, enabled: true, hide_tiny_files: true, hide_companion_junk: true, hide_crosspost_floods: true };
@@ -86,4 +89,48 @@ it("reads once under Strict Mode, keeps failed edits and uses the server-normali
   expect(read).toHaveBeenCalledTimes(1);
   expect(field().value).toBe("bat");
   expect(host.querySelector('[role="alert"]')).toBeNull();
+});
+
+it("labels each Usenet field and associates instructions without including them in the label", async () => {
+  vi.spyOn(client, "getUsenetQolSettings").mockResolvedValue(usenetSettings);
+  function Settings() {
+    const qol = useUsenetSettings(client, true);
+    return <>{(["Providers", "Browsing", "Automation", "Storage"] as const).map(tab =>
+      <UsenetPanel key={tab} tab={tab} qol={qol} providers={[{ endpoint_id: "77", name: "News", host: "example.test", port: 563,
+        max_connections: 4, role: "primary", tls_mode: "implicit_tls" }]} />)}</>;
+  }
+  await act(async () => root.render(<Settings />));
+  expect(host.querySelectorAll("fieldset > legend")).toHaveLength(4);
+  for (const input of host.querySelectorAll("input")) {
+    expect(input.labels?.[0]?.htmlFor).toBe(input.id);
+    expect(document.getElementById(input.id)).toBe(input);
+  }
+  for (const name of ["priority-77", "retention-77", "clutter", "extensions", "dangerous", "delay"]) {
+    const input = host.querySelector<HTMLInputElement>(`[name="${name}"]`)!;
+    const help = document.getElementById(input.getAttribute("aria-describedby")!);
+    expect(help?.textContent).toBeTruthy();
+    expect(input.labels![0].contains(help)).toBe(false);
+  }
+});
+
+it("restores focus after member removal, group removal and the last uncombine", async () => {
+  const first = { group_key: "sender", canonical_key: "a", display_label: "North", members: ["a", "b", "c"], created_at_utc: 0 };
+  const last = { ...first, canonical_key: "y", display_label: "South", members: ["y", "z"] };
+  vi.spyOn(client, "listGroupAliases").mockResolvedValueOnce({ groups: [first, last], alias_generation: 1 })
+    .mockResolvedValueOnce({ groups: [{ ...first, members: ["a", "c"] }, last], alias_generation: 2 })
+    .mockResolvedValueOnce({ groups: [last], alias_generation: 3 }).mockResolvedValue({ groups: [], alias_generation: 4 });
+  const remove = vi.spyOn(client, "uncombineGroup").mockResolvedValue({ removed: 1, alias_generation: 2 });
+  await act(async () => root.render(<BrowsingSettings client={client} clicks={DEFAULT_CLICKS} views={DEFAULT_VIEWS}
+    onChange={vi.fn()} onViewsChange={vi.fn()} />));
+  const press = (label: string) => act(async () => {
+    const button = host.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!;
+    button.focus(); button.click();
+  });
+  await press("Remove b from North");
+  expect(remove).toHaveBeenCalledWith(expect.objectContaining({ member_key: "b" }));
+  expect(document.activeElement?.getAttribute("aria-label")).toBe("Remove c from North");
+  await press("Uncombine North (sender)");
+  expect(document.activeElement?.getAttribute("aria-label")).toBe("Uncombine South (sender)");
+  await press("Uncombine South (sender)");
+  expect(document.activeElement).toBe(host.querySelector(".combined-groups h2"));
 });

@@ -462,11 +462,12 @@ impl SqliteCatalog {
     ) -> Result<FacetQueryResponse, ContractError> {
         crate::query::validate_crosspost_limit(req.max_crosspost_groups)?;
         check_path(&req.within)?;
-        let (meta, rules) = self.with_reader(|db| {
+        let (meta, rules, alias_gen) = self.with_reader(|db| {
             let tx = db.unchecked_transaction().map_err(persistence)?;
             Ok((
                 publication(&tx).map_err(persistence)?,
                 crate::policies::inline_rules(&tx)?,
+                super::aliases::read_alias_generation(&tx)?,
             ))
         })?;
         let spec = req.spec(&rules);
@@ -487,7 +488,7 @@ impl SqliteCatalog {
         }
         // Pages and searches of one list share the counts.
         let detail = format!(
-            "{:?}{:?}{}{}",
+            "{:?}{:?}{}{}|alias={alias_gen}",
             req.dimensions, req.sort_by, req.ascending, req.without_sizes
         );
         let key = spec.key("facets", &detail, meta.policy_generation);
@@ -496,12 +497,17 @@ impl SqliteCatalog {
         let index = Arc::clone(&self.file_index);
         let wait = self.aggregates.patience(&key, index.patience(wait));
         let rank = Rank::Beside;
-        let found = self
-            .aggregates
-            .get(key, rank, meta.clone(), wait, move |db| {
+        let found = self.aggregates.get_checked(
+            key,
+            rank,
+            meta.clone(),
+            alias_gen,
+            wait,
+            move |db, _| {
                 let sizer = Sizer::hurried(db, &sizes)?;
                 owned.compute(db, &population, sizer, Some(&index))
-            })?;
+            },
+        )?;
         Ok(match found {
             Some(found) => FacetQueryResponse {
                 sizes_pending: match req.scans(&spec).pop() {

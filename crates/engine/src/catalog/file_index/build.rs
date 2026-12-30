@@ -90,7 +90,7 @@ impl FileIndex {
     }
 }
 
-/// Which blocks to store, and which ones to add the sizes by the posts to.
+/// Which blocks to store in full, and which only need optional columns.
 fn choose(index: &FileIndex, blocks: &Blocks) -> (Vec<i64>, Vec<i64>) {
     // The last block gets more files.
     let complete = &blocks.all[..blocks.all.len().saturating_sub(1)];
@@ -113,11 +113,11 @@ fn choose(index: &FileIndex, blocks: &Blocks) -> (Vec<i64>, Vec<i64>) {
         store.sort_by_key(|&block| std::cmp::Reverse(complete[block as usize].changes.len()));
         store.truncate(store.len().div_ceil(2));
     }
-    let size = numbered()
-        .filter(|(_, sign)| sign.is_near() && !Columns(sign.stored).has(Columns::POSTED))
+    let optional = numbered()
+        .filter(|(_, sign)| sign.is_near() && !Columns(sign.stored).has(OPTIONAL))
         .map(|(block, _)| block)
         .collect();
-    (store, size)
+    (store, optional)
 }
 
 /// Reads a block from the tables and puts it into columns.
@@ -197,14 +197,34 @@ fn keep_sizes(
     Ok(())
 }
 
-/// Finds the sizes by the posts for a stored block.
-fn make_sizes(db: &Connection, blocks: &Blocks, block: i64) -> Result<Made, ContractError> {
+const OPTIONAL: Columns = Columns(Columns::POSTED.0 | Columns::SET_NUMBER.0);
+
+/// Derive missing columns in base-row order. The change overlay stays separate.
+fn make_optional(db: &Connection, blocks: &Blocks, block: i64) -> Result<Made, ContractError> {
     let sign = &blocks.all[block as usize];
+    let missing = OPTIONAL.without(Columns(sign.stored));
     // Whatever is stored about a file that changed is not used.
     let changed: HashSet<i64> = sign.changes.iter().map(|(file, _)| *file).collect();
     let mut data = Vec::new();
     for kind in 0..KINDS.len() {
-        let mut part: Part = stored_part(db, block, kind, sign, Columns::FIRST)?;
+        let set_numbers = missing.has(Columns::SET_NUMBER) && stores_names(kind);
+        if !set_numbers && !missing.has(Columns::POSTED) {
+            continue;
+        }
+        // stored_part derives missing set numbers from FIRST and NAMES.
+        let columns = if set_numbers {
+            Columns::FIRST.with(Columns::SET_NUMBER)
+        } else {
+            Columns::FIRST
+        };
+        let mut part: Part = stored_part(db, block, kind, sign, columns)?;
+        if set_numbers {
+            let bytes = part.write_set_number().filter(|_| part.len() > 0);
+            data.push((part_key(block, kind, Columns::SET_NUMBER), bytes));
+        }
+        if !missing.has(Columns::POSTED) {
+            continue;
+        }
         let mut sizes = Vec::with_capacity(part.len());
         for at in 0..part.len() {
             let file = block * BLOCK + part.id(at);
@@ -221,7 +241,7 @@ fn make_sizes(db: &Connection, blocks: &Blocks, block: i64) -> Result<Made, Cont
     Ok(Made {
         block,
         version: sign.version,
-        columns: Columns::POSTED,
+        columns: missing,
         meta: None,
         changes: Arc::default(),
         data,
@@ -229,7 +249,7 @@ fn make_sizes(db: &Connection, blocks: &Blocks, block: i64) -> Result<Made, Cont
 }
 
 /// Stores the blocks that did not change as a whole meanwhile.
-fn store(tx: &Connection, made: &[Made], sizes: bool) -> rusqlite::Result<()> {
+fn store(tx: &Connection, made: &[Made], optional_only: bool) -> rusqlite::Result<()> {
     let mut version = tx.prepare_cached("SELECT version FROM file_index_blocks WHERE block=?1")?;
     let mut put =
         tx.prepare_cached("INSERT OR REPLACE INTO file_index(part,data) VALUES(?1,?2)")?;
@@ -260,7 +280,7 @@ fn store(tx: &Connection, made: &[Made], sizes: bool) -> rusqlite::Result<()> {
                 None => remove.execute([part])?,
             };
         }
-        if sizes {
+        if optional_only {
             // L2: Transactional OR only when base version still matches.
             // Never clear file_index_changes on optional-only backfill.
             note_optional.execute(params![made.block, made.columns.0, made.version])?;
@@ -318,23 +338,30 @@ impl SqliteCatalog {
         if format != Some(FORMAT) {
             self.begin_file_index()?;
         }
-        let (to_store, to_size) = choose(index, &blocks);
+        let (to_store, to_backfill) = choose(index, &blocks);
         let ready = format == Some(FORMAT) && blocks.unstored() <= MOST_UNSTORED;
         index.ready.store(ready, Ordering::Relaxed);
         let count = blocks.all.len();
-        if to_size.is_empty() {
+        if to_backfill
+            .iter()
+            .all(|&block| Columns(blocks.all[block as usize].stored).has(Columns::POSTED))
+        {
             index.sized.fetch_add(1, Ordering::Relaxed);
         }
-        let sizes = to_store.is_empty();
+        let optional_only = to_store.is_empty();
         // Skip optional backfill writes under low-disk pressure.
-        if sizes && crate::storage::lifecycle::disk_is_low(self.catalog_dir()) {
+        if optional_only && crate::storage::lifecycle::disk_is_low(self.catalog_dir()) {
             return Ok(FileIndexStep {
                 stored: (count - blocks.unstored()) as u64,
                 blocks: count as u64,
                 finished: true,
             });
         }
-        let work = if sizes { &to_size } else { &to_store };
+        let work = if optional_only {
+            &to_backfill
+        } else {
+            &to_store
+        };
         let mut step = FileIndexStep {
             stored: (count - blocks.unstored()) as u64,
             blocks: count as u64,
@@ -356,7 +383,7 @@ impl SqliteCatalog {
                             let _priority =
                                 crate::storage::io_priority::BackgroundIoGuard::enter_from_settings(
                                 );
-                            self.make_blocks(work, sizes)
+                            self.make_blocks(work, optional_only)
                         })
                     })
                     .collect();
@@ -367,9 +394,9 @@ impl SqliteCatalog {
                 Ok::<_, ContractError>(())
             })?;
             self.let_checkpoint_catch_up();
-            let took = self.store_blocks(&made, sizes)?;
+            let took = self.store_blocks(&made, optional_only)?;
             self.file_index_pace.took(next, took);
-            step.stored += if sizes { 0 } else { next as u64 };
+            step.stored += if optional_only { 0 } else { next as u64 };
         }
         Ok(step)
     }
@@ -378,7 +405,7 @@ impl SqliteCatalog {
     pub(super) fn store_blocks(
         &self,
         made: &[Made],
-        sizes: bool,
+        optional_only: bool,
     ) -> Result<Duration, ContractError> {
         let mut handle = self.lock_after_others()?;
         let began = Instant::now();
@@ -386,7 +413,7 @@ impl SqliteCatalog {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
-        store(&tx, made, sizes).map_err(persistence)?;
+        store(&tx, made, optional_only).map_err(persistence)?;
         tx.commit().map_err(persistence)?;
         Ok(began.elapsed())
     }
@@ -395,7 +422,7 @@ impl SqliteCatalog {
     pub(super) fn make_blocks(
         &self,
         work: &[i64],
-        sizes: bool,
+        optional_only: bool,
     ) -> Result<Vec<Made>, ContractError> {
         let reader = self.open_dedicated_read_connection()?;
         let tx = reader.unchecked_transaction().map_err(persistence)?;
@@ -406,11 +433,11 @@ impl SqliteCatalog {
             if block as usize + 1 >= blocks.all.len() {
                 continue;
             }
-            made.push(if sizes {
+            made.push(if optional_only {
                 if !blocks.all[block as usize].is_stored() {
                     continue;
                 }
-                make_sizes(&tx, &blocks, block)?
+                make_optional(&tx, &blocks, block)?
             } else {
                 make(&tx, &blocks, block)?
             });

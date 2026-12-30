@@ -2,9 +2,10 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ApiClient, ApiError } from "../api";
-import { buildDefaultQueryAst, DEFAULT_THREAD_LEVELS, type ThreadBranchNodeDto, type ThreadNodesRequest, type ThreadNodesResponse } from "../contracts";
-import { BrowseView, useBrowsePage, type BrowseQuery } from "./BrowseView";
+import { buildDefaultQueryAst, DEFAULT_THREAD_LEVELS, type FileRowDto, type ThreadBranchNodeDto, type ThreadNodesRequest, type ThreadNodesResponse } from "../contracts";
+import { BrowseView, useBrowsePage, type BrowseQuery, type BrowseViewProps } from "./BrowseView";
 import { UNLIMITED } from "./pageSize";
+import { ContextMenuHost } from "./contextMenu";
 import { ThreadedBrowseView } from "./ThreadedBrowseView";
 import { threadDownload, appendNodes, treeRows, updateNodes } from "./threadRows";
 
@@ -55,6 +56,52 @@ const tree = (now: BrowseQuery, tick = 1) => <ThreadedBrowseView client={client}
 const show = (now: BrowseQuery, tick?: number) => act(async () => root.render(tree(now, tick)));
 const shown = () => [...host.querySelectorAll('[role="treeitem"]')].map(row => row.getAttribute("aria-label"));
 const waiting = () => host.querySelectorAll('[role="tree"] .skeleton-row').length;
+
+it("restarts an immediately reopened branch and ignores its previous reply", async () => {
+  const replies: ((value: ThreadNodesResponse) => void)[] = [];
+  answer = ({ path }) => path.length ? new Promise(resolve => replies.push(resolve)) : nodes(["a"]);
+  const cancel = vi.spyOn(client, "cancelBranchJob").mockResolvedValue({ jobs: [], when_another_starts: "finish" });
+  const toggle = () => act(async () => host.querySelector<HTMLButtonElement>('[aria-label="a"] .thread-toggle')!.click());
+  await show(query());
+  await toggle(); await toggle(); await toggle();
+  expect(cancel).toHaveBeenCalledTimes(1);
+  expect(replies).toHaveLength(2);
+  await act(async () => replies[1](nodes(["fresh"])));
+  await act(async () => replies[0](nodes(["stale"])));
+  expect(shown()).toEqual(["a", "fresh"]);
+  // Collapsing and reopening a settled branch reuses its cached response.
+  await toggle(); await toggle();
+  expect(replies).toHaveLength(2);
+  expect(shown()).toEqual(["a", "fresh"]);
+});
+
+it("discards a pending descendant when its parent collapses and reloads it on reopen", async () => {
+  let old!: (value: ThreadNodesResponse) => void;
+  let attempts = 0;
+  answer = ({ path }) => !path.length ? nodes(["a"]) : path.length === 1 ? nodes(["child"])
+    : ++attempts === 1 ? new Promise(resolve => { old = resolve; }) : nodes(["fresh"]);
+  vi.spyOn(client, "cancelBranchJob").mockResolvedValue({ jobs: [], when_another_starts: "finish" });
+  const toggle = (name: string) => act(async () => host.querySelector<HTMLButtonElement>(`[aria-label="${name}"] .thread-toggle`)!.click());
+  await show(query());
+  await toggle("a"); await toggle("child"); await toggle("a"); await toggle("a");
+  expect(attempts).toBe(2);
+  await act(async () => old(nodes(["stale"])));
+  expect(shown()).toEqual(["a", "child", "fresh"]);
+});
+
+it("renews a first page after a conflict and rejects a cursor page from a different alias generation", async () => {
+  const original = { ...meta, alias_generation: 1 }, next = { ...meta, alias_generation: 2 };
+  let turn = 0;
+  answer = ({ cursor }) => {
+    if (cursor) return nodes(["stale"], { meta: next });
+    if (++turn === 1) throw new ApiError(409, "The catalog changed.");
+    return turn === 2 ? nodes(["a"], { meta: original, next_cursor: "more" }) : nodes(["updated"], { meta: next });
+  };
+  await show(query());
+  await wait();
+  expect(shown()).toEqual(["updated"]);
+  expect(read.mock.calls.map(([req]) => req.cursor)).toEqual([null, null, "more", null]);
+});
 
 it("reads on by itself in an unlimited tree, and shows a branch once although the catalog grew", async () => {
   let more!: (next: ThreadNodesResponse) => void;
@@ -207,12 +254,190 @@ it("joins the parts of a list that changes while it is read", () => {
   expect(updateNodes(first, nodes(["a", "b"], { next_cursor: "18:4:2" }), true)).toMatchObject({ data: { next_cursor: "17:4:2" }, moved: false });
 });
 
-function Browse() {
+function Browse(props: Partial<BrowseViewProps>) {
   const page = useBrowsePage(client, query(), nothing, true, false);
   return <BrowseView client={client} query={query()} page={page} onQueryChange={nothing} presentation="threaded" onPresentationChange={nothing} groups={[]} providerCount={1}
     showFileTypeIcons inspectorOpen={false} onToggleInspector={nothing} onSaveSearch={nothing} onActiveItem={nothing} onInspect={nothing} onInspectSet={nothing} onPreview={nothing}
-    onRefresh={nothing} onStatus={status} onFollowGroup={nothing} onProviders={nothing} onImportNzb={nothing} onExportNzb={nothing} threadLevels={DEFAULT_THREAD_LEVELS.slice(1, 2)} />;
+    onRefresh={nothing} onStatus={status} onFollowGroup={nothing} onProviders={nothing} onImportNzb={nothing} onExportNzb={nothing} threadLevels={DEFAULT_THREAD_LEVELS.slice(1, 2)} {...props} />;
 }
+const volume = (file_id: string): FileRowDto => ({ file_id, content_type: "archives", display_filename: `trip.part${file_id}.rar`,
+  extension: "rar", normalized_subject: null, normalized_sender: null, post_date_utc: 1700000000, known_bytes: 1024,
+  completeness: "structurally_complete", availability: "available" });
+const archive: FileRowDto = { ...volume("1"), collapsed_archive: { base_name: "trip", pattern: "rar", member_file_ids: ["1", "2", "4"],
+  present_count: 3, missing_count: 1, missing_parts: [3], has_duplicates: false, unknown_completeness: false, members: ["1", "2", "4"].map(volume) } };
+
+const pressKey = (element: Element, key: string) => act(async () => {
+  element.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+});
+
+const flagged = { ...archive, completeness: "known_incomplete" as const,
+  collapsed_archive: { ...archive.collapsed_archive!, has_duplicates: true, unknown_completeness: true } };
+
+it.each(["details", "grid", "gallery"] as const)("keeps all archive warnings and reachable parts in %s", async presentation => {
+  const preview = vi.fn();
+  const result = { meta, total_distinct: 2, next_cursor: null, items: [flagged, volume("9")], hierarchy: [] };
+  vi.spyOn(client, "queryCatalog").mockResolvedValue(result);
+  await act(async () => root.render(<Browse presentation={presentation} onPreview={preview}
+    page={{ result, previous: null, next: null, loading: false, error: null, retry: nothing }} />));
+  const row = host.querySelector<HTMLElement>('[data-result="1"]')!;
+  const badges = row.querySelectorAll(presentation === "details" ? 'th .cell-status .badge' : '.card-evidence .badge');
+  expect([...badges].map(badge => badge.textContent)).toEqual(["3 parts", "Incomplete", "Missing 1 part: 3", "Duplicate parts", "Completeness unknown"]);
+  const toggle = row.querySelector<HTMLButtonElement>('[aria-label="Show archive parts for trip"]')!;
+  expect(toggle.tabIndex).toBe(0);
+  await act(async () => toggle.click());
+  expect(toggle.getAttribute("aria-label")).toBe("Hide archive parts for trip");
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  const parts = [...host.querySelectorAll<HTMLButtonElement>(".archive-member button")];
+  expect(parts).toHaveLength(3);
+  if (presentation === "details") {
+    expect(host.querySelector("table")?.getAttribute("aria-rowcount")).toBe("6");
+    for (const part of parts) expect(part.closest("tbody > tr")?.children).toHaveLength(8);
+    await pressKey(row, "ArrowDown");
+    expect(document.activeElement).toBe(parts[0]);
+    await pressKey(parts[0], "ArrowDown");
+    expect(document.activeElement).toBe(parts[1]);
+    await pressKey(parts[1], "End");
+    expect(document.activeElement).toBe(host.querySelector('[data-result="9"]'));
+    await pressKey(document.activeElement!, "ArrowUp");
+    expect(document.activeElement).toBe(parts[2]);
+    await pressKey(parts[2], "Home");
+    expect(document.activeElement).toBe(row);
+  }
+  await act(async () => parts[1].click());
+  expect(preview).toHaveBeenCalledExactlyOnceWith(volume("2"), flagged.collapsed_archive.members);
+  await act(async () => toggle.click());
+  expect(host.contains(parts[1])).toBe(false);
+});
+
+it("describes combined and picked branches, announces the count and restores focus on cancel", async () => {
+  answer = () => nodes(["North", "West"]);
+  vi.spyOn(client, "listGroupAliases").mockResolvedValue({ alias_generation: 1, groups: [
+    { group_key: "sender", canonical_key: "north", display_label: "North", members: ["north", "south"], created_at_utc: 1 },
+  ] });
+  await act(async () => root.render(<>{tree(query())}<ContextMenuHost /></>));
+  const rows = host.querySelectorAll<HTMLElement>('[role="treeitem"]');
+  expect(rows[0].getAttribute("aria-description")).toBe("Combined");
+  for (const row of rows) {
+    await act(async () => {
+      row.focus();
+      row.querySelector<HTMLButtonElement>('[aria-label^="More actions"]')!.click();
+    });
+    const pick = document.querySelector<HTMLElement>('[role="menuitem"][data-label="Combine with…"]')!;
+    await act(async () => pick.focus());
+    await pressKey(pick, "Enter");
+    expect(row.querySelector(".thread-toggle")?.getAttribute("aria-description")).toContain("Selected to combine");
+  }
+  const tray = host.querySelector('[role="region"][aria-label="Combine groups"]')!;
+  expect(tray.querySelector('[role="status"]')?.textContent).toContain("Combine 2 Sender groups");
+  expect(tray.querySelector(".primary-btn")?.textContent).toBe("Combine 2");
+  await act(async () => tray.querySelector<HTMLButtonElement>('[aria-label="Cancel combining groups"]')!.click());
+  expect(document.activeElement).toBe(rows[1]);
+  expect(host.contains(tray)).toBe(false);
+  expect(rows[0].getAttribute("aria-description")).toBe("Combined");
+});
+
+it("keeps the archive option available in Threaded after browsing sets", async () => {
+  const previous = query(), onQueryChange = vi.fn();
+  answer = () => nodes([]);
+  vi.spyOn(client, "queryCatalog").mockResolvedValue({ meta, total_distinct: 0, next_cursor: null, items: [], hierarchy: [] });
+  await act(async () => root.render(<Browse query={{ ...previous, ast: { ...previous.ast, projection: "sets" } }} onQueryChange={onQueryChange} />));
+  const option = host.querySelector<HTMLInputElement>('[id$="fold-archives"]')!;
+  expect(option.labels?.[0].textContent).toBe("Collapse archive parts");
+  expect(document.getElementById(option.getAttribute("aria-describedby")!)?.textContent).toContain("missing parts");
+  await act(async () => option.click());
+  expect(onQueryChange).toHaveBeenCalledWith(expect.objectContaining({ collapse_archives: true }));
+  expect(read.mock.calls.at(-1)?.[0].collapse_archives).toBe(true);
+});
+
+it("navigates a branch, archive and its physical volumes as one tree", async () => {
+  const preview = vi.fn(), changed = vi.fn();
+  vi.spyOn(client, "queryCatalog").mockResolvedValue({ meta, total_distinct: 0, next_cursor: null, items: [], hierarchy: [] });
+  answer = ({ path }) => path.length ? nodes([], { kind: "files", total_distinct: 1,
+    files: [{ ...flagged, set_id: null, set_title: null, group_names: [] }] }) : nodes(["Alice"]);
+  await act(async () => root.render(<Browse onPreview={preview} onSelectionChange={changed} />));
+  const branch = host.querySelector<HTMLElement>('[role="treeitem"]')!;
+  await pressKey(branch, "ArrowRight");
+  expect(branch.getAttribute("aria-expanded")).toBe("true");
+  await pressKey(branch, "ArrowRight");
+  const parent = document.activeElement!;
+  expect(parent.getAttribute("aria-label")).toBe("trip");
+  expect(document.getElementById(parent.getAttribute("aria-describedby")!)?.querySelectorAll('[role="note"]')).toHaveLength(3);
+  const toggle = parent.querySelector<HTMLButtonElement>('[aria-label="Show archive parts for trip"]')!;
+  await pressKey(parent, "ArrowRight");
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  await pressKey(parent, "ArrowRight");
+  expect(document.activeElement?.getAttribute("aria-level")).toBe("3");
+  await pressKey(document.activeElement!, "ArrowDown");
+  const second = document.activeElement!;
+  expect(second.getAttribute("aria-posinset")).toBe("2");
+  await pressKey(second, " ");
+  expect(changed).toHaveBeenLastCalledWith("files", ["2"]);
+  expect(second.getAttribute("aria-selected")).toBe("true");
+  expect(parent.querySelector<HTMLInputElement>('[aria-label="Select archive trip"]')?.indeterminate).toBe(true);
+  await pressKey(second, "Enter");
+  expect(preview).toHaveBeenCalledWith(volume("2"), flagged.collapsed_archive.members);
+  await pressKey(second, "ArrowLeft");
+  expect(document.activeElement).toBe(parent);
+  await pressKey(parent, "ArrowLeft");
+  expect(parent.getAttribute("aria-expanded")).toBe("false");
+  expect(host.contains(second)).toBe(false);
+  await pressKey(parent, "ArrowLeft");
+  expect(document.activeElement).toBe(branch);
+  await pressKey(branch, "ArrowLeft");
+  expect(branch.getAttribute("aria-expanded")).toBe("false");
+});
+
+it("selects physical volumes across pages, keeps the archive out of duplicate folding and previews its members", async () => {
+  const changed = vi.fn(), preview = vi.fn();
+  const result = { meta, total_distinct: 3, next_cursor: null, items: [volume("9"), volume("10"), archive], hierarchy: [] };
+  vi.spyOn(client, "queryCatalog").mockResolvedValue(result);
+  vi.spyOn(client, "getFileStatuses").mockImplementation(async ids => ({ files: ids.map(file_id => ({
+    file_id, queued: false, local_copy: null, history: { state: "off" as const }, source_key: "same", content_key: null,
+  })) }));
+  const page = (items: FileRowDto[]) => act(async () => root.render(<Browse presentation="details" onSelectionChange={changed} onPreview={preview}
+    page={{ result: { ...result, items }, previous: null, next: null, loading: false, error: null, retry: nothing }} />));
+  const checkbox = () => host.querySelector<HTMLInputElement>('[aria-label="Select file trip.part1.rar"]')!;
+  vi.stubGlobal("localStorage", { getItem: (key: string) => key === "bindiggity.browseView" ?
+    JSON.stringify({ collapse: true, collapseArchives: true }) : null, setItem: vi.fn(), removeItem: vi.fn() });
+  await page(result.items);
+  expect(client.getFileStatuses).toHaveBeenCalled();
+  expect(host.querySelectorAll("[data-result]")).toHaveLength(2);
+  expect(host.querySelector('[data-result="10"]')).toBeNull();
+  expect(host.textContent?.match(/Missing 1 part: 3/g)).toHaveLength(1);
+  await act(async () => checkbox().click());
+  expect(changed).toHaveBeenLastCalledWith("files", ["1", "2", "4"]);
+  await page([volume("8")]);
+  expect(host.querySelector(".bulk-count")?.textContent).toBe("3 selected");
+  await page(result.items);
+  expect(checkbox().checked).toBe(true);
+  await act(async () => checkbox().click());
+  expect(changed).toHaveBeenLastCalledWith("files", []);
+  const expand = host.querySelector<HTMLButtonElement>('[aria-label="Show archive parts for trip"]')!;
+  await act(async () => expand.click());
+  expect(expand.getAttribute("aria-expanded")).toBe("true");
+  const fourth = [...host.querySelectorAll("button")].find(b => b.textContent === "trip.part4.rar")!;
+  await act(async () => fourth.click());
+  expect(preview).toHaveBeenCalledWith(volume("4"), archive.collapsed_archive!.members);
+  await act(async () => expand.click());
+  expect(host.contains(fourth)).toBe(false);
+});
+
+it("toggles every volume with Space or the threaded checkbox", async () => {
+  vi.spyOn(client, "queryCatalog").mockResolvedValue({ meta, total_distinct: 0, next_cursor: null, items: [], hierarchy: [] });
+  answer = () => nodes([], { kind: "files", total_distinct: 1, files: [{ ...archive, set_id: null, set_title: null, group_names: [] }] });
+  const changed = vi.fn();
+  await act(async () => root.render(<Browse onSelectionChange={changed} />));
+  const row = host.querySelector<HTMLElement>('[role="treeitem"]')!;
+  const space = () => act(async () => { row.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true })); });
+  await space();
+  expect(changed).toHaveBeenLastCalledWith("files", ["1", "2", "4"]);
+  expect(row.getAttribute("aria-selected")).toBe("true");
+  await act(async () => row.querySelector("input")!.click());
+  expect(changed).toHaveBeenLastCalledWith("files", []);
+  await space(); await space();
+  expect(changed).toHaveBeenLastCalledWith("files", []);
+  expect(row.textContent?.match(/Missing 1 part: 3/g)).toHaveLength(1);
+});
 const status = vi.fn();
 const box = (name: string) => host.querySelector<HTMLInputElement>(`[aria-label="Select group ${name}"]`)!;
 it("marks a group at once, while its files are read and everything else stays usable", async () => {

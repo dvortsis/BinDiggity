@@ -4,7 +4,7 @@
 //! same request, which the tests compare. What it can't answer it leaves to them.
 
 use super::{
-    BLOCK, Blocks, Columns, FileIndex, KINDS, MOST_UNSTORED,
+    BLOCK, Blocks, Bounds, Columns, FileIndex, KINDS, MOST_UNSTORED,
     build::AT_WORK,
     part::{NO, NameTest, Names, Part, UNKNOWN, YES},
     read_names, stores_names,
@@ -64,6 +64,8 @@ struct Plan {
     hidden_members: HashSet<(i64, i64)>,
     rules: Vec<Rule>,
     selector: Option<MemberExpr>,
+    date: Bounds,
+    size: Bounds,
     path: Vec<(Grouping, Option<String>, Option<SetId>)>,
     /// Persistent manual group aliases captured in the same snapshot transaction as `rules`.
     aliases: Arc<crate::catalog::aliases::AliasMap>,
@@ -149,10 +151,53 @@ pub(in crate::catalog) struct IndexedFiles {
     pub levels: Vec<Vec<GroupValue>>,
 }
 
+/// Only required conjuncts constrain every matching row. In particular, never
+/// descend into a disjunction, a negation or a hide/block rule.
+pub(super) fn selector_bounds(selector: Option<&MemberExpr>) -> (Bounds, Bounds) {
+    fn collect(expr: &MemberExpr, date: &mut Bounds, size: &mut Bounds) {
+        use FieldPredicate::*;
+        let (field, min, max) = match expr {
+            MemberExpr::And(all) => {
+                for child in all {
+                    collect(child, date, size);
+                }
+                return;
+            }
+            MemberExpr::Leaf(GteI64 { field, value }) => (*field, Some(*value), None),
+            MemberExpr::Leaf(LteI64 { field, value }) => (*field, None, Some(*value)),
+            MemberExpr::Leaf(Eq { field, value }) => {
+                let Ok(n) = value.parse::<i64>() else { return };
+                (*field, Some(n), Some(n))
+            }
+            _ => return,
+        };
+        let bounds = match field {
+            AttributeKey::PostDateUtc => date,
+            AttributeKey::SizeBytes => size,
+            _ => return,
+        };
+        if let Some(lo) = min {
+            bounds.min = Some(bounds.min.map_or(lo, |old| old.max(lo)));
+        }
+        if let Some(hi) = max {
+            bounds.max = Some(bounds.max.map_or(hi, |old| old.min(hi)));
+        }
+    }
+    let (mut date, mut size) = (Bounds::default(), Bounds::default());
+    if let Some(expr) = selector {
+        collect(expr, &mut date, &mut size);
+    }
+    (date, size)
+}
+
 /// Whether the index has what a condition asks for.
 fn can_test(expr: &MemberExpr, patterns: &mut usize) -> bool {
     use FieldPredicate::*;
     match expr {
+        MemberExpr::Leaf(Eq {
+            field: AttributeKey::PostDateUtc | AttributeKey::SizeBytes,
+            value,
+        }) => value.parse::<i64>().is_ok(),
         MemberExpr::Leaf(
             Eq { field, .. } | Contains { field, .. } | NoneInCollection { field, .. },
         ) => !field.is_media() && !field.is_numeric(),
@@ -331,6 +376,7 @@ impl Plan {
                 denied("membership")
             ),
         )?;
+        let (date, size) = selector_bounds(spec.selector.as_ref());
         Ok(Some(Self {
             kinds: match spec.content_type {
                 Some(ty) => KINDS
@@ -351,6 +397,8 @@ impl Plan {
             hidden_members,
             rules,
             selector: spec.selector.clone(),
+            date,
+            size,
             path: spec.path.clone(),
             aliases,
             tagged: spec.mode != PopulationMode::QueryV1,
@@ -488,13 +536,20 @@ impl IndexedList<'_> {
                     &self.blocks.all[block as usize],
                     &self.plan.kinds,
                     &self.plan.scope,
+                    self.plan.date,
+                    self.plan.size,
                 )
             {
                 self.index
+                    .telemetry
                     .blocks_skipped_zone_map
                     .fetch_add(1, Ordering::Relaxed);
                 continue;
             }
+            self.index
+                .telemetry
+                .blocks_loaded
+                .fetch_add(1, Ordering::Relaxed);
             for &kind in &self.plan.kinds {
                 let columns = match stores_names(kind) {
                     true => columns,
@@ -523,6 +578,7 @@ impl IndexedList<'_> {
                     };
                     if self.dict_rejects_path(&base) {
                         self.index
+                            .telemetry
                             .blocks_skipped_dict
                             .fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -826,6 +882,9 @@ impl IndexedList<'_> {
         match leaf {
             GteI64 { field, value } => Ok(numbers(*field, &|n| n >= *value)),
             LteI64 { field, value } => Ok(numbers(*field, &|n| n <= *value)),
+            // query::expr binds Eq as TEXT against an affinity-free CASE expression.
+            // A known integer never equals TEXT in SQLite, and NULL stays UNKNOWN.
+            Eq { field, .. } if field.is_numeric() => Ok(numbers(*field, &|_| false)),
             // Only what is read from media can be either of these.
             IsNotApplicable { .. } | HasConflict { .. } => same(NO),
             IsUnknown { field } if field.is_numeric() => {

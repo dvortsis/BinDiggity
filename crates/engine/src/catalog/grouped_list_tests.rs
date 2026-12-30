@@ -1094,6 +1094,198 @@ fn sender_names_and_alias_totals_stay_with_their_parent() {
 }
 
 #[test]
+fn cached_sender_leaf_and_facets_follow_combine_and_uncombine() {
+    use crate::catalog::{Asker, list_jobs::Listing};
+
+    let (fx, _, _) = catalog(4);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET normalized_sender=CASE file_id%2 WHEN 1 THEN 'alice@example.com'
+         ELSE 'bob@example.com' END;
+         INSERT OR IGNORE INTO senders(normalized_sender) SELECT normalized_sender FROM files;
+         UPDATE catalog_meta SET catalog_revision=catalog_revision+1;",
+    );
+    let revision = fx.revision();
+    let alice = "alice@example.com";
+    let bob = "bob@example.com";
+    let leaf = ThreadNodesRequest {
+        scope: QueryScope::FollowedGroups,
+        content_type: Some(ContentType::Photos),
+        member_selector: None,
+        search_phrase: None,
+        max_crosspost_groups: None,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        levels: by(&[ThreadGroupKey::Sender]).levels,
+        path: vec![ThreadPathSegment {
+            key: ThreadGroupKey::Sender,
+            value: Some(alice.into()),
+            set_id: None,
+        }],
+        within: vec![],
+        leaf_sort_keys: vec![],
+        cursor: None,
+        page_size: Some(50),
+    };
+    let facets = FacetQueryRequest {
+        scope: leaf.scope.clone(),
+        content_type: leaf.content_type,
+        member_selector: None,
+        search_phrase: None,
+        max_crosspost_groups: None,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        dimensions: vec![FacetDimension::Sender],
+        limit: None,
+        offset: 0,
+        sort_by: None,
+        ascending: false,
+        containing: None,
+        within: vec![],
+        without_sizes: true,
+    };
+    // Only requests with a listing use the thread-files aggregate.
+    let asker = Asker::default().asking_for(Listing {
+        about: serde_json::Value::Null,
+        request: serde_json::Value::Null,
+        identity: alice.into(),
+        tree: "senders".into(),
+        above: vec![],
+        lane: "senders".into(),
+        page: "senders".into(),
+        opens: true,
+        counts: false,
+        pinned: false,
+        whole: None,
+    });
+    let check = |combined: bool| {
+        let deadline = std::time::Instant::now() + TEST_WAIT.get();
+        let page = loop {
+            let page =
+                Asker::during(Some(asker.clone()), || cat.browse_thread_nodes(&leaf, NOW)).unwrap();
+            if !page.pending {
+                break page;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sender leaf stayed pending"
+            );
+        };
+        let mut ids: Vec<_> = page.files.iter().map(|f| f.file_id.get()).collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            if combined {
+                vec![1, 2, 3, 4]
+            } else {
+                vec![1, 3]
+            }
+        );
+        let paged = ThreadNodesRequest {
+            page_size: Some(1),
+            ..leaf.clone()
+        };
+        let first = cat.browse_thread_nodes(&paged, NOW).unwrap();
+        assert!(first.next_cursor.is_some() && first.total_is_exact);
+        assert_eq!(first.total_distinct, ids.len() as u64);
+        let counts = cat.browse_facets(&facets, TEST_WAIT.get()).unwrap();
+        assert!(!counts.pending);
+        let buckets = &counts.facets[0].buckets;
+        if combined {
+            assert_eq!(buckets.len(), 1);
+            assert_eq!(buckets[0].label, "Team");
+            assert_eq!(buckets[0].file_count, 4);
+        } else {
+            assert_eq!(buckets.len(), 2);
+            assert!(buckets.iter().all(|b| b.file_count == 2));
+        }
+        assert_eq!(fx.revision(), revision);
+    };
+    check(false);
+    let runs = cat.aggregates.runs();
+    check(false);
+    assert_eq!(cat.aggregates.runs(), runs);
+    cat.combine_groups(
+        "sender",
+        &[alice.into(), bob.into()],
+        Some(alice),
+        Some("Team"),
+    )
+    .unwrap();
+    check(true);
+    cat.uncombine_group("sender", None, Some(alice)).unwrap();
+    check(false);
+    fx.cleanup();
+}
+
+#[test]
+fn committed_edits_during_aggregate_scan_fail_without_caching_and_allow_retry() {
+    use crate::catalog::interface::CatalogReadRepository;
+
+    let (fx, _, _) = catalog(2);
+    let cat = Arc::new(fx.catalog);
+    for alias_edit in [true, false] {
+        let key = [u8::from(alias_edit); 32];
+        let meta = cat.current_publication_meta().unwrap();
+        let alias_gen = cat.alias_generation().unwrap();
+        let writer = Arc::clone(&cat);
+        let result = cat.aggregates.get_checked(
+            key,
+            Rank::List,
+            meta.clone(),
+            alias_gen,
+            TEST_WAIT.get(),
+            move |db, before| {
+                // Commit through the writer while the worker still holds its original snapshot.
+                if alias_edit {
+                    writer.combine_groups(
+                        "extension",
+                        &["png".into(), "jpg".into()],
+                        None,
+                        None,
+                    )?;
+                } else {
+                    crate::policies::bump_policy_generation(&writer.lock()?.conn)?;
+                }
+                assert_eq!(
+                    publication(db).unwrap().policy_generation,
+                    before.policy_generation
+                );
+                assert_eq!(
+                    crate::catalog::aliases::read_alias_generation(db)?,
+                    alias_gen
+                );
+                Ok(vec![1_i64])
+            },
+        );
+        assert!(matches!(result, Err(ContractError::StaleRevision)));
+        assert!(
+            cat.aggregates
+                .snapshot::<Vec<i64>>(&key, meta.catalog_revision)
+                .is_none()
+        );
+        let retry = cat
+            .aggregates
+            .get_checked(
+                key,
+                Rank::List,
+                cat.current_publication_meta().unwrap(),
+                cat.alias_generation().unwrap(),
+                TEST_WAIT.get(),
+                |_, _| Ok(vec![2_i64]),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(*retry.value, vec![2]);
+    }
+    drop(cat);
+    let _ = std::fs::remove_dir_all(fx.base);
+}
+
+#[test]
 fn staging_manifest_isolation_abort_and_from_query_generation_checks() {
     use crate::catalog::{browse::FileBrowseRequest, interface::CatalogReadRepository};
     let (fx, _, _) = catalog(6);
@@ -1124,6 +1316,11 @@ fn staging_manifest_isolation_abort_and_from_query_generation_checks() {
         )
         .unwrap();
     assert_eq!(cat.append_manifest_batch(staged_id, &[1, 2, 3]).unwrap(), 3);
+    assert!(cat.list_selection_manifest_items(-1).unwrap().is_empty());
+    assert!(matches!(
+        cat.list_selection_manifest_items(staged_id),
+        Err(ContractError::StaleRevision)
+    ));
     let read_err = cat.list_selection_manifest_items_after(staged_id, 0, 100);
     assert!(
         matches!(read_err, Err(ContractError::StaleRevision)),
@@ -1132,6 +1329,10 @@ fn staging_manifest_isolation_abort_and_from_query_generation_checks() {
     cat.abort_staging_manifest(staged_id, "cancelled").unwrap();
     let status = cat.manifest_status(staged_id).unwrap().unwrap();
     assert_eq!(status.state, "cancelled");
+    assert!(matches!(
+        cat.list_selection_manifest_items(staged_id),
+        Err(ContractError::StaleRevision)
+    ));
     let rows_left: i64 = cat
         .checkout_reader()
         .unwrap()
@@ -1196,7 +1397,80 @@ fn staging_manifest_isolation_abort_and_from_query_generation_checks() {
         .list_selection_manifest_items_after(built.manifest_id, 0, 100)
         .unwrap();
     assert_eq!(items.len(), 6);
+    assert_eq!(
+        cat.list_selection_manifest_items(built.manifest_id)
+            .unwrap(),
+        items
+    );
     fx.cleanup();
+}
+
+#[test]
+fn finalization_fails_and_discards_staged_items_on_either_generation_change() {
+    use crate::catalog::interface::CatalogReadRepository;
+
+    let (fx, _, _) = catalog(2);
+    let cat = &fx.catalog;
+    for alias_edit in [true, false] {
+        let meta = cat.current_publication_meta().unwrap();
+        let alias_gen = cat.alias_generation().unwrap();
+        let id = cat
+            .begin_staging_manifest(
+                "download_matching",
+                meta.catalog_revision,
+                meta.policy_generation,
+            )
+            .unwrap();
+        assert_eq!(cat.append_manifest_batch(id, &[1, 2]).unwrap(), 2);
+        if alias_edit {
+            cat.combine_groups("extension", &["png".into(), "jpg".into()], None, None)
+                .unwrap();
+        } else {
+            crate::policies::bump_policy_generation(&cat.lock().unwrap().conn).unwrap();
+        }
+        assert!(matches!(
+            cat.finalize_staging_manifest(
+                id,
+                "digest",
+                2,
+                Some(meta.policy_generation),
+                Some(alias_gen)
+            ),
+            Err(ContractError::StaleRevision)
+        ));
+        assert_eq!(cat.manifest_status(id).unwrap().unwrap().state, "failed");
+        assert!(matches!(
+            cat.list_selection_manifest_items(id),
+            Err(ContractError::StaleRevision)
+        ));
+        let left: i64 = cat
+            .checkout_reader()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM selection_manifest_items WHERE manifest_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+    fx.cleanup();
+}
+
+#[test]
+fn reopening_catalog_reclaims_orphaned_scratch_runs() {
+    let dir = crate::catalog::test_support::unique_temp_dir("scratch_reopen");
+    let cat = SqliteCatalog::open(&dir).unwrap();
+    let orphan = cat.scratch.dir().join("run-orphan.tmp");
+    let other = cat.scratch.dir().join("keep.txt");
+    drop(cat);
+    std::fs::write(&orphan, b"orphan").unwrap();
+    std::fs::write(&other, b"keep").unwrap();
+    let reopened = SqliteCatalog::open(&dir).unwrap();
+    assert!(!orphan.exists());
+    assert_eq!(std::fs::read(&other).unwrap(), b"keep");
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1243,4 +1517,168 @@ fn migration_0026_backup_and_restore_preserves_aliases_and_schema_version() {
     drop(restored);
     let _ = std::fs::remove_dir_all(src);
     let _ = std::fs::remove_dir_all(dst);
+}
+
+#[test]
+fn tier_b_round_trip_preserves_alias_rows_and_partial_set_number_index() {
+    use crate::catalog::{
+        aliases::GroupAliasEntry,
+        generate_synthetic_corpus,
+        test_support::{count, seed_epoch, unique_temp_dir},
+    };
+    use crate::storage::{
+        PrivateRootManager,
+        lifecycle::{create_tier_b_backup, restore_tier_b_backup},
+    };
+    let base = unique_temp_dir("tier_b_partial_set_number");
+    let root = PrivateRootManager::open(&base.join("root")).unwrap();
+    let dir = root.path().join("catalog");
+    let cat = SqliteCatalog::open(&dir).unwrap();
+    seed_epoch(&cat);
+    let other = cat
+        .ensure_provider_group_epoch("p", "news.example", 563, "alt.test.two")
+        .unwrap()
+        .2;
+    let mut rows = generate_synthetic_corpus(99, 40);
+    for (i, row) in rows.iter_mut().enumerate() {
+        if i % 2 == 0 {
+            row.epoch_id = other;
+        }
+        row.sender = Some(
+            if i % 2 == 0 {
+                "alice@example.com"
+            } else {
+                "bob@example.com"
+            }
+            .into(),
+        );
+        row.subject = format!("trip set_0{} (1/1)", 3 + i % 2);
+    }
+    cat.ingest_batch(&rows).unwrap();
+    for (key, canonical, member, label) in [
+        ("sender", "alice@example.com", "bob@example.com", "Team AB"),
+        (
+            "group_name",
+            "alt.binaries.test",
+            "alt.test.two",
+            "Both groups",
+        ),
+    ] {
+        cat.combine_groups(
+            key,
+            &[canonical.into(), member.into()],
+            Some(canonical),
+            Some(label),
+        )
+        .unwrap();
+    }
+    let aliases = |cat: &SqliteCatalog| {
+        let db = cat.checkout_reader().unwrap();
+        let mut stmt = db
+            .prepare(
+                "SELECT group_key, member_key, canonical_key, display_label, created_at_utc
+             FROM group_aliases ORDER BY group_key, member_key",
+            )
+            .unwrap();
+        stmt.query_map([], |r| {
+            Ok(GroupAliasEntry {
+                group_key: r.get(0)?,
+                member_key: r.get(1)?,
+                canonical_key: r.get(2)?,
+                display_label: r.get(3)?,
+                created_at_utc: r.get(4)?,
+            })
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    };
+    let generation = cat.alias_generation().unwrap();
+    assert!(generation > 1);
+    let expected_rows = aliases(&cat);
+    assert_eq!(expected_rows.len(), 2);
+    assert_eq!(expected_rows[0].group_key, "group_name");
+    assert_eq!(expected_rows[1].group_key, "sender");
+
+    // Stop after both base blocks are stored. Simulate a legacy photos block
+    // without SET_NUMBER (column ordinal 4, kind 0, block 0).
+    while count(
+        &cat,
+        "SELECT count(*) FROM file_index_blocks WHERE block>=0 AND stored&1",
+    ) < 2
+    {
+        assert!(!cat.file_index_step().unwrap().finished);
+    }
+    sql(
+        &cat,
+        "UPDATE file_index_blocks SET stored=stored & ~16 WHERE block=0;
+               DELETE FROM file_index WHERE part=(4 << 56);",
+    );
+    let check_partial = |cat: &SqliteCatalog| {
+        assert_eq!(
+            count(cat, "SELECT stored FROM file_index_blocks WHERE block=0"),
+            7
+        );
+        assert_eq!(
+            count(cat, "SELECT stored FROM file_index_blocks WHERE block=1"),
+            23
+        );
+        assert_eq!(
+            count(cat, "SELECT count(*) FROM file_index WHERE part=(4 << 56)"),
+            0
+        );
+        assert_eq!(
+            count(
+                cat,
+                "SELECT count(*) FROM file_index WHERE part=(4 << 56)+1"
+            ),
+            1
+        );
+    };
+    check_partial(&cat);
+    let (receipt, leaf) = create_tier_b_backup(&root, &cat).unwrap();
+    let snapshot = root.path().join("backups").join(leaf);
+    sql(&cat, "DELETE FROM group_aliases");
+    drop(cat);
+    restore_tier_b_backup(&root, &snapshot, Some(&receipt.blake3_hex)).unwrap();
+    let restored = SqliteCatalog::open(&dir).unwrap();
+    assert_eq!(restored.alias_generation().unwrap(), generation);
+    assert_eq!(aliases(&restored), expected_rows);
+    check_partial(&restored);
+    {
+        let reader = restored.checkout_reader().unwrap();
+        let db = &reader.unchecked_transaction().unwrap();
+        let query = ast(QueryScope::FollowedGroups, vec![], 50);
+        let (mut spec, ..) = restored.browse_spec(db, &request(&query)).unwrap();
+        let options = by(&[ThreadGroupKey::SetNumber]);
+        limit(&mut spec, &options);
+        let sizer = || Sizer::patient(db, &restored.posted_sizes).unwrap();
+        let expected = build(
+            db,
+            spec.cheapest(db).unwrap(),
+            &options.levels,
+            &[],
+            sizer(),
+        )
+        .unwrap();
+        let found = build_all(
+            db,
+            &restored.file_index,
+            &spec,
+            &options.levels,
+            &[],
+            sizer(),
+        )
+        .unwrap();
+        assert_eq!(found.ids.len(), 40);
+        assert_eq!(found.outer.len(), 2);
+        assert_eq!(found.ids, expected.ids);
+        assert_eq!(found.outer, expected.outer);
+        assert_eq!(found.sections, expected.sections);
+        assert!(restored.file_index.telemetry.snapshot().0 >= 2);
+    }
+    check_partial(&restored);
+    drop(restored);
+    drop(root);
+    let _ = std::fs::remove_dir_all(base);
 }

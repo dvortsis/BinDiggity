@@ -47,23 +47,18 @@ pub struct ArchiveInspection {
     pub entries: Vec<InspectedArchiveEntry>,
 }
 
-/// Return original paths so identical basenames in different folders remain distinct.
+/// Flag unsafe paths even with no configured extensions. Return original paths
+/// so identical basenames in different folders remain distinct.
 pub fn dangerous_entries(
     entries: &[ArchiveEntryRow],
     dangerous_extensions: &[String],
 ) -> Vec<String> {
     use std::collections::HashSet;
-    if dangerous_extensions.is_empty() {
-        return Vec::new();
-    }
     let extensions: HashSet<_> = dangerous_extensions
         .iter()
         .map(|ext| ext.trim().trim_start_matches('.').to_ascii_lowercase())
         .collect();
-    let mut seen = HashSet::new();
-    let mut result = Vec::new();
-    for entry in entries {
-        let path = entry.member_path.as_str();
+    let has_dangerous_extension = |path: &str| {
         let basename = path
             .trim_end_matches(['/', '\\'])
             .rsplit(['/', '\\'])
@@ -73,6 +68,25 @@ pub fn dangerous_entries(
             && !stem.is_empty()
             && !ext.is_empty()
             && extensions.contains(&ext.to_ascii_lowercase())
+        {
+            return true;
+        }
+        // Only non-empty segments between the first and last can disguise an extension.
+        let mut segments = basename.split('.').filter(|part| !part.is_empty());
+        segments.next();
+        segments.next_back();
+        segments.any(|part| extensions.contains(&part.to_ascii_lowercase()))
+    };
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for entry in entries {
+        let path = entry.member_path.as_str();
+        let bytes = path.as_bytes();
+        let unsafe_path = path.contains('\0')
+            || path.starts_with(['/', '\\'])
+            || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+            || path.split(['/', '\\']).any(|part| part == "..");
+        if (unsafe_path || (!extensions.is_empty() && has_dangerous_extension(path)))
             && seen.insert(path)
         {
             result.push(path.to_owned());
@@ -676,9 +690,8 @@ mod tests {
     use super::*;
     use crate::catalog::test_support::{count, unique_temp_dir};
 
-    #[test]
-    fn dangerous_paths_preserve_order_and_stop_at_fifty() {
-        let row = |path: &str| ArchiveEntryRow {
+    fn row(path: &str) -> ArchiveEntryRow {
+        ArchiveEntryRow {
             entry_id: 1,
             file_id: FileId(1),
             format: "zip".into(),
@@ -687,7 +700,45 @@ mod tests {
             compressed_bytes: None,
             encrypted: false,
             observed_at_utc: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn unsafe_paths_are_reported_without_configured_extensions() {
+        let unsafe_paths = [
+            "../outside.txt",
+            r"..\outside.jpg",
+            "/etc/passwd",
+            r"\rooted.txt",
+            r"C:\evil.txt",
+            "d:relative.txt",
+            r"folder/..\nested.txt",
+            "file\0name.txt",
+        ];
+        let mut entries = unsafe_paths.map(row).to_vec();
+        entries.extend(["../outside.txt", "folder/file..txt", "1:ok.txt"].map(row));
+        assert_eq!(dangerous_entries(&entries, &[]), unsafe_paths);
+    }
+
+    #[test]
+    fn dangerous_extensions_can_be_embedded_or_final() {
+        let entries = [
+            "invoice.exe.pdf",
+            "invoice.pdf.exe",
+            "readme.BAT.txt",
+            "folder/release.v1.2.jpg",
+            "folder.exe.pdf/safe.txt",
+            ".exe.pdf",
+        ]
+        .map(row);
+        assert_eq!(
+            dangerous_entries(&entries, &[".EXE".into(), "bat".into()]),
+            ["invoice.exe.pdf", "invoice.pdf.exe", "readme.BAT.txt"]
+        );
+    }
+
+    #[test]
+    fn dangerous_paths_preserve_order_and_stop_at_fifty() {
         let entries = [
             "dir/a.ExE",
             r"folder\test.BAT",

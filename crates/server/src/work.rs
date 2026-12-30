@@ -13,6 +13,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{get, post};
+use bindiggity_contracts::ContractError;
 use bindiggity_engine::catalog::{Asker, Wants};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -94,6 +95,7 @@ struct Progress {
     total: Option<u64>,
     result: Option<Value>,
     error: Option<String>,
+    error_code: Option<&'static str>,
     reported: Instant,
     /// When a page last asked for it.
     asked: Instant,
@@ -119,18 +121,26 @@ impl Work {
 
     fn view_with_position(&self, queue_position: Option<usize>) -> Value {
         let progress = self.progress();
-        json!({
+        let mut view = json!({
             "id": self.id.to_string(), "kind": self.kind, "label": self.label,
             "started_at_utc": self.started_at_utc, "state": progress.phase,
-            "queue_position": queue_position,
+            "queue_position": if progress.phase == Phase::Queued { queue_position } else { None },
             "stopping": matches!(progress.phase, Phase::Running | Phase::Queued) && self.is_stopped(),
             "done": progress.done, "total": progress.total,
             "result": progress.result, "error": progress.error,
-        })
+        });
+        if let Some(code) = progress.error_code {
+            view["error_code"] = json!(code);
+        }
+        view
     }
 
-    fn view(&self) -> Value {
-        self.view_with_position(None)
+    fn publish_update(&self, s: &AppState) -> Value {
+        let view = self.view_with_position(s.works.queue_position(self.id));
+        if self.listed.load(Ordering::Acquire) {
+            s.events.publish("work_updated", view.clone());
+        }
+        view
     }
 
     fn stop(&self) {
@@ -163,36 +173,50 @@ impl Work {
             }
             progress.reported = Instant::now();
         }
-        s.events.publish("work_updated", self.view());
+        self.publish_update(s);
     }
 
-    fn end(&self, s: &AppState, result: &Result<Value, ApiError>) {
+    fn record_result(&self, result: &Job) {
+        let mut progress = self.progress();
+        progress.phase = match result {
+            // It may have been through before it heard of the stop.
+            Ok(value) if value["stopped"] == true => Phase::Stopped,
+            Ok(value) if value["error"].is_string() => Phase::Failed,
+            Ok(_) => Phase::Done,
+            Err(_) if self.is_stopped() => Phase::Stopped,
+            Err(_) => Phase::Failed,
+        };
+        if progress.phase == Phase::Done
+            && let Some(total) = progress.total
         {
-            let mut progress = self.progress();
-            progress.phase = match result {
-                // It may have been through before it heard of the stop.
-                Ok(value) if value["stopped"] == true => Phase::Stopped,
-                Ok(value) if value["error"].is_string() => Phase::Failed,
-                Ok(_) => Phase::Done,
-                Err(_) if self.is_stopped() => Phase::Stopped,
-                Err(_) => Phase::Failed,
-            };
-            if progress.phase == Phase::Done
-                && let Some(total) = progress.total
-            {
-                progress.done = total;
-            }
-            match result {
-                Ok(value) => {
-                    progress.error = value["message"].as_str().map(str::to_owned);
-                    progress.result = Some(outline(value));
-                }
-                Err(err) if progress.phase == Phase::Failed => progress.error = Some(err.message()),
-                Err(_) => {}
-            }
+            progress.done = total;
         }
+        match result {
+            Ok(value) => {
+                progress.error = value["message"].as_str().map(str::to_owned);
+                progress.result = Some(outline(value));
+            }
+            Err(err) if progress.phase == Phase::Failed => {
+                progress.error = Some(err.message());
+                if matches!(
+                    err,
+                    ApiError::Contract(ContractError::StaleRevision)
+                        | ApiError::Media(ContractError::StaleRevision)
+                ) {
+                    progress.error_code = Some("stale_revision");
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn end(&self, s: &AppState, result: &Job) {
+        self.record_result(result);
         if self.listed.load(Ordering::Acquire) {
-            s.events.publish("work_updated", self.view());
+            self.publish_update(s);
+        }
+        if self.kind.is_mutating() {
+            s.works.publish_queued(s);
         }
     }
 }
@@ -245,6 +269,40 @@ impl Works {
         self.list().retain(|work| work.id != id);
     }
 
+    // All transitions out of Queued take the list lock, including promotion.
+    fn stop_work(&self, id: u64) -> Option<Arc<Work>> {
+        let list = self.list();
+        let work = list.iter().find(|work| work.id == id)?;
+        work.stop();
+        let mut progress = work.progress();
+        if progress.phase == Phase::Queued {
+            progress.phase = Phase::Stopped;
+        }
+        Some(work.clone())
+    }
+
+    fn dismiss_work(&self, id: u64) -> Result<Arc<Work>, ApiError> {
+        let mut list = self.list();
+        let index = list.iter().position(|work| work.id == id).ok_or(UNKNOWN)?;
+        let work = &list[index];
+        {
+            let mut progress = work.progress();
+            match progress.phase {
+                Phase::Running if !work.kind.is_count() => {
+                    return Err(crate::api::invalid("stop it first").into());
+                }
+                Phase::Running => work.stop(),
+                Phase::Queued => {
+                    work.stop();
+                    progress.phase = Phase::Stopped;
+                }
+                _ => {}
+            }
+        }
+        work.listed.store(false, Ordering::Release);
+        Ok(list.remove(index))
+    }
+
     fn begin(&self, kind: Kind, label: Option<String>) -> Arc<Work> {
         let label = label.unwrap_or_default();
         let now_instant = Instant::now();
@@ -272,6 +330,7 @@ impl Works {
                 total: None,
                 result: None,
                 error: None,
+                error_code: None,
                 reported: now_instant,
                 asked: now_instant,
             }),
@@ -303,6 +362,22 @@ impl Works {
         None
     }
 
+    /// Count unlisted jobs too, just as queue_position does. Keep one consistent
+    /// snapshot for the whole update, without rescanning the queue for each job.
+    fn publish_queued(&self, s: &AppState) {
+        let list = self.list();
+        let mut position = 0;
+        for work in list.iter() {
+            if work.kind.is_mutating() && work.progress().phase == Phase::Queued {
+                position += 1;
+                if work.listed.load(Ordering::Acquire) {
+                    s.events
+                        .publish("work_updated", work.view_with_position(Some(position)));
+                }
+            }
+        }
+    }
+
     /// Atomically verifies `id` is the head of the mutating queue, no other mutating
     /// work is running, and `id` has not been stopped; transitions it to `Phase::Running`
     /// under the same lock to prevent TOCTOU races.
@@ -328,6 +403,31 @@ impl Works {
             }
         }
         false
+    }
+
+    fn run_when_ready(
+        &self,
+        own: &Work,
+        promoted: impl FnOnce(),
+        job: impl FnOnce() -> Job,
+    ) -> Job {
+        // A stop before the thread started may already have changed Queued to Stopped.
+        if own.is_stopped() {
+            return Ok(json!({ "stopped": true }));
+        }
+        if own.kind.is_mutating() && own.progress().phase == Phase::Queued {
+            while !self.try_claim_mutating(own.id) {
+                if own.is_stopped() {
+                    return Ok(json!({ "stopped": true }));
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            promoted();
+        }
+        if own.is_stopped() {
+            return Ok(json!({ "stopped": true }));
+        }
+        job()
     }
 
     /// Whether something goes on that changes the catalog.
@@ -401,23 +501,14 @@ fn start(
     // Not on the runtime's blocking threads, which it waits for without a limit when it stops.
     std::thread::spawn(move || {
         let mut end = End(&state, &own, Some(sender));
-        // If queued behind another mutating job, wait here until our turn or until stopped.
-        if own.kind.is_mutating() && own.progress().phase == Phase::Queued {
-            loop {
-                if own.is_stopped() {
-                    end.with(Ok(json!({ "stopped": true })));
-                    return;
-                }
-                if state.works.try_claim_mutating(own.id) {
-                    if own.listed.load(Ordering::Acquire) {
-                        state.events.publish("work_updated", own.view());
-                    }
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(40));
-            }
-        }
-        let result = job(&state, &own);
+        let result = state.works.run_when_ready(
+            &own,
+            || {
+                own.publish_update(&state);
+                state.works.publish_queued(&state);
+            },
+            || job(&state, &own),
+        );
         end.with(result);
     });
     (work, receiver)
@@ -510,9 +601,7 @@ pub(crate) async fn finish_soon(
     if kind.is_count() {
         tokio::spawn(end_unwanted(s.clone(), work.clone()));
     }
-    let view = work.view();
-    s.events.publish("work_updated", view.clone());
-    Soon::Later(view)
+    Soon::Later(work.publish_update(s))
 }
 
 async fn end_unwanted(s: Arc<AppState>, work: Arc<Work>) {
@@ -562,39 +651,49 @@ async fn show(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResu
 }
 
 pub(crate) async fn stop(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
-    let work = s.works.get(&id).ok_or(UNKNOWN)?;
-    work.stop();
-    let view = if work.progress().phase == Phase::Queued {
-        work.progress().phase = Phase::Stopped;
-        work.view()
-    } else {
-        work.view_with_position(s.works.queue_position(work.id))
-    };
-    s.events.publish("work_updated", view.clone());
+    let work = s
+        .works
+        .stop_work(id.parse().map_err(|_| UNKNOWN)?)
+        .ok_or(UNKNOWN)?;
+    let view = work.publish_update(&s);
+    if work.kind.is_mutating() {
+        s.works.publish_queued(&s);
+    }
     Ok(json_ok(json!({ "work": view })))
 }
 
 /// Takes work off the list. A count that still goes on ends.
 pub(crate) async fn dismiss(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
-    let work = s.works.get(&id).ok_or(UNKNOWN)?;
-    let phase = work.progress().phase;
-    if phase == Phase::Running {
-        if !work.kind.is_count() {
-            return Err(crate::api::invalid("stop it first").into());
-        }
-        work.stop();
-    } else if phase == Phase::Queued {
-        work.stop();
-        work.progress().phase = Phase::Stopped;
-    }
-    s.works.forget(work.id);
+    let work = s.works.dismiss_work(id.parse().map_err(|_| UNKNOWN)?)?;
     s.events.publish("work_removed", json!({ "id": id }));
+    if work.kind.is_mutating() {
+        s.works.publish_queued(&s);
+    }
     Ok(json_ok(json!({ "removed": true })))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_revision_failure_has_a_machine_readable_work_error() {
+        let works = Works::default();
+        let work = works.begin(Kind::BuildSelection, None);
+        assert!(work.view_with_position(None).get("error_code").is_none());
+        work.record_result(&Err(ApiError::from(ContractError::StaleRevision)));
+        let view = work.view_with_position(None);
+        assert_eq!(view["state"], "failed");
+        assert_eq!(view["error_code"], "stale_revision");
+        assert!(view["error"].is_string());
+
+        let stopped = works.begin(Kind::BuildSelection, None);
+        stopped.stop();
+        stopped.record_result(&Err(ApiError::from(ContractError::StaleRevision)));
+        let view = stopped.view_with_position(None);
+        assert_eq!(view["state"], "stopped");
+        assert!(view.get("error_code").is_none());
+    }
 
     #[test]
     fn mutating_works_serialize_in_fifo_order_and_queued_stop_skips_execution() {
@@ -612,8 +711,8 @@ mod tests {
         assert!(!works.try_claim_mutating(w3.id));
 
         // Stop w2 while queued: it must not claim or run, and w3 moves to position 1.
-        w2.stop();
-        w2.progress().phase = Phase::Stopped;
+        works.stop_work(w2.id).unwrap();
+        assert_eq!(w2.progress().phase, Phase::Stopped);
         assert!(!works.try_claim_mutating(w2.id));
         assert_eq!(works.queue_position(w3.id), Some(1));
         // Still blocked while w1 runs.
@@ -626,5 +725,35 @@ mod tests {
         assert_eq!(works.queue_position(w3.id), None);
         // Second claim attempt returns false because w3 is already Running.
         assert!(!works.try_claim_mutating(w3.id));
+    }
+
+    #[test]
+    fn stops_before_start_and_during_promotion_skip_the_job() {
+        let works = Works::default();
+        let first = works.begin(Kind::DeleteFiles, None);
+        let stopped = works.begin(Kind::QueueDownloads, None);
+        let dismissed = works.begin(Kind::DeleteCopies, None);
+        let racing = works.begin(Kind::Prune, None);
+        works.stop_work(stopped.id).unwrap();
+        assert!(works.dismiss_work(dismissed.id).is_ok());
+        let never_run = || -> Job { panic!("stopped work ran") };
+        for work in [&stopped, &dismissed] {
+            let result = works.run_when_ready(work, || panic!("stopped work promoted"), never_run);
+            assert_eq!(result.ok().unwrap()["stopped"], true);
+        }
+
+        // Force the other lock ordering: stop just after the claim, before dispatch.
+        first.progress().phase = Phase::Done;
+        std::thread::scope(|scope| {
+            let promoted = || {
+                assert_eq!(racing.progress().phase, Phase::Running);
+                scope
+                    .spawn(|| works.stop_work(racing.id).unwrap())
+                    .join()
+                    .unwrap();
+            };
+            let result = works.run_when_ready(&racing, promoted, never_run);
+            assert_eq!(result.ok().unwrap()["stopped"], true);
+        });
     }
 }

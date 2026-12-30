@@ -275,7 +275,7 @@ export function QueryControls({ client, onClutterChange, query, onQueryChange, g
   const ViewIcon = PRESENTATIONS.find(({ id }) => id === presentation)!.icon;
   const listPictures = presentation === "details" && !!onListThumbnails && hasPictures(ast.content_type);
   const canFold = ast.projection === "files" && !threaded && !!onCollapseDuplicates;
-  const canFoldArchives = ast.projection === "files" && !!onCollapseArchives;
+  const canFoldArchives = noun === "files" && !!onCollapseArchives;
   const chooseContentType = (content_type: ContentType) => { if (content_type !== ast.content_type) update({ content_type }, true); };
   const filterCount = selectors.length + Number(ast.hide_known_incomplete) + Number(!!query.clutter);
 

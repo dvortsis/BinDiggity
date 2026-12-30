@@ -62,19 +62,44 @@ const OPEN_TO_CLOSE: Record<string, string> = {
 };
 const CLOSE_CHARS = new Set(Object.values(OPEN_TO_CLOSE));
 const INVISIBLE_SENDER_CHARS = /[\u00AD\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
-const HTML_DELIM_ENTITY = /&(?:lt|gt|quot|apos|#34|#39|#60|#62);/i;
+const SENDER_ENTITIES: Record<string, string> = {
+  "&lt;": "<", "&#60;": "<", "&gt;": ">", "&#62;": ">",
+  "&quot;": "\"", "&#34;": "\"", "&apos;": "'", "&#39;": "'", "&amp;": "&",
+};
 
 function cleanSenderText(raw: string): string {
-  let s = raw;
-  if (HTML_DELIM_ENTITY.test(s)) {
-    s = s
-      .replace(/&lt;|&#60;/gi, "<")
-      .replace(/&gt;|&#62;/gi, ">")
-      .replace(/&quot;|&#34;/gi, "\"")
-      .replace(/&apos;|&#39;/gi, "'")
-      .replace(/&amp;/gi, "&");
-  }
-  return s.replace(INVISIBLE_SENDER_CHARS, "").replace(/\s+/g, " ").trim();
+  return raw.replace(/&(?:[a-z]+|#\d+);/gi, entity => SENDER_ENTITIES[entity.toLowerCase()] ?? entity)
+    .replace(INVISIBLE_SENDER_CHARS, "").replace(/\s+/g, " ").trim();
+}
+
+// Decode after extracting the name so encoded punctuation cannot change the address parsing.
+function decodeSenderWords(name: string): string {
+  if (!name.includes("=?")) return name;
+  const word = /( *)=\?(utf-8|iso-8859-1|us-ascii)\?([qb])\?([^\s?]+)\?=/gi;
+  let previousEnd = -1;
+  return name.replace(word, (match, space: string, charset: string, encoding: string, payload: string, offset: number) => {
+    try {
+      const isQ = encoding.toLowerCase() === "q";
+      if (isQ && (/[^\x21-\x7e]/.test(payload) || /=(?![\da-f]{2})/i.test(payload))) return match;
+      const bytes = isQ
+        ? payload.replace(/_/g, " ").replace(/=([\da-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+        : atob(payload);
+      // Each character of the binary string already corresponds to its Latin-1 code point.
+      let decoded = bytes;
+      if (/[^\x00-\x7f]/.test(bytes)) {
+        if (charset.toLowerCase() === "us-ascii") return match;
+        if (charset.toLowerCase() === "utf-8") {
+          decoded = new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(bytes, c => c.charCodeAt(0)));
+        }
+      }
+      // RFC 2047 §6.2 ignores whitespace only between successfully decoded words.
+      const prefix = offset === previousEnd ? "" : space;
+      previousEnd = offset + match.length;
+      return prefix + decoded;
+    } catch {
+      return match;
+    }
+  }).replace(INVISIBLE_SENDER_CHARS, "").replace(/\s+/g, " ").trim();
 }
 
 function isSenderDelim(c: string): boolean {
@@ -157,7 +182,7 @@ function peelSenderWrappers(raw: string): string {
 /** The readable part of a posted sender, such as "Name" in `Name <name@example.com>` or `name@example.com (Name)`. */
 export function senderName(sender: string): string {
   const cleaned = cleanSenderText(sender);
-  if (!cleaned.includes("@")) return sender.trim();
+  if (!cleaned.includes("@")) return decodeSenderWords(cleaned);
   const s = peelSenderWrappers(cleaned);
   let i = 0;
   let plain = "";
@@ -189,6 +214,10 @@ export function senderName(sender: string): string {
     const c = s[i];
     if (/\s/.test(c)) {
       if (!flushPlain()) return sender.trim();
+      i++;
+    } else if (c === ";" && (plain.slice(plain.lastIndexOf("&")).toLowerCase() + c) in SENDER_ENTITIES) {
+      // A literal entity left by one pass (e.g. &amp;lt;) is part of the name.
+      plain += c;
       i++;
     } else if (c === "," || c === ";" || CLOSE_CHARS.has(c)) {
       return sender.trim();
@@ -279,7 +308,7 @@ export function senderName(sender: string): string {
   }
   if (!flushPlain()) return sender.trim();
   flushPending();
-  return phrases.join(" ") || addr || sender.trim();
+  return decodeSenderWords(phrases.join(" ") || addr || sender.trim());
 }
 
 /**

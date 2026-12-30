@@ -181,8 +181,7 @@ pub struct ScratchSpace {
     root: PathBuf,
     reserved_bytes: AtomicU64,
     next_id: AtomicU64,
-    /// Active opaque scratch filenames created in this process; anything else found
-    /// on startup cleanup is abandoned from a previous crash and removed safely.
+    /// Run startup cleanup once so later calls preserve active scratch files.
     init_once: Mutex<bool>,
 }
 
@@ -223,6 +222,7 @@ impl ScratchSpace {
                     };
                     // Only remove opaque disposable run files we create.
                     if name_str.starts_with("run-")
+                        && name_str.ends_with(".tmp")
                         && let Ok(Some(file)) =
                             scratch_dir.leaf(name_str, crate::storage::OpenMode::Remove)
                     {
@@ -343,6 +343,11 @@ impl ScratchFile {
         self.file.as_mut().expect("scratch file open")
     }
 
+    /// Release the flushed writer while retaining contained reopen and cleanup.
+    pub fn close_writer(&mut self) {
+        drop(self.file.take());
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -363,7 +368,7 @@ impl ScratchFile {
 
 impl Drop for ScratchFile {
     fn drop(&mut self) {
-        drop(self.file.take());
+        self.close_writer();
         if let Some(parent) = self.scratch.root.parent()
             && let Ok(base_dir) = crate::storage::Directory::open(parent).map(Arc::new)
             && let Ok(scratch_dir) = base_dir.child(SCRATCH_DIR_NAME, false)
@@ -439,6 +444,22 @@ impl ScanTelemetry {
 mod tests {
     use super::*;
     use crate::catalog::test_support::unique_temp_dir;
+
+    #[test]
+    fn scratch_cleanup_preserves_run_notes() {
+        let dir = unique_temp_dir("scratch_run_notes");
+        let scratch = ScratchSpace::new(&dir);
+        std::fs::create_dir_all(scratch.dir()).unwrap();
+        let notes = scratch.dir().join("run-notes.txt");
+        let abandoned = scratch.dir().join("run-tally-1.tmp");
+        std::fs::write(&notes, b"keep").unwrap();
+        std::fs::write(&abandoned, b"stale").unwrap();
+
+        scratch.ensure_clean().unwrap();
+        assert_eq!(std::fs::read(notes).unwrap(), b"keep");
+        assert!(!abandoned.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn scratch_space_rejects_excessive_reservation_and_cleans_abandoned_runs() {

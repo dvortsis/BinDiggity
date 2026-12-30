@@ -12,7 +12,7 @@ import { AppShell, type OpenedHead, isBrowseSection, LIBRARY_SECTIONS, WORKSPACE
 import { AboutView, readAbout } from "./components/AboutView";
 import { HomeView } from "./components/HomeView";
 import { AuthGate, SessionConnectionError, SessionSplash } from "./components/AuthGate";
-import { BrowseView, selectionQueryKey, useBrowsePage, type BrowseQuery, type ListStart } from "./components/BrowseView";
+import { BranchQuestion, BrowseView, savedView, selectionQueryKey, useBrowsePage, type BranchManifest, type BranchSelection, type BrowseQuery, type ListStart } from "./components/BrowseView";
 import { catalogQuery, clutterFilter, stripClutter } from "./components/clutter";
 import { useUsenetSettings } from "./components/UsenetSettings";
 import { policyKey } from "./components/browseCatalog";
@@ -404,7 +404,8 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const [skipClutter, setSkipClutter] = useState(false);
   useEffect(() => { if (!hygiene?.enabled) setSkipClutter(false); }, [hygiene?.enabled]);
   const clutter = useMemo(() => skipClutter ? undefined : clutterFilter(hygiene), [hygiene, skipClutter]);
-  const [baseQuery, setQuery] = useState<BrowseQuery>(() => ({ ast: { ...buildDefaultQueryAst(), page_size: loadPageSize() }, phrase: "", branch: null }));
+  const [baseQuery, setQuery] = useState<BrowseQuery>(() => ({ ast: { ...buildDefaultQueryAst(), page_size: loadPageSize() }, phrase: "", branch: null,
+    ...(savedView().collapseArchives && { collapse_archives: true }) }));
   const query = useMemo(() => ({ ...baseQuery, clutter }), [baseQuery, clutter]);
   const [status, setStatus] = useState("");
   useEffect(() => {
@@ -466,7 +467,27 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const { start: exportNzb, ...nzbExport } = useNzbExport(client, setStatus);
   const oldPosts = useOldPostCount(client);
   const questions = useCategoryQuestionHost();
+  const pendingBranches = useRef(new Map<DecimalId, BranchSelection>());
+  const [branchManifests, setBranchManifests] = useState<BranchManifest[]>([]);
+  function offerBranch(selection: BranchSelection, result: { manifest_id: DecimalId; total_files: number; known_bytes?: number; unknown_size_count?: number }) {
+    if (!result.total_files) return;
+    setBranchManifests(old => [...old, { ...result, count: result.total_files, kind: selection.kind,
+      thread: selection.thread, branchSelection: selection }]);
+  }
+  function finishBranch(work: WorkDto) {
+    const selection = pendingBranches.current.get(work.id);
+    if (!selection || work.kind !== "build_selection" || work.state === "queued" || work.state === "running") return;
+    pendingBranches.current.delete(work.id);
+    const result = work.result;
+    if (work.state === "done" && typeof result?.manifest_id === "string") {
+      offerBranch(selection, { manifest_id: result.manifest_id,
+        total_files: typeof result.total_files === "number" ? result.total_files : work.total ?? work.done,
+        known_bytes: typeof result.known_bytes === "number" ? result.known_bytes : undefined,
+        unknown_size_count: typeof result.unknown_size_count === "number" ? result.unknown_size_count : undefined });
+    }
+  }
   const background = useBackgroundWork(client, autoLoad, work => {
+    finishBranch(work);
     setStatus(workResult(work));
     // Live updates read the lists again, and these two are not among them.
     void hidden.refresh(); void transfers.refresh();
@@ -639,7 +660,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     if (selectionQueryKey({ ...next, clutter }) !== selectionQueryKey(query)) { setItem(null); setInspectorOpen(false); setSelection(null); }
     // The page of a part keeps the view that it was opened in, which changes no default.
     if (next.ast.content_type !== query.ast.content_type) borrowPresentation(next.ast.content_type, next.opened && presentation);
-    setQuery({ ...next, clutter: undefined });
+    setQuery({ ...next, collapse_archives: next.collapse_archives ?? query.collapse_archives, clutter: undefined });
     setListStart(undefined);
   }
   /** The parts beside each opened one, and what the preview pane showed before. */
@@ -860,6 +881,8 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     toolbar={browsing ? <div className="page-toolbar" ref={setToolbarBar} /> : undefined} topTools={browsing ? <div className="top-tools" ref={setToolbarTop} /> : undefined}
     scrollKey={browsing ? selectionQueryKey(query) + JSON.stringify(query.levels ?? []) + "/" + (page.pageNumber ?? 1) + "/" + opened.length : undefined} toolbarCollapsed={toolbarCollapsed} onToolbarCollapsedChange={setToolbarCollapsed}
     tray={<Tray>{questions.rows}
+      {branchManifests.map(manifest => <BranchQuestion key={manifest.manifest_id} client={client} manifest={manifest}
+        onStatus={setStatus} onRefresh={markCatalogUpdated} onDismiss={() => setBranchManifests(old => old.filter(item => item !== manifest))} />)}
       {!(section === "settings" && settingsTab === "Storage") && <OldPostRow {...oldPosts} onOpen={() => settings("Storage")} />}
       <NzbExportTray {...nzbExport} />{section !== "jobs" && <WorkRows {...background} onStatus={setStatus} />}</Tray>}
     overlays={<>
@@ -876,7 +899,12 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     {section === "home" && <HomeView client={client} providers={providers} groups={groups} jobs={jobs} jobsAtUtc={transfers.jobsAtUtc} jobsError={jobsError}
       offlineMode={offline?.enabled} pauseAll={paused?.enabled} onNavigate={navigate} onViewJob={job => (isDownloadJob(job) ? viewJob : viewCrawl)(job.job_id)}
       onProviders={beginProviderSetup} onImportNzb={() => showTransfers("NZB")} />}
-    {browsing && !(waitingForSettings && presentation === "threaded") && <BrowseView onClutterChange={hygiene?.enabled ? enabled => {
+    {browsing && !(waitingForSettings && presentation === "threaded") && <BrowseView onBranchSelection={(selection, response) => {
+      if (!("work" in response)) { offerBranch(selection, response); return; }
+      pendingBranches.current.set(response.work.id, selection);
+      // A terminal event may have overtaken the HTTP 202 response.
+      finishBranch(background.find(response.work.id) ?? response.work);
+    }} onClutterChange={hygiene?.enabled ? enabled => {
       setSkipClutter(!enabled);
       setSelection(null); setItem(null); setInspectorOpen(false);
     } : undefined} {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts, countsState, refresh }} catalogTick={facetRevision}

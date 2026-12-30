@@ -883,6 +883,7 @@ impl SqliteCatalog {
         let (handle, thread_revisions) = Self::open_writer(catalog_dir, &config, &checkpoints)?;
         let switch = super::list_jobs::read_switch(&handle.conn)?;
         let scratch = Arc::new(super::resources::ScratchSpace::new(catalog_dir));
+        let _ = scratch.ensure_clean();
         let file_index: Arc<super::file_index::FileIndex> = Default::default();
         let _ = file_index.scratch.set(Arc::clone(&scratch));
         let catalog = Self {
@@ -913,13 +914,13 @@ impl SqliteCatalog {
             writing: AtomicU8::new(WRITABLE),
             aggregates: super::aggregate::Aggregates::new(catalog_dir.to_owned(), config.clone()),
             posted_sizes: Default::default(),
+            telemetry: Arc::clone(&file_index.telemetry),
             file_index,
             post_counts_asked: Default::default(),
             directory: Default::default(),
             opt_flags: Arc::default(),
             memory_budget: Arc::default(),
             scratch,
-            telemetry: Arc::default(),
             config,
         };
         catalog.aggregates.set_switch(switch);
@@ -1845,7 +1846,13 @@ impl SqliteCatalog {
         manifest_id: i64,
     ) -> Result<Vec<FileId>, ContractError> {
         let handle = self.checkout_reader()?;
-        let mut stmt = handle
+        let tx = handle.unchecked_transaction().map_err(persistence)?;
+        match Self::manifest_state(&tx, manifest_id)?.as_deref() {
+            None => return Ok(Vec::new()),
+            Some("ready") => {}
+            Some(_) => return Err(ContractError::StaleRevision),
+        }
+        let mut stmt = tx
             .prepare(
                 "SELECT file_id FROM selection_manifest_items WHERE manifest_id=?1 ORDER BY file_id",
             )
@@ -1863,8 +1870,17 @@ impl SqliteCatalog {
         Ok(out)
     }
 
-    /// Keyset-paginated reader for chunked/large selection manifests (avoids whole-Vec loads, L18).
-    /// Only reads manifests in `'ready'` state unless `allow_building` is explicitly true.
+    fn manifest_state(db: &Connection, manifest_id: i64) -> Result<Option<String>, ContractError> {
+        db.query_row(
+            "SELECT state FROM selection_manifests WHERE manifest_id=?1",
+            [manifest_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(persistence)
+    }
+
+    /// Keyset-paginated reader for ready selection manifests (avoids whole-Vec loads, L18).
     pub fn list_selection_manifest_items_after(
         &self,
         manifest_id: i64,
@@ -1872,15 +1888,7 @@ impl SqliteCatalog {
         limit: usize,
     ) -> Result<Vec<FileId>, ContractError> {
         let handle = self.checkout_reader()?;
-        let state: Option<String> = handle
-            .query_row(
-                "SELECT state FROM selection_manifests WHERE manifest_id=?1",
-                [manifest_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(persistence)?;
-        if state.as_deref() != Some("ready") {
+        if Self::manifest_state(&handle, manifest_id)?.as_deref() != Some("ready") {
             return Err(ContractError::StaleRevision);
         }
         let mut stmt = handle
@@ -1947,15 +1955,7 @@ impl SqliteCatalog {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
-        let state: Option<String> = tx
-            .query_row(
-                "SELECT state FROM selection_manifests WHERE manifest_id=?1",
-                [manifest_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(persistence)?;
-        if state.as_deref() != Some("building") {
+        if Self::manifest_state(&tx, manifest_id)?.as_deref() != Some("building") {
             return Err(ContractError::StaleRevision);
         }
         let mut inserted = 0usize;
@@ -1986,12 +1986,23 @@ impl SqliteCatalog {
         manifest_id: i64,
         digest_hex: &str,
         total_files: i64,
+        expected_policy_generation: Option<i64>,
+        expected_alias_generation: Option<i64>,
     ) -> Result<QueryPublicationMeta, ContractError> {
         let mut handle = self.lock()?;
         let tx = handle
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
+        let meta = publication(&tx).map_err(persistence)?;
+        let alias_generation = super::aliases::read_alias_generation(&tx)?;
+        if expected_policy_generation.is_some_and(|g| g != meta.policy_generation)
+            || expected_alias_generation.is_some_and(|g| g != alias_generation)
+        {
+            Self::abort_staging_manifest_in(&tx, manifest_id, "failed")?;
+            tx.commit().map_err(persistence)?;
+            return Err(ContractError::StaleRevision);
+        }
         let changed = tx
             .execute(
                 "UPDATE selection_manifests
@@ -2003,7 +2014,6 @@ impl SqliteCatalog {
         if changed != 1 {
             return Err(ContractError::StaleRevision);
         }
-        let meta = publication(&tx).map_err(persistence)?;
         tx.commit().map_err(persistence)?;
         Ok(meta)
     }
@@ -2023,6 +2033,15 @@ impl SqliteCatalog {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
+        Self::abort_staging_manifest_in(&tx, manifest_id, final_state)?;
+        tx.commit().map_err(persistence)
+    }
+
+    fn abort_staging_manifest_in(
+        tx: &rusqlite::Transaction<'_>,
+        manifest_id: i64,
+        final_state: &str,
+    ) -> Result<(), ContractError> {
         let updated = tx
             .execute(
                 "UPDATE selection_manifests SET state=?2 WHERE manifest_id=?1 AND state='building'",
@@ -2036,7 +2055,6 @@ impl SqliteCatalog {
             )
             .map_err(persistence)?;
         }
-        tx.commit().map_err(persistence)?;
         Ok(())
     }
 

@@ -125,6 +125,24 @@ impl Sign {
 /// Maximum distinct `group_id`s stored per clean block zone map before marking overflow.
 pub(super) const MAX_META_GROUPS: usize = 64;
 
+/// Inclusive bounds from required predicates on one numeric column.
+#[derive(Clone, Copy, Default)]
+struct Bounds {
+    min: Option<i64>,
+    max: Option<i64>,
+}
+
+impl Bounds {
+    fn excludes(self, min: Option<i64>, max: Option<i64>, has_null: bool) -> bool {
+        let (Some(lo), Some(hi)) = (min, max) else {
+            return false;
+        };
+        !has_null
+            && lo <= hi
+            && (self.min.is_some_and(|v| v > hi) || self.max.is_some_and(|v| v < lo))
+    }
+}
+
 /// Clean-block zone map metadata loaded once per snapshot to skip impossible blocks
 /// before decoding `FIRST` or optional columns (`L3`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -203,12 +221,14 @@ impl BlockMeta {
     }
 
     /// Conservatively returns true ONLY when no file in this clean block can possibly
-    /// satisfy the requested kinds or scope.
+    /// satisfy the requested kinds, scope and numeric predicates.
     pub(super) fn can_skip(
         &self,
         sign: &Sign,
         kinds: &[usize],
         scope: &std::collections::HashSet<i64>,
+        date: Bounds,
+        size: Bounds,
     ) -> bool {
         if !sign.is_near() || !sign.changes.is_empty() || self.base_version != sign.version {
             return false;
@@ -219,7 +239,8 @@ impl BlockMeta {
         if !self.groups_overflow && !self.groups.iter().any(|g| scope.contains(g)) {
             return true;
         }
-        false
+        date.excludes(self.min_date, self.max_date, self.has_null_date)
+            || size.excludes(self.min_bytes, self.max_bytes, self.has_null_bytes)
     }
 }
 
@@ -372,15 +393,18 @@ pub(super) struct FileIndex {
     sized: AtomicU64,
     /// Whether the last list could be made from the index at once.
     ready: AtomicBool,
-    /// Telemetry counters for verifying L3/L22 optimizations in tests and benchmarks.
-    pub first_decodes: AtomicU64,
-    pub blocks_skipped_zone_map: AtomicU64,
-    pub blocks_skipped_dict: AtomicU64,
+    /// Share this handle with the catalog so scan counters have one reset point.
+    pub telemetry: Arc<super::resources::ScanTelemetry>,
     /// Contained scratch storage for exact high-cardinality spill (L4).
     pub scratch: std::sync::OnceLock<Arc<super::resources::ScratchSpace>>,
 }
 
 impl FileIndex {
+    #[cfg(test)]
+    fn first_decodes(&self) -> u64 {
+        self.telemetry.first_decodes.load(Ordering::Relaxed)
+    }
+
     fn cache(&self) -> MutexGuard<'_, Cache> {
         self.cache.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -474,8 +498,7 @@ impl FileIndex {
                     let had = new.parts[kind]
                         .as_ref()
                         .map_or(Columns::FIRST, |p| p.columns());
-                    self.first_decodes.fetch_add(1, Ordering::Relaxed);
-                    let part = stored_part(db, block, kind, sign, columns.with(had))?;
+                    let part = self.read_part(db, block, kind, sign, columns.with(had))?;
                     let part = with_changes(part, block, kind, &new.changed, columns.with(had));
                     new.parts[kind] = Some(Arc::new(part));
                 }
@@ -493,6 +516,22 @@ impl FileIndex {
         let part = new.parts[kind].clone();
         self.keep(block, new);
         Ok(part.filter(|part| part.len() > 0))
+    }
+
+    /// Count actual FIRST decodes by scans, excluding empty kinds and background builds.
+    fn read_part(
+        &self,
+        db: &Connection,
+        block: i64,
+        kind: usize,
+        sign: &Sign,
+        columns: Columns,
+    ) -> Result<Part, ContractError> {
+        let part = stored_part(db, block, kind, sign, columns)?;
+        if part.len() > 0 {
+            self.telemetry.first_decodes.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(part)
     }
 
     /// The names of the files of a part. They are read again each time, because they take much
@@ -519,7 +558,7 @@ impl FileIndex {
                     Arc::new(rows_of(db, &files)?)
                 }
             };
-            let stored = stored_part(db, block, kind, sign, columns)?;
+            let stored = self.read_part(db, block, kind, sign, columns)?;
             let whole = with_changes(stored, block, kind, &changed, columns);
             if let Some(names) = whole
                 .names

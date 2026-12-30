@@ -275,18 +275,22 @@ impl SqliteCatalog {
                 "grouping level '{group_key}' cannot be combined manually"
             )));
         }
+        let label = display_label.map(str::trim);
+        if label == Some("") {
+            return Err(ContractError::InvalidQuery(
+                "display label cannot be blank".into(),
+            ));
+        }
+        let label = label.map(str::to_owned);
         let mut normalized_members: BTreeSet<String> = BTreeSet::new();
         for member in members {
             let norm = normalize_alias_key(group_key, member);
-            if !norm.is_empty() {
-                normalized_members.insert(norm);
+            if norm.is_empty() {
+                return Err(ContractError::InvalidQuery(
+                    "group members cannot be blank".into(),
+                ));
             }
-        }
-        if let Some(canon) = canonical_key {
-            let norm = normalize_alias_key(group_key, canon);
-            if !norm.is_empty() {
-                normalized_members.insert(norm);
-            }
+            normalized_members.insert(norm);
         }
         if normalized_members.len() < 2 {
             return Err(ContractError::InvalidQuery(
@@ -294,20 +298,21 @@ impl SqliteCatalog {
             ));
         }
 
-        let chosen_canon = canonical_key
-            .map(|c| normalize_alias_key(group_key, c))
-            .filter(|c| !c.is_empty())
-            .unwrap_or_else(|| {
-                normalized_members
-                    .iter()
-                    .next()
-                    .cloned()
-                    .unwrap_or_default()
-            });
-        let label = display_label
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let chosen_canon = match canonical_key {
+            Some(raw) => {
+                let key = normalize_alias_key(group_key, raw);
+                if key.is_empty() || !normalized_members.contains(&key) {
+                    return Err(ContractError::InvalidQuery(
+                        "canonical key must be a nonblank member of the group".into(),
+                    ));
+                }
+                key
+            }
+            None => normalized_members
+                .first()
+                .expect("at least two members")
+                .clone(),
+        };
 
         let mut handle = self.lock()?;
         let tx = handle
@@ -551,6 +556,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn combine_validates_members_canonical_key_and_label_before_writing() {
+        let dir = unique_temp_dir("group_alias_validation");
+        let cat = SqliteCatalog::open(&dir).unwrap();
+        let invalid = |members: &[&str], canonical, label| {
+            let members: Vec<_> = members.iter().map(|s| s.to_string()).collect();
+            assert!(
+                matches!(
+                    cat.combine_groups("sender", &members, canonical, label),
+                    Err(ContractError::InvalidQuery(_))
+                ),
+                "accepted {members:?}, {canonical:?}, {label:?}"
+            );
+        };
+        let alice = "alice@example.com";
+        let bob = "bob@example.com";
+        let alternate = "Alice <ALICE@example.com>";
+        for blank in ["", " \t "] {
+            invalid(&[alice, bob], None, Some(blank));
+            invalid(&[alice, bob, blank], None, None);
+            invalid(&[alice, bob], Some(blank), None);
+        }
+        invalid(&[], None, None);
+        invalid(&[alice], Some(bob), None);
+        invalid(&[alice, alternate], None, None);
+        invalid(&[alice, bob], Some("other@example.com"), None);
+        assert_eq!(cat.alias_generation().unwrap(), 0);
+        assert!(cat.alias_map().unwrap().is_empty());
+
+        // Repeated spellings are harmless when two distinct members remain.
+        let (group, _) = cat
+            .combine_groups(
+                "sender",
+                &[alice.into(), alternate.into(), bob.into()],
+                Some(alternate),
+                Some(" Team "),
+            )
+            .unwrap();
+        assert_eq!(group.members.len(), 2);
+        assert_eq!(group.canonical_key, alice);
+        assert_eq!(group.display_label.as_deref(), Some("Team"));
+        drop(cat);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn combine_flatten_uncombine_and_reverse_expansion() {
         let dir = unique_temp_dir("group_aliases");
         let cat = SqliteCatalog::open(&dir).unwrap();
@@ -578,7 +628,7 @@ mod tests {
                     "alice2@example.com (Alice Alt)".into(),
                     "Bob <bob@example.com>".into(),
                 ],
-                Some("alice@example.com"),
+                Some("alice2@example.com"),
                 Some("Alice & Bob"),
             )
             .unwrap();

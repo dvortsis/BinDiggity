@@ -25,7 +25,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        Arc, Condvar, LazyLock, Mutex, MutexGuard,
+        Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -49,7 +49,7 @@ const LEFT_BEHIND: Duration = Duration::from_millis(500);
 const PAUSED_AT_MOST: Duration = Duration::from_secs(300);
 /// What more than this many paused jobs have read would take too much memory.
 const MOST_PAUSED: usize = 2;
-/// The oldest of more waiting jobs than this is given up.
+/// Above this limit the oldest unpinned waiting job is given up.
 const MOST_JOBS: usize = 30;
 const MAX_ENTRIES: usize = 64;
 /// A list of every file of a large newsgroup takes tens of megabytes. The least
@@ -97,9 +97,16 @@ pub(super) enum Rank {
     Extra,
 }
 
-/// Tells a job to stop.
+enum Failed {
+    StaleRevision,
+    Message(String),
+}
+
+/// Signals shared by a job and the callers waiting for this particular run.
 #[derive(Default)]
-struct Cancel {
+struct RunControl {
+    // A retry with the same key must not erase a failure before all waiters wake.
+    failure: OnceLock<Failed>,
     now: AtomicBool,
     /// When everyone who waited had left, in milliseconds since `CLOCK`, or 0.
     left: AtomicU64,
@@ -115,7 +122,7 @@ fn millis() -> u64 {
     CLOCK.elapsed().as_millis() as u64 + 1
 }
 
-impl Cancel {
+impl RunControl {
     fn stop(&self) {
         self.now.store(true, Ordering::Relaxed);
     }
@@ -141,7 +148,7 @@ impl Cancel {
 }
 
 struct Running {
-    cancel: Arc<Cancel>,
+    cancel: Arc<RunControl>,
     waiters: usize,
     started: u64,
     rank: Rank,
@@ -165,8 +172,6 @@ impl Running {
 struct State {
     entries: HashMap<Key, Entry>,
     running: HashMap<Key, Running>,
-    /// Outcome of a job that failed, for the callers still waiting on it.
-    failed: HashMap<Key, String>,
     clock: u64,
     /// When the user last changed a set.
     edited: u64,
@@ -193,7 +198,6 @@ impl Default for State {
         Self {
             entries: HashMap::new(),
             running: HashMap::new(),
-            failed: HashMap::new(),
             clock: 0,
             edited: 0,
             connected: 0,
@@ -308,7 +312,10 @@ impl State {
         }
         self.jobs.push(job);
         if self.jobs.len() > MOST_JOBS
-            && let Some(oldest) = self.jobs.iter().find(|job| job.state == JobState::Waiting)
+            && let Some(oldest) = self
+                .jobs
+                .iter()
+                .find(|job| job.state == JobState::Waiting && !job.listing.pinned)
         {
             self.end_job(oldest.id, None);
         }
@@ -654,6 +661,38 @@ impl Aggregates {
         wait
     }
 
+    /// Check the generations in the cache key before scanning and again before
+    /// publishing. The scan's snapshot cannot see edits committed while it ran.
+    pub fn get_checked<T: Held + Send + Sync + 'static>(
+        &self,
+        key: Key,
+        rank: Rank,
+        meta: QueryPublicationMeta,
+        alias_generation: i64,
+        wait: Duration,
+        compute: impl Fn(&Connection, QueryPublicationMeta) -> Result<T, ContractError> + Send + 'static,
+    ) -> Result<Option<Aggregate<T>>, ContractError> {
+        let (dir, config) = (self.dir.clone(), self.config.clone());
+        let policy_generation = meta.policy_generation;
+        self.get(key, rank, meta, wait, move |db| {
+            let check = |db: &Connection| {
+                let current = publication(db).map_err(persistence)?;
+                if current.policy_generation != policy_generation
+                    || super::aliases::read_alias_generation(db)? != alias_generation
+                {
+                    return Err(ContractError::StaleRevision);
+                }
+                Ok(current)
+            };
+            let value = compute(db, check(db)?)?;
+            // Stay independent of the reader pool, whose callers may be waiting on us.
+            let fresh = open_contained_read_connection(&dir, &config)?;
+            let tx = fresh.unchecked_transaction().map_err(persistence)?;
+            check(&tx)?;
+            Ok(value)
+        })
+    }
+
     /// `None` means the work is still running after `wait`. The key must cover
     /// everything the computation reads apart from the catalog revision,
     /// including the policy generation.
@@ -735,12 +774,11 @@ impl Aggregates {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
-        state.failed.remove(&key);
         if let Some(job) = state.running.get_mut(&key) {
             job.asked = Instant::now();
             job.cancel.come_back();
         } else {
-            let cancel = Arc::new(Cancel::default());
+            let cancel = Arc::new(RunControl::default());
             state.running.insert(
                 key,
                 Running {
@@ -782,8 +820,14 @@ impl Aggregates {
             }
         }
         // Another run can take the place of this one before this caller wakes up again.
-        let mut joined = None;
+        let mut joined: Option<Arc<RunControl>> = None;
         loop {
+            if let Some(failure) = joined.as_ref().and_then(|run| run.failure.get()) {
+                return Err(match failure {
+                    Failed::StaleRevision => ContractError::StaleRevision,
+                    Failed::Message(message) => persistence(message),
+                });
+            }
             if let Some(job) = state.running.get_mut(&key)
                 && !joined
                     .as_ref()
@@ -793,9 +837,6 @@ impl Aggregates {
                 joined = Some(job.cancel.clone());
             }
             if !state.running.contains_key(&key) {
-                if let Some(message) = state.failed.get(&key) {
-                    return Err(persistence(message));
-                }
                 let Some(entry) = state.entries.get(&key) else {
                     return Ok(None);
                 };
@@ -836,7 +877,7 @@ fn note(asker: Option<&Asker>, job: u64) {
 }
 
 /// Whether the work has to end now. A job that lets another one go first waits here.
-fn goes_on(_shared: &Shared, _key: &Key, cancel: &Cancel) -> bool {
+fn goes_on(_shared: &Shared, _key: &Key, cancel: &RunControl) -> bool {
     if cancel.is_set() {
         return false;
     }
@@ -854,7 +895,7 @@ fn run<T: Held + Send + Sync + 'static>(
     key: Key,
     dir: &std::path::Path,
     config: &CatalogRuntimeConfig,
-    cancel: &Arc<Cancel>,
+    cancel: &Arc<RunControl>,
     compute: impl Fn(&Connection) -> Result<T, ContractError>,
 ) {
     struct Connected<'a>(&'a Shared);
@@ -1015,10 +1056,15 @@ fn run<T: Held + Send + Sync + 'static>(
         }
         _ if cancel.is_set() => {}
         Ok(Err(err)) => {
-            state.failed.insert(key, err.to_string());
+            let _ = cancel.failure.set(match err {
+                ContractError::StaleRevision => Failed::StaleRevision,
+                other => Failed::Message(other.to_string()),
+            });
         }
         Err(_) => {
-            state.failed.insert(key, "aggregate worker panicked".into());
+            let _ = cancel
+                .failure
+                .set(Failed::Message("aggregate worker panicked".into()));
         }
     }
     drop(state);
@@ -1040,5 +1086,56 @@ impl Drop for Aggregates {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_overflow_spares_pinned_waiters_even_when_all_are_pinned() {
+        let mut state = State::default();
+        // The oldest job is pinned. The next two are the only eviction candidates.
+        for n in 0..MOST_JOBS + 3 {
+            let key = [n as u8; 32];
+            state.running.insert(
+                key,
+                Running {
+                    cancel: Arc::default(),
+                    waiters: 0,
+                    started: n as u64,
+                    rank: Rank::List,
+                    asked: Instant::now(),
+                    connected: false,
+                    placed: false,
+                    job: None,
+                    progress: Arc::default(),
+                },
+            );
+            let listing = Listing {
+                identity: n.to_string(),
+                about: serde_json::Value::Null,
+                request: serde_json::Value::Null,
+                tree: String::new(),
+                above: vec![],
+                lane: String::new(),
+                page: String::new(),
+                opens: true,
+                counts: false,
+                pinned: !matches!(n, 1 | 2),
+                whole: None,
+            };
+            state.add_job(key, listing).unwrap();
+            if n == MOST_JOBS {
+                assert!(state.running[&[1; 32]].cancel.is_final());
+                assert!(!state.running[&[2; 32]].cancel.is_final());
+            }
+        }
+        assert_eq!(state.jobs.len(), MOST_JOBS + 1);
+        assert!(state.running[&[2; 32]].cancel.is_final());
+        assert!(state.jobs.iter().all(|job| job.listing.pinned
+            && job.state == JobState::Waiting
+            && !state.running[&job.key].cancel.is_final()));
     }
 }

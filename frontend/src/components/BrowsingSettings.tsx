@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { errorText, type ApiClient } from "../api";
 import { UsenetPanel, type UsenetState } from "./UsenetSettings";
 import { TYPE_NAMES } from "./format";
@@ -22,6 +22,21 @@ function CombinedGroupsPanel({ client }: { client: ApiClient }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
+  const panel = useRef<HTMLElement>(null);
+  const restore = useRef<{ group: CombinedGroupDto; index: number; member: number } | null>(null);
+  useLayoutEffect(() => {
+    if (loading || busy || !restore.current || !panel.current) return;
+    const { group, index, member } = restore.current;
+    restore.current = null;
+    // Don't move focus back if the reader moved away while the request was pending.
+    if (document.activeElement !== document.body && document.activeElement !== panel.current.querySelector("h2")) return;
+    const same = groups.findIndex(g => g.group_key === group.group_key && g.canonical_key === group.canonical_key);
+    const row = panel.current.querySelectorAll("li")[same >= 0 ? same : Math.min(index, groups.length - 1)];
+    const buttons = row?.querySelectorAll("button");
+    const target = buttons && (same >= 0 && member >= 0 ? buttons[Math.min(member, buttons.length - 2)] : buttons[buttons.length - 1]);
+    (target ?? panel.current.querySelector("h2"))?.focus();
+  }, [busy, loading, groups]);
+
   const load = useCallback(async () => {
     setLoading(true);
     setError("");
@@ -37,7 +52,9 @@ function CombinedGroupsPanel({ client }: { client: ApiClient }) {
 
   useEffect(() => { void load(); }, [load]);
 
-  async function uncombine(groupKey: string, canonicalKey: string, memberKey?: string) {
+  async function uncombine(group: CombinedGroupDto, memberKey?: string) {
+    const { group_key: groupKey, canonical_key: canonicalKey } = group;
+    restore.current = { group, index: groups.indexOf(group), member: memberKey === undefined ? -1 : group.members.indexOf(memberKey) };
     setBusy(true);
     setError("");
     try {
@@ -50,7 +67,7 @@ function CombinedGroupsPanel({ client }: { client: ApiClient }) {
     }
   }
 
-  return <section className="panel"><h2>Combined groups</h2>
+  return <section ref={panel} className="panel combined-groups" aria-label="Combined groups" aria-busy={busy || loading}><h2 tabIndex={-1}>Combined groups</h2>
     <p className="panel-lead">Manual combinations created at the same grouping level apply everywhere across grouping views and branch actions. Search and block rules stay literal.</p>
     {error && <p role="alert">{error}</p>}
     {loading ? <p className="muted">Loading combined groups…</p> : !groups.length ? <p className="muted">No groups have been combined manually.</p> :
@@ -58,16 +75,16 @@ function CombinedGroupsPanel({ client }: { client: ApiClient }) {
         <div>
           <strong>{group.display_label || group.canonical_key}</strong>{" "}
           <span className="muted">({group.group_key})</span>
-          <div className="row-inline" style={{ flexWrap: "wrap", gap: "0.35rem", marginTop: "0.25rem" }}>
+          <div className="row-inline combined-members">
             {group.members.map(member => <span key={member} className="pill">
-              {member}{" "}
+              <bdi>{member}</bdi>
               <button type="button" className="link-button" disabled={busy}
                 aria-label={`Remove ${member} from ${group.display_label || group.canonical_key}`}
-                onClick={() => void uncombine(group.group_key, group.canonical_key, member)}>×</button>
+                onClick={() => void uncombine(group, member)}>×</button>
             </span>)}
           </div>
         </div>
-        <button type="button" disabled={busy} onClick={() => void uncombine(group.group_key, group.canonical_key)}>Uncombine</button>
+        <button type="button" disabled={busy} aria-label={`Uncombine ${group.display_label || group.canonical_key} (${group.group_key})`} onClick={() => void uncombine(group)}>Uncombine</button>
       </li>)}</ul>}
   </section>;
 }

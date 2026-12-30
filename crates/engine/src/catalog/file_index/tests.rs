@@ -1100,8 +1100,53 @@ fn manual_group_aliases_match_sql_without_double_counting_crossposts() {
 }
 
 #[test]
+fn set_number_backfill_preserves_posted_and_pending_changes() {
+    let (fx, _, _) = catalog(20);
+    let cat = &fx.catalog;
+    sql(cat, "UPDATE files SET normalized_subject='trip set_04'");
+    store_all(cat);
+    let key = part_key(0, 0, Columns::SET_NUMBER);
+    let blob = |key: i64| -> Vec<u8> {
+        cat.checkout_reader()
+            .unwrap()
+            .query_row("SELECT data FROM file_index WHERE part=?1", [key], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let expected = blob(key);
+    let posted = blob(part_key(0, 0, Columns::POSTED));
+    sql(
+        cat,
+        &format!(
+            "DELETE FROM file_index WHERE part={key};
+         UPDATE file_index_blocks SET stored=stored & ~16 WHERE block=0;
+         UPDATE files SET normalized_subject='trip set_09' WHERE file_id=1;"
+        ),
+    );
+    let sign = || {
+        Blocks::read(&cat.checkout_reader().unwrap())
+            .unwrap()
+            .all
+            .remove(0)
+    };
+    let mut before = sign();
+    assert!(before.is_near());
+    assert_eq!(before.changes.len(), 1);
+    assert!(Columns(before.stored).has(Columns::POSTED));
+    assert!(!Columns(before.stored).has(Columns::SET_NUMBER));
+    store_all(cat);
+    before.stored |= Columns::SET_NUMBER.0;
+    assert_eq!(sign(), before);
+    assert_eq!(blob(key), expected, "backfill must use base names");
+    assert_eq!(blob(part_key(0, 0, Columns::POSTED)), posted);
+    fx.cleanup();
+}
+
+#[test]
 fn optional_columns_do_not_redecode_first_and_corrupt_set_number_falls_back() {
-    let (fx, _, _) = catalog(40);
+    // One complete block plus the unstored tail.
+    let (fx, _, _) = catalog(20);
     let cat = &fx.catalog;
     sql(
         cat,
@@ -1111,7 +1156,7 @@ fn optional_columns_do_not_redecode_first_and_corrupt_set_number_falls_back() {
     );
     store_all(cat);
     cat.file_index.forget();
-    cat.file_index.first_decodes.store(0, Ordering::Relaxed);
+    cat.file_index.telemetry.reset();
 
     let spec_first = PopulationSpec {
         scope: QueryScope::FollowedGroups,
@@ -1134,17 +1179,24 @@ fn optional_columns_do_not_redecode_first_and_corrupt_set_number_falls_back() {
     list.tally(&[Grouping::Attribute(AttributeKey::Extension)], None)
         .unwrap()
         .unwrap();
-    let after_first = cat.file_index.first_decodes.load(Ordering::Relaxed);
-    assert!(after_first > 0, "should decode FIRST on cold cache");
+    assert_eq!(cat.file_index.first_decodes(), 1);
 
-    // Requesting SET_NUMBER & PATTERNS on the already-cached clean block must NOT re-decode FIRST.
-    list.tally(&[Grouping::SetNumber, Grouping::SubjectPattern], None)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        cat.file_index.first_decodes.load(Ordering::Relaxed),
-        after_first,
-        "L22: optional columns must attach without re-decoding FIRST"
+    let mut sizer = Sizer::patient(&reader, &cat.posted_sizes).unwrap();
+    list.tally(
+        &[Grouping::SetNumber, Grouping::SubjectPattern],
+        Some(&mut sizer),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(cat.file_index.first_decodes(), 1);
+    let cached = cat.file_index.cache().blocks[&0].parts[0].clone().unwrap();
+    assert!(
+        cached.columns().has(
+            Columns::FIRST
+                .with(Columns::POSTED)
+                .with(Columns::PATTERNS)
+                .with(Columns::SET_NUMBER)
+        )
     );
     drop(reader);
 
@@ -1175,6 +1227,82 @@ fn optional_columns_do_not_redecode_first_and_corrupt_set_number_falls_back() {
 }
 
 #[test]
+fn numeric_zone_maps_skip_impossible_ranges_but_keep_dirty_blocks() {
+    use AttributeKey::{PostDateUtc, SizeBytes};
+    use FieldPredicate::{GteI64, IsUnknown, LteI64};
+    let (fx, _, _) = catalog(20);
+    let cat = &fx.catalog;
+    sql(cat, "UPDATE files SET post_date_utc=100, known_bytes=500");
+    store_all(cat);
+    let scan = |selector| {
+        let spec = PopulationSpec {
+            scope: QueryScope::FollowedGroups,
+            content_type: Some(ContentType::Photos),
+            selector: Some(selector),
+            hide_known_incomplete: false,
+            search_phrase: None,
+            max_crosspost_groups: None,
+            rules: vec![],
+            now: 0,
+            offset: 0,
+            mode: PopulationMode::GroupedBrowse,
+            path: vec![],
+        };
+        cat.file_index.telemetry.reset();
+        let db = cat.checkout_reader().unwrap();
+        let (mut pop, source) = spec.build(crate::query::Drive::Scope).unwrap();
+        let (expected, _) = pop.tally(&db, &source, &[], None).unwrap();
+        let index = spec.indexed(&db, &cat.file_index, false).unwrap().unwrap();
+        let (total, _) = index.tally(&[], None).unwrap().unwrap();
+        assert_eq!(total, expected, "{:?}", spec.selector);
+        let (_, loaded, skipped, ..) = cat.file_index.telemetry.snapshot();
+        assert_eq!(loaded + skipped, 2);
+        (total, skipped)
+    };
+    let date = leaf(GteI64 {
+        field: PostDateUtc,
+        value: 101,
+    });
+    let size = leaf(LteI64 {
+        field: SizeBytes,
+        value: 499,
+    });
+    assert_eq!(scan(date.clone()), (0, 1));
+    assert_eq!(scan(size.clone()), (0, 1));
+    assert_eq!(scan(eq(SizeBytes, "499")), (0, 1));
+    assert_eq!(scan(eq(SizeBytes, "500")).1, 0);
+    let inclusive = MemberExpr::And(vec![
+        leaf(GteI64 {
+            field: PostDateUtc,
+            value: 100,
+        }),
+        leaf(LteI64 {
+            field: SizeBytes,
+            value: 500,
+        }),
+    ]);
+    assert_eq!(scan(inclusive.clone()), (20, 0));
+    assert_eq!(scan(MemberExpr::Or(vec![date.clone(), inclusive])), (20, 0));
+    assert_eq!(scan(MemberExpr::Not(Box::new(size.clone()))), (20, 0));
+    assert_eq!(scan(leaf(IsUnknown { field: SizeBytes })), (0, 0));
+    let both = MemberExpr::And(vec![date.clone(), MemberExpr::And(vec![size.clone()])]);
+    assert_eq!(scan(both.clone()), (0, 1));
+    sql(
+        cat,
+        "UPDATE files SET post_date_utc=101, known_bytes=499 WHERE file_id=1",
+    );
+    assert_eq!(scan(both), (1, 0));
+    sql(
+        cat,
+        "UPDATE files SET post_date_utc=NULL, known_bytes=NULL WHERE file_id IN (1,2)",
+    );
+    store_all(cat);
+    assert_eq!(scan(date), (0, 0));
+    assert_eq!(scan(size), (0, 0));
+    fx.cleanup();
+}
+
+#[test]
 fn zone_maps_skip_out_of_scope_clean_blocks_and_keep_dirty_blocks_eligible() {
     let (fx, groups, _) = catalog(40);
     let cat = &fx.catalog;
@@ -1194,9 +1322,7 @@ fn zone_maps_skip_out_of_scope_clean_blocks_and_keep_dirty_blocks_eligible() {
     );
     store_all(cat);
     cat.file_index.forget();
-    cat.file_index
-        .blocks_skipped_zone_map
-        .store(0, Ordering::Relaxed);
+    cat.file_index.telemetry.reset();
 
     let spec = PopulationSpec {
         scope: QueryScope::Group(groups[1]),
@@ -1223,6 +1349,7 @@ fn zone_maps_skip_out_of_scope_clean_blocks_and_keep_dirty_blocks_eligible() {
     assert!(total > 0);
     assert!(
         cat.file_index
+            .telemetry
             .blocks_skipped_zone_map
             .load(Ordering::Relaxed)
             >= 1,

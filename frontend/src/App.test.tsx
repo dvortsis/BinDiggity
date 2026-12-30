@@ -992,6 +992,64 @@ async function setupPhase5Workspace(providers: ProviderDto[] = []) {
   return { root, calls };
 }
 
+it("uses the saved archive collapse preference on the first catalog request", async () => {
+  localStorage.setItem("bindiggity.browseView", JSON.stringify({ collapseArchives: true }));
+  const { calls } = await setupPhase5Workspace();
+  expect(calls.find(call => call.url === "/api/v1/query")?.body).toMatchObject({ collapse_archives: true });
+});
+
+it.each(["immediate", "background"])("offers the %s branch manifest with its original download folder", async mode => {
+  localStorage.setItem("bindiggity.defaultViews", JSON.stringify({ photos: "threaded" }));
+  let events!: EventTarget;
+  vi.stubGlobal("EventSource", class extends EventTarget {
+    constructor() { super(); events = this; }
+    close() {}
+  });
+  const branch = { key: "group_name" as const, value: "alt.trip", set_id: null, label: "alt.trip", file_count: 100001,
+    total_known_bytes: 0, unknown_size_count: 0, latest_post_date_utc: null, predicate: null };
+  vi.spyOn(ApiClient.prototype, "queryThreadNodes").mockResolvedValue({ meta: META, kind: "branches", total_distinct: 1,
+    branches: [branch], files: [], next_cursor: null });
+  const work = { id: "89", kind: "build_selection" as const, label: "alt.trip", started_at_utc: 1700000000, state: "queued" as const,
+    queue_position: 1, stopping: false, done: 0, total: null, result: null, error: null };
+  const result = { manifest_id: "44", digest_hex: "abc", total_files: 2, alias_generation: 1, meta: META };
+  const create = vi.spyOn(ApiClient.prototype, "createSelectionFromQuery").mockImplementation(async ({ query }) => {
+    if (mode === "background") return { work };
+    return query.ast.content_type === "photos" ? result : { ...result, total_files: 0 };
+  });
+  const grouped = vi.spyOn(ApiClient.prototype, "queryGrouped").mockImplementation(async ({ cursor }) => ({
+    meta: META, total_distinct: 2, hierarchy: [], next_cursor: cursor ? null : "next",
+    items: [{ ...fileRow(cursor ? "302" : "301", "trip.jpg"), content_type: "photos" as const }],
+  }));
+  const enqueue = vi.spyOn(ApiClient.prototype, "enqueueManifestDownload").mockResolvedValue({ jobs: [] });
+  const { root } = await setupPhase5Workspace();
+  if (mode === "immediate") await clickAndFlush(byLabel(root, "Include all file types"));
+  await clickAndFlush(button(root, "More actions for alt.trip"));
+  await clickAndFlush(button(document, "Download branch…"));
+  expect(create.mock.calls.map(([payload]) => payload.query.ast.content_type)).toEqual(
+    mode === "immediate" ? ["photos", "videos", "archives", "nzb", "unidentified"] : ["photos"]);
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({
+    query: expect.objectContaining({ ast: expect.objectContaining({ content_type: "photos", projection: "files" }) }),
+    options: expect.objectContaining({ within: [{ key: "group_name", value: "alt.trip", set_id: null }] }),
+  }));
+  if (mode === "background") {
+    expect(root.querySelector('[aria-label="Download branch"]')).toBeNull();
+    await openSection(root, "Jobs");
+    await act(async () => {
+      const data = JSON.stringify({ ...work, state: "done", result });
+      events.dispatchEvent(new MessageEvent("work_updated", { data }));
+      events.dispatchEvent(new MessageEvent("work_updated", { data }));
+    });
+  }
+  expect(root.querySelectorAll('[aria-label="Download branch"]')).toHaveLength(1);
+  expect(enqueue).not.toHaveBeenCalled();
+  await clickAndFlush(button(root, "Start download"));
+  expect(grouped.mock.calls.map(([request]) => request.cursor)).toEqual([null, "next"]);
+  expect(enqueue).toHaveBeenCalledExactlyOnceWith("44", expect.objectContaining({
+    starts: [{ at: 0, label: "alt.trip", files: ["301", "302"] }],
+  }));
+  expect(root.querySelector('[aria-label="Download branch"]')).toBeNull();
+});
+
 function stubDialog() {
   const prototype = HTMLDialogElement.prototype;
   if (!prototype.showModal) {

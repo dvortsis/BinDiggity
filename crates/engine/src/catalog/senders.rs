@@ -49,7 +49,7 @@ fn clean_raw(raw: &str) -> String {
     };
     let mut s = decoded.to_lowercase();
     if [
-        "&lt;", "&gt;", "&quot;", "&apos;", "&#34;", "&#39;", "&#60;", "&#62;",
+        "&amp;", "&lt;", "&gt;", "&quot;", "&apos;", "&#34;", "&#39;", "&#60;", "&#62;",
     ]
     .iter()
     .any(|entity| s.contains(entity))
@@ -63,6 +63,7 @@ fn clean_raw(raw: &str) -> String {
             .replace("&#39;", "'")
             .replace("&#60;", "<")
             .replace("&#62;", ">")
+            // Decode ampersands last so &amp;lt; stays literal &lt;.
             .replace("&amp;", "&");
     }
     let cleaned: String = s
@@ -768,6 +769,30 @@ mod tests {
         }
         assert_round_trip("alice (a) (b)");
         assert_ne!(key("alice (a) (b)"), key("alice (a)"));
+    }
+
+    #[test]
+    fn sender_entities_decode_once_with_or_without_encoded_delimiters() {
+        let raw = "Tom &amp; Jerry <hello@email.com>";
+        // Catalog labels use the same lowercase normalization as sender keys.
+        assert_eq!(
+            identity(raw),
+            (
+                "hello@email.com".into(),
+                Some("tom & jerry <hello@email.com>".into())
+            )
+        );
+        assert_eq!(identity(raw), identity("Tom & Jerry <hello@email.com>"));
+        assert_eq!(
+            identity(raw),
+            identity("&quot;Tom &amp; Jerry&quot; &lt;hello@email.com&gt;")
+        );
+        assert_eq!(
+            clean_raw("O&#39;Neil &amp; O&apos;Brien"),
+            "o'neil & o'brien"
+        );
+        assert_eq!(clean_raw("&amp;lt;hello&amp;gt;"), "&lt;hello&gt;");
+        assert_round_trip(raw);
     }
 
     #[test]

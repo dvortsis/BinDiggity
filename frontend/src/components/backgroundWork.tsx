@@ -10,7 +10,7 @@ const ASK_EVERY_MS = 5000;
 
 /** A row between the page and the footer for something that goes on while the page is used. */
 export function TrayRow({ label, phase, title, children, done, total, note, actions }: {
-  label: string; phase: "running" | "done" | "failed" | "question"; title: ReactNode;
+  label: string; phase: "queued" | "running" | "done" | "failed" | "question"; title: ReactNode;
   children?: ReactNode; done?: number; total?: number | null;
   /** Progress in words. It changes too often to be read out each time. */
   note?: ReactNode; actions: ReactNode;
@@ -87,6 +87,10 @@ export function workResult({ kind, label, state, result, error }: Pick<WorkDto, 
 
 export const isBackup = (kind: WorkKind) => kind === "back_up_settings" || kind === "back_up_catalog";
 
+export function QueueBadge({ position }: { position: WorkDto["queue_position"] }) {
+  return <span className="badge status-badge state-queued">Queued{position ? ` (#${position})` : ""}</span>;
+}
+
 export function workProgress({ kind, state, queue_position, done, total }: WorkDto) {
   if (state === "queued") return queue_position ? `Waiting in queue (#${queue_position})` : "Waiting in queue";
   if (kind === "back_up_settings") return "";
@@ -98,6 +102,7 @@ export function workProgress({ kind, state, queue_position, done, total }: WorkD
 
 /** Counts belong to the dialog that asked for them, so the list leaves them out. */
 const isShown = (work: WorkDto) => !work.kind.startsWith("count_");
+const isActive = (work: WorkDto) => work.state === "running" || work.state === "queued";
 
 interface OldPosts { criteria: PruneCriteria; days: number; result?: PrunePlanDto; error?: string }
 /** The count of old posts, which can take minutes. It goes on when its page is left. */
@@ -137,25 +142,29 @@ export function useBackgroundWork(client: ApiClient, enabled: boolean, onEnd: (w
   const [works, setWorks] = useState<readonly WorkDto[]>([]);
   const ended = useRef(onEnd);
   ended.current = onEnd;
-  const running = useRef(new Set<DecimalId>());
+  const latest = useRef(new Map<DecimalId, WorkDto>());
+  const find = useCallback((id: DecimalId) => latest.current.get(id), []);
   /** What was dismissed here. A late report does not bring it back. */
   const gone = useRef(new Set<DecimalId>());
   /** When each report came, so that a list that was read before it does not undo it. */
   const heard = useRef({ now: 0, of: new Map<DecimalId, number>() });
   const see = useCallback((work: WorkDto) => {
-    if (work.state === "running") running.current.add(work.id);
-    else if (running.current.delete(work.id)) ended.current(work);
+    const before = latest.current.get(work.id);
+    // An event can overtake a poll or the response that started this work.
+    if (before && (!isActive(before) || (before.state === "running" && work.state === "queued"))) return before;
+    latest.current.set(work.id, work);
+    if (before && !isActive(work)) ended.current(work);
+    return work;
   }, []);
   const put = useCallback((work: WorkDto | undefined) => {
     if (!work?.id || !isShown(work) || gone.current.has(work.id)) return;
-    see(work);
+    if (see(work) !== work) return;
     heard.current.of.set(work.id, ++heard.current.now);
-    // A report can overtake the answer that began the work.
-    setWorks(old => old.some(one => one.id === work.id) ? old.map(one => one.id !== work.id || (one.state !== "running" && work.state === "running") ? one : work) : [...old, work]);
+    setWorks(old => old.some(one => one.id === work.id) ? old.map(one => one.id === work.id ? work : one) : [...old, work]);
   }, [see]);
   const remove = useCallback((id: DecimalId | undefined) => {
     if (id === undefined) return;
-    gone.current.add(id); running.current.delete(id);
+    gone.current.add(id); latest.current.delete(id);
     setWorks(old => old.filter(one => one.id !== id));
   }, []);
   const refresh = useCallback(async () => {
@@ -163,11 +172,11 @@ export function useBackgroundWork(client: ApiClient, enabled: boolean, onEnd: (w
     const asked = heard.current.now;
     const all = arrayField<WorkDto>(await client.listWork(), "work").filter(work => isShown(work) && !gone.current.has(work.id));
     const newer = (work: WorkDto) => (heard.current.of.get(work.id) ?? 0) > asked;
-    all.filter(work => !newer(work)).forEach(see);
-    setWorks(old => [...all.map(work => newer(work) ? old.find(one => one.id === work.id) ?? work : work),
+    const reports = all.map(work => newer(work) ? latest.current.get(work.id) ?? work : see(work));
+    setWorks(old => [...reports,
       ...old.filter(one => newer(one) && !all.some(work => work.id === one.id))]);
   }, [client, see]);
-  const busy = works.some(work => work.state === "running");
+  const busy = works.some(isActive);
   const read = useCallback(() => void refresh().catch(() => { /* The next report or read shows it. */ }), [refresh]);
   useEffect(() => { if (enabled) read(); }, [enabled, read]);
   useEffect(() => {
@@ -180,21 +189,24 @@ export function useBackgroundWork(client: ApiClient, enabled: boolean, onEnd: (w
     remove(id);
     await client.dismissWork(id).catch(() => { /* Another window dismissed it. */ });
   }, [client, remove]);
-  return useMemo(() => ({ works, put, remove, refresh, stop, dismiss }), [works, put, remove, refresh, stop, dismiss]);
+  return useMemo(() => ({ works, find, put, remove, refresh, stop, dismiss }), [works, find, put, remove, refresh, stop, dismiss]);
 }
 
 /** Everything long that goes on or has ended, above the footer of every page. It covers nothing. */
 export function WorkRows({ works, stop, dismiss, onStatus }: Pick<ReturnType<typeof useBackgroundWork>, "works" | "stop" | "dismiss"> & { onStatus: (text: string) => void }) {
-  const ended = works.filter(work => work.state !== "running");
+  const ended = works.filter(work => !isActive(work));
   return <>{works.map(work => {
     const { id, kind, label, state, stopping } = work;
-    if (state !== "running") return <TrayRow key={id} label={WORK_LABELS[kind]} phase={state === "failed" ? "failed" : "done"} title={workResult(work)} actions={<>
+    if (!isActive(work)) return <TrayRow key={id} label={WORK_LABELS[kind]} phase={state === "failed" ? "failed" : "done"} title={workResult(work)} actions={<>
       {ended.length > 1 && work === ended[ended.length - 1] && <button type="button" onClick={() => ended.forEach(one => void dismiss(one.id))}>Dismiss all</button>}
       <button type="button" onClick={() => void dismiss(id)}>Dismiss</button></>} />;
-    return <TrayRow key={id} label={WORK_LABELS[kind]} phase="running" done={work.done} total={work.total} note={workProgress(work)}
-      title={stopping ? "Stopping…" : workName(kind, label) + "…"}
-      actions={<button type="button" disabled={stopping} {...off(stopping && "It is being stopped")} title={kind === "check_catalog" ? undefined : isBackup(kind) ? "The unfinished copy is deleted" : "What is done until then stays done"}
-        onClick={() => void stop(id).catch(err => onStatus(errorText(err, "Could not stop it.")))}>Stop</button>} />;
+    const queued = state === "queued";
+    const name = workName(kind, label);
+    return <TrayRow key={id} label={WORK_LABELS[kind]} phase={queued ? "queued" : "running"} done={work.done} total={work.total}
+      note={!stopping && (queued ? <QueueBadge position={work.queue_position} /> : workProgress(work))}
+      title={stopping ? `Stopping ${name}…` : queued ? <>{name}<span className="visually-hidden"> queued</span></> : name + "…"}
+      actions={<button type="button" aria-label={`${queued ? "Cancel" : "Stop"}: ${name}`} disabled={stopping} {...off(stopping && "It is being stopped")} title={queued ? "Remove from queue before it starts" : kind === "check_catalog" ? undefined : isBackup(kind) ? "The unfinished copy is deleted" : "What is done until then stays done"}
+        onClick={() => void stop(id).catch(err => onStatus(errorText(err, "Could not stop it.")))}>{queued ? "Cancel" : "Stop"}</button>} />;
   })}</>;
 }
 

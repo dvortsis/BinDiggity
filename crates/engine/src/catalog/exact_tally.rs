@@ -352,6 +352,7 @@ impl ExactTally {
             }
             w.flush().map_err(persistence)?;
         }
+        run.close_writer();
         self.runs.push((run, reservation));
         Ok(())
     }

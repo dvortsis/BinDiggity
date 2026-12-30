@@ -1,7 +1,7 @@
 import { useEffect, type ReactNode } from "react";
 import { errorText, type ApiClient } from "../api";
 import type { DecimalId, ListJobDto, WorkDto } from "../contracts";
-import { WORK_LABELS, isBackup, workName, workProgress, workResult, type useBackgroundWork } from "./backgroundWork";
+import { QueueBadge, WORK_LABELS, isBackup, workName, workProgress, workResult, type useBackgroundWork } from "./backgroundWork";
 import { ContentChecksPanel } from "./ContentChecks";
 import { relativeAge, useOperation } from "./FileDetails";
 import { formatUtc, plural } from "./format";
@@ -48,8 +48,9 @@ function WorkRow({ work, stop, dismiss }: { work: WorkDto; stop: (id: DecimalId)
   const name = active ? workName(kind, label) : WORK_LABELS[kind];
   return <li className="job-row download-row" data-state={queued ? "queued" : running ? "running" : state === "failed" ? "failed" : state === "stopped" ? "cancelled" : "succeeded"}>
     <span className="job-kind-icon" aria-hidden="true">{active ? <SettingsIcon size={18} /> : state === "failed" ? <AlertIcon size={18} /> : <CheckIcon size={18} />}</span>
-    <div className="job-identity"><strong title={name}>{name}</strong><small><span title={formatUtc(work.started_at_utc)}>{queued ? `Queued${queue_position ? ` (#${queue_position})` : ""}` : `Started ${relativeAge(work.started_at_utc)}`}</span></small></div>
-    <div className="job-progress">{active ? <><ProgressBar value={queued ? 0 : total ? done : undefined} max={total ?? 100} label={`Progress of ${name}`} />
+    <div className="job-identity"><strong title={name}>{name}</strong>{!queued && <small><span title={formatUtc(work.started_at_utc)}>Started {relativeAge(work.started_at_utc)}</span></small>}</div>
+    <div className="job-progress">{queued ? stopping ? "Cancelling…" : <QueueBadge position={queue_position} /> : running ? <>
+      <ProgressBar value={total ? done : undefined} max={total ?? 100} label={`Progress of ${name}`} />
       <span className="progress-line"><span>{stopping ? "Stopping…" : workProgress(work)}</span></span></> : <span>{workResult(work)}</span>}</div>
     <div className="job-actions">{active ? <button type="button" aria-label={`${queued ? "Cancel" : "Stop"}: ${name}`} disabled={stopping || op.busy} {...off(stopping && "It is being stopped")}
       title={queued ? "Remove from queue before it starts" : kind === "check_catalog" ? undefined : isBackup(kind) ? "The unfinished copy is deleted" : "What is done until then stays done"} onClick={() => void op.run(() => stop(id))}>{queued ? "Cancel" : "Stop"}</button>

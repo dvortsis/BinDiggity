@@ -207,6 +207,177 @@ async fn the_setting_is_kept_and_the_routes_need_a_session() {
     }
 }
 
+fn archive_ast() -> Value {
+    json!({
+        "semantic_version": 1,
+        "scope": {"scope": "followed_groups"},
+        "content_type": "archives",
+        "projection": "files",
+        "include_singletons_in_sets": true,
+        "hide_known_incomplete": false,
+        "sort_keys": [],
+        "hierarchy_keys": [],
+        "evaluated_at_utc_secs": 0,
+        "timezone_offset_secs": 0,
+        "page_size": 50
+    })
+}
+
+/// The same sender posts two volumes with identical names on each of two days.
+async fn archive_fixture(titles: [&str; 2]) -> signed_in::Fixture {
+    signed_in::fixture_after(|catalog, _| {
+        let mut records = generate_synthetic_corpus(42, 4);
+        for (i, record) in records.iter_mut().enumerate() {
+            let day = i / 2;
+            let part = i % 2 + 1;
+            let name = format!("Shared.part{part:02}.rar");
+            record.file_id = bindiggity_contracts::FileId(9_100 + i as i64);
+            record.article_number = record.file_id.get();
+            record.post_date_utc = Some(1_700_000_000 + day as i64 * 86_400);
+            record.sender = Some("Alice <alice@example.com>".into());
+            record.subject = format!("{} [{part:02}/02] - \"{name}\" yEnc", titles[day]);
+            record.filename = Some(name);
+            record.content_type = bindiggity_contracts::ContentType::Archives;
+        }
+        catalog.ingest_batch(&records).unwrap();
+    })
+    .await
+}
+
+fn archive_ids(row: &Value) -> Vec<&str> {
+    let archive = &row["collapsed_archive"];
+    assert_eq!(archive["present_count"], 2, "{row}");
+    let mut ids: Vec<_> = archive["member_file_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn threaded_archive_parts_stay_with_their_subject_release() {
+    let fx = archive_fixture(["Ocean Passage", "Forest Trails"]).await;
+    let mut request = thread(Some(false), "extension");
+    request["content_type"] = json!("archives");
+    request["path"] = json!([{"key": "extension", "value": "rar", "set_id": null}]);
+    request["collapse_archives"] = json!(true);
+    let page = complete(&fx.client, request).await;
+    assert_eq!(page["kind"], "files");
+    let mut releases: Vec<_> = page["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(archive_ids)
+        .collect();
+    releases.sort_unstable();
+    assert_eq!(releases, [vec!["9100", "9101"], vec!["9102", "9103"]]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grouped_archive_offsets_follow_collapsed_rows_without_crossing_headings() {
+    let fx = archive_fixture(["Ocean Passage", "Ocean Passage"]).await;
+    let request = json!({
+        "query": {"ast": archive_ast(), "collapse_archives": true},
+        "levels": [
+            {"key": "sender", "sort_by": "label", "direction": "asc"},
+            {"key": "date_day", "sort_by": "label", "direction": "asc"}
+        ],
+        "evaluated_at_utc_secs": 0, "timezone_offset_secs": 0
+    });
+    let page = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let page = ok(fx
+                .client
+                .post("/api/v1/query/grouped", request.clone())
+                .await)
+            .await;
+            if page["pending"] != true {
+                break page;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let headings = page["headings"].as_array().unwrap();
+    let rows = page["items"].as_array().unwrap();
+    assert_eq!(page["total_distinct"], 4);
+    assert_eq!(rows.len(), 2, "{page}");
+    assert_eq!(headings.len(), 3, "{page}");
+    assert_eq!(headings[0]["at"], 0);
+    for (index, expected) in [["9100", "9101"], ["9102", "9103"]].iter().enumerate() {
+        let heading = &headings[index + 1];
+        assert_eq!(heading["key"], "date_day");
+        assert_eq!(heading["at"], index);
+        assert_eq!(heading["file_count"], 2);
+        assert_eq!(archive_ids(&rows[index]), *expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_manifests_validate_before_queueing_and_publish_cached_files_as_work() {
+    let fx = signed_in::fixture().await;
+    let catalog = &fx.state.catalog;
+    bindiggity_engine::jobs::coordinator::Coordinator(catalog)
+        .set_switch("offline_mode", true, None)
+        .unwrap();
+    let path = "/api/v1/downloads";
+    let staging = catalog
+        .begin_staging_manifest("download_matching", 0, 0)
+        .unwrap();
+    let request = json!({"manifest_id": staging.to_string()});
+    let pending = fx.client.post(path, request.clone()).await;
+    assert_eq!(pending.status, 409);
+    assert_eq!(pending.json()["error"], "manifest_not_ready");
+    catalog
+        .finalize_staging_manifest(staging, "empty", 0, None, None)
+        .unwrap();
+    let empty = fx.client.post(path, request).await;
+    assert_eq!(empty.status, 404);
+    assert_eq!(empty.json()["error"], "manifest_not_found");
+
+    let file = bindiggity_contracts::FileId(1);
+    let (id, ..) = catalog
+        .create_selection_summary("download_matching", &[file])
+        .unwrap();
+    let repair = fx
+        .client
+        .post(path, json!({"manifest_id":id.to_string(), "repair":true}))
+        .await;
+    assert_eq!(repair.status, 400);
+    assert_eq!(repair.json()["error"], "invalid_request");
+    let request = json!({"manifest_id":id.to_string()});
+    let unavailable = fx.client.post(path, request.clone()).await;
+    assert_eq!(unavailable.status, 503);
+    assert_eq!(unavailable.json()["error"], "media_unavailable");
+
+    fx.state.media.insert_bytes(file, b"cached photo".to_vec());
+    fx.state.works.answer_within(Duration::ZERO);
+    let accepted = fx.client.post(path, request).await;
+    assert_eq!(accepted.status, 202);
+    let work = &accepted.json()["work"];
+    assert_eq!(work["kind"], "queue_downloads");
+    let path = format!("/api/v1/work/{}", work["id"].as_str().unwrap());
+    let work = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let work = ok(fx.client.get(&path).await).await["work"].clone();
+            if work["state"] != "running" && work["state"] != "queued" {
+                break work;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(work["state"], "done", "{work}");
+    assert_eq!(work["result"]["jobs"], json!([]));
+    assert_eq!(work["done"], 1);
+    assert_eq!(catalog.local_copies_of(file).unwrap().len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn aliases_from_query_stale_409_and_collapse_archives_over_http() {
     let fx = signed_in::fixture_after(|catalog, _| {
@@ -253,19 +424,7 @@ async fn aliases_from_query_stale_409_and_collapse_archives_over_http() {
     assert_eq!(listed["groups"][0]["display_label"], "Alice & Bob");
 
     // 2. selection-manifests/from-query rejects stale alias generation with HTTP 409.
-    let ast = json!({
-        "semantic_version": 1,
-        "scope": {"scope": "followed_groups"},
-        "content_type": "archives",
-        "projection": "files",
-        "include_singletons_in_sets": true,
-        "hide_known_incomplete": false,
-        "sort_keys": [],
-        "hierarchy_keys": [],
-        "evaluated_at_utc_secs": 0,
-        "timezone_offset_secs": 0,
-        "page_size": 50
-    });
+    let ast = archive_ast();
     let stale = client
         .post(
             "/api/v1/selection-manifests/from-query",

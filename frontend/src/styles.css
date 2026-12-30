@@ -135,3 +135,69 @@ select option:disabled, .pill-select select option:disabled { background: var(--
   border-color: color-mix(in srgb, var(--accent) 45%, var(--surface));
 }
 .badge-muted { color: var(--muted); font-size: 0.78rem; font-weight: 500; }
+
+/* Archive warnings must stay in the name cell when the status column disappears. */
+.cell-status, .card-evidence {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); min-width: 0; max-width: 100%;
+}
+.cell-status:empty { display: none; }
+:is(.cell-status, .card-evidence) .badge { max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: start; }
+:is(.cell-status, .card-evidence) .badge:has(svg) { padding-inline: 4px; }
+.cell-name .archive-toggle { flex: none; }
+.results-table th .cell-status:not(:empty) { margin-block: var(--space-1); }
+.results-table :is(.archive-member, .cell-name:has(.archive-toggle)) .file-title {
+  white-space: normal; overflow-wrap: anywhere; -webkit-line-clamp: unset;
+}
+.results-table :is(.card-actions button, .file-title, .archive-toggle):focus-visible { outline-offset: -2px; }
+@container canvas (width < 28rem) {
+  .results-table .cell-name:has(.archive-toggle) { gap: var(--space-1); }
+  .results-table .cell-name:has(.archive-toggle) > :is(.file-type-icon, svg, .row-picture) { display: none; }
+}
+.archive-member, .thread-line[data-member] { background-color: var(--surface-alt); }
+.archive-member .cell-name { padding-inline-start: min(2rem, 12%); border-inline-start: 2px solid var(--border); }
+.archive-parts { list-style: none; min-width: 0; margin: var(--space-1) 0 0; padding: 0; }
+.archive-parts li { padding: var(--space-1) var(--space-2); border-inline-start: 2px solid var(--border); }
+.archive-parts li + li { border-block-start: 1px solid var(--border-soft); }
+.archive-parts .archive-member .file-title { display: block; min-height: 28px; font-size: .875rem; }
+/* Keep the checkbox clear of the three actions even on a 160px tile. */
+.card-media .card-actions { max-width: calc(100% - 52px); gap: 2px; }
+.card-media .card-actions button { width: 28px; padding: 0; }
+.card-media .card-actions button:focus-visible {
+  background: var(--surface); color: var(--text); outline-color: var(--text); outline-offset: -2px;
+}
+
+/* Long branch names, counts and combination markers share the available width. */
+.thread-line { flex-wrap: wrap; row-gap: var(--space-1); }
+.thread-line .thread-toggle { flex-wrap: wrap; row-gap: var(--space-1); }
+.thread-toggle > span { max-width: 100%; white-space: normal; overflow-wrap: anywhere; overflow: visible; }
+.thread-line .cell-status { padding-block: var(--space-1); }
+.thread-line[data-member] .thread-toggle { border-inline-start: 2px solid var(--border); }
+.thread-line:focus-visible { outline-offset: -2px; }
+.thread-line .category-actions { max-width: 100%; flex-wrap: wrap; }
+@container canvas (width < 760px) {
+  .thread-line { --step: 14px; }
+  .thread-line .cell-status { flex-basis: 100%; }
+}
+.combine-bar { background: var(--surface-alt); color: var(--text); border-block-end: 1px solid var(--border); }
+.combine-bar .row-inline { min-width: 0; }
+.thread-toggle .combination { display: inline-flex; align-items: center; min-height: 24px; font-size: .8125rem; }
+.thread-toggle .combination[data-picked], .state-queued { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
+.combined-members { margin-block-start: var(--space-1); gap: var(--space-1); }
+.combined-members .pill {
+  display: inline-flex; align-items: center; min-width: 0; max-width: 100%; padding-inline-end: var(--space-1); white-space: normal;
+}
+.combined-members bdi { min-width: 0; overflow-wrap: anywhere; }
+.combined-members .link-button { flex: none; width: 28px; min-height: 28px; padding: 0; color: var(--text); }
+
+.jobs-page .download-section, .work-list .job-actions { flex-wrap: wrap; }
+.work-list .job-progress:not(:empty) { min-width: 0; }
+.state-queued { justify-self: start; white-space: normal; }
+.tray-note > .state-queued { display: inline-flex; }
+@media (forced-colors: active) {
+  :root[data-skin] :is(.badge.badge-warning, .badge.tone-warning, .badge.state-queued, .thread-toggle .combination, .combined-members .pill) {
+    color: CanvasText; background: Canvas; border-color: CanvasText;
+  }
+  :root[data-skin] :is(.thread-line, .tray-row, .provider-fields, .combined-groups, .results-table, .result-card) :focus-visible {
+    outline: 2px solid Highlight; outline-offset: -2px;
+  }
+}

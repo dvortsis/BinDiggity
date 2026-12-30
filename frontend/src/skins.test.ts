@@ -182,7 +182,7 @@ it("leaves the mascot out of the logo in exactly the skins that show it in the n
 
 it("gives the left bar and the top bar light colors in every skin with a light palette", () => {
   const css = readFileSync(resolve(__dirname, "styles/skins.css"), "utf8");
-  expect(css).toMatch(/^:root\[data-scheme="light"\] :is\(\.nav-rail, \.top-bar\) \{\n  --chrome-bg: var\(--surface\);.* --chrome-text: var\(--text\);/m);
+  expect(css).toMatch(/^:root\[data-scheme="light"\] :is\(\.nav-rail, \.top-bar\) \{\r?\n  --chrome-bg: var\(--surface\);.* --chrome-text: var\(--text\);/m);
   // A skin that paints its bar by hand needs a second rule for light colors.
   const painted = (bar: string, light = "") => [...css.matchAll(new RegExp(`^:root\\[data-skin="([^"]+)"\\]${light} \\.${bar} \\{[^}]*background:`, "gm"))].map(rule => rule[1]).sort();
   expect(painted("nav-rail")).toEqual(["futuristic", "retro-90s", "retro-futuristic"]);

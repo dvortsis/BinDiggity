@@ -871,7 +871,17 @@ fn collapse_archive_json_rows(rows: Vec<Value>) -> Vec<Value> {
         .iter()
         .map(|row| {
             let sender = row["normalized_sender"].as_str().unwrap_or("");
-            let pattern = row["subject_pattern"].as_str().unwrap_or("");
+            let pattern = row["subject_pattern"]
+                .as_str()
+                .filter(|pattern| !pattern.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    subject_pattern(
+                        row["normalized_subject"].as_str(),
+                        row["display_filename"].as_str(),
+                    )
+                })
+                .unwrap_or_default();
             format!("{sender}\x1f{pattern}")
         })
         .collect();
@@ -1699,6 +1709,8 @@ enum DownloadsRequest {
     Manifest {
         manifest_id: ManifestId,
         thread: Option<ThreadDownload>,
+        #[serde(default)]
+        repair: bool,
     },
 }
 
@@ -1736,42 +1748,8 @@ async fn downloads_enqueue_handler(
         DownloadsRequest::Manifest {
             manifest_id,
             thread,
+            repair,
         } => {
-            if offline {
-                let files = match state
-                    .catalog
-                    .list_selection_manifest_items(manifest_id.get())
-                {
-                    Ok(files) => files,
-                    Err(err) => return contract_err_response(err),
-                };
-                if files.is_empty() {
-                    return json_error(
-                        StatusCode::NOT_FOUND,
-                        "manifest_not_found",
-                        "empty or unknown manifest",
-                    );
-                }
-                let requests: Vec<DownloadRequest> = files
-                    .into_iter()
-                    .map(|file_id| DownloadRequest {
-                        file_id,
-                        dest_rel_path: None,
-                        repair: false,
-                    })
-                    .collect();
-                return match with_destinations(&state, requests, thread.as_ref(), || true) {
-                    Ok(requests) if requests.iter().any(|request| request.repair) => json_error(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request",
-                        "repair is not available in offline mode",
-                    ),
-                    Ok(requests) => publish_offline_downloads(&state, requests)
-                        .await
-                        .unwrap_or_else(IntoResponse::into_response),
-                    Err(err) => err.into_response(),
-                };
-            }
             // Stream large manifests in keyset batches inside the queued worker so >100k
             // manifests never allocate a giant Vec synchronously on the HTTP thread.
             let status = match state.catalog.manifest_status(manifest_id.get()) {
@@ -1799,17 +1777,25 @@ async fn downloads_enqueue_handler(
                     "empty or unknown manifest",
                 );
             }
+            if repair {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    if offline {
+                        "repair is not available in offline mode"
+                    } else {
+                        "repair requires a single file"
+                    },
+                );
+            }
             let expected_total = status.total_files.map(|n| n.max(0) as u64);
+            // The dedicated work thread has no current Tokio runtime of its own.
+            let runtime = offline.then(tokio::runtime::Handle::current);
             let queue = move |s: &Arc<AppState>, work: &Work| -> Result<Value, ApiError> {
                 const BATCH: usize = 5_000;
                 let mut after = 0i64;
-                let mut done = 0u64;
-                let mut total_files = 0usize;
-                let mut missing_files = 0usize;
-                let mut jobs = Vec::new();
-                let mut already_downloaded = Vec::new();
+                let mut summary = DownloadSummary::new(expected_total, MAX_RETURNED_ITEMS);
                 let mut stopped = false;
-                let mut first_batch = true;
                 work.report(s, 0, expected_total);
                 loop {
                     if work.is_stopped() {
@@ -1822,14 +1808,15 @@ async fn downloads_enqueue_handler(
                         BATCH,
                     )?;
                     if files.is_empty() {
-                        if first_batch {
+                        if summary.done == 0 {
                             return Err(ApiError::Missing("empty or unknown manifest"));
+                        }
+                        if expected_total.is_none() {
+                            work.report(s, summary.done, Some(summary.done));
                         }
                         break;
                     }
-                    first_batch = false;
                     after = files.last().unwrap().get();
-                    total_files += files.len();
                     let requests: Vec<DownloadRequest> = files
                         .into_iter()
                         .map(|file_id| DownloadRequest {
@@ -1840,36 +1827,32 @@ async fn downloads_enqueue_handler(
                         .collect();
                     let prepared =
                         with_destinations(s, requests, thread.as_ref(), || !work.is_stopped())?;
-                    if work.is_stopped() {
-                        stopped = true;
-                        break;
-                    }
-                    let outcome = enqueue_downloads(s, prepared, 0, work)?;
-                    if let Some(arr) = outcome["jobs"].as_array() {
-                        jobs.extend(arr.iter().cloned());
-                    }
-                    if let Some(arr) = outcome["already_downloaded"].as_array() {
-                        already_downloaded.extend(arr.iter().cloned());
-                    }
-                    missing_files += outcome["missing_files"].as_u64().unwrap_or(0) as usize;
-                    done += total_files.saturating_sub(done as usize) as u64;
-                    work.report(s, done, expected_total.or(Some(done)));
-                    if outcome["stopped"] == true {
-                        stopped = true;
-                        break;
+                    if let Some(runtime) = &runtime {
+                        let root = root(s)?;
+                        for request in prepared {
+                            if work.is_stopped() {
+                                break;
+                            }
+                            if let Some(path) =
+                                runtime.block_on(publish_offline_file(s, &root, &request))?
+                            {
+                                summary.existing(request.file_id, path);
+                            }
+                            summary.advance(1, |done, total| work.report(s, done, total));
+                        }
+                    } else {
+                        enqueue_download_batch(s, &prepared, 0, work, &mut summary)?;
                     }
                 }
-                Ok(json!({
-                    "jobs": jobs,
-                    "already_downloaded": already_downloaded,
-                    "missing_files": missing_files,
-                    "total_files": total_files,
-                    "stopped": stopped,
-                }))
+                Ok(summary.manifest_result(stopped))
             };
             return work::run(
                 &state,
-                StatusCode::CREATED,
+                if offline {
+                    StatusCode::OK
+                } else {
+                    StatusCode::CREATED
+                },
                 Kind::QueueDownloads,
                 None,
                 queue,
@@ -1881,9 +1864,6 @@ async fn downloads_enqueue_handler(
     let result = if offline {
         // Without a network they come from the cache, right away.
         match with_destinations(&state, requests, thread.as_ref(), || true) {
-            Ok(requests) if requests.iter().any(|request| request.repair) => {
-                Err(invalid("repair is not available in offline mode").into())
-            }
             Ok(requests) => publish_offline_downloads(&state, requests).await,
             Err(err) => Err(err),
         }
@@ -1952,6 +1932,67 @@ fn with_destinations(
     Ok(requests)
 }
 
+const MAX_RETURNED_ITEMS: usize = 10_000;
+
+/// One accumulator for the entire selection, across all keyset pages.
+#[derive(Default)]
+struct DownloadSummary {
+    expected_total: Option<u64>,
+    done: u64,
+    missing_files: u64,
+    limit: usize,
+    jobs: Vec<Value>,
+    jobs_count: u64,
+    already_downloaded: Vec<Value>,
+    already_downloaded_count: u64,
+}
+
+impl DownloadSummary {
+    fn new(expected_total: Option<u64>, limit: usize) -> Self {
+        Self {
+            expected_total,
+            limit,
+            ..Self::default()
+        }
+    }
+
+    fn advance(&mut self, processed: usize, report: impl FnOnce(u64, Option<u64>)) {
+        self.done += processed as u64;
+        report(self.done, self.expected_total);
+    }
+
+    fn existing(&mut self, file_id: FileId, path: String) {
+        self.already_downloaded_count += 1;
+        if self.already_downloaded.len() < self.limit {
+            self.already_downloaded
+                .push(json!({"file_id": file_id, "managed_rel_path": path}));
+        }
+    }
+
+    fn queued(&mut self, job: &impl Serialize) {
+        self.jobs_count += 1;
+        if self.jobs.len() < self.limit {
+            self.jobs.push(json!(job));
+        }
+    }
+
+    fn manifest_result(self, stopped: bool) -> Value {
+        let truncated = self.jobs_count > self.jobs.len() as u64
+            || self.already_downloaded_count > self.already_downloaded.len() as u64;
+        let mut result = json!({
+            "jobs_count": self.jobs_count,
+            "already_downloaded_count": self.already_downloaded_count,
+            "items_truncated": truncated,
+            "missing_files": self.missing_files,
+            "total_files": self.done,
+            "stopped": stopped,
+        });
+        result["jobs"] = Value::Array(self.jobs);
+        result["already_downloaded"] = Value::Array(self.already_downloaded);
+        result
+    }
+}
+
 /// Puts files with a chosen place in the download queue. What is queued before a stop stays.
 pub(crate) fn enqueue_downloads(
     state: &AppState,
@@ -1959,15 +2000,28 @@ pub(crate) fn enqueue_downloads(
     priority: i64,
     work: &Work,
 ) -> Result<Value, ApiError> {
+    let total = requests.len() as u64;
+    let mut summary = DownloadSummary::new(Some(total), usize::MAX);
+    work.report(state, 0, Some(total));
+    enqueue_download_batch(state, &requests, priority, work, &mut summary)?;
+    Ok(json!({
+        "jobs": summary.jobs, "already_downloaded": summary.already_downloaded,
+        "missing_files": summary.missing_files, "total_files": total, "stopped": summary.done < total,
+    }))
+}
+
+fn enqueue_download_batch(
+    state: &AppState,
+    requests: &[DownloadRequest],
+    priority: i64,
+    work: &Work,
+    summary: &mut DownloadSummary,
+) -> Result<(), ApiError> {
     /// Each step is one write, which waits for that of a crawl.
     const STEP: usize = 200;
     let store = JobStore(&state.catalog);
     let storage = state.media_coordinator.storage_root();
-    let mut jobs = Vec::new();
-    let mut already_downloaded = Vec::new();
-    let (mut done, mut missing) = (0, 0);
     for step in requests.chunks(STEP) {
-        work.report(state, done as u64, Some(requests.len() as u64));
         if work.is_stopped() {
             break;
         }
@@ -1978,8 +2032,7 @@ pub(crate) fn enqueue_downloads(
             {
                 let path = format!("downloads/{path}");
                 if downloads::already_downloaded(root, &state.catalog, request.file_id, &path)? {
-                    already_downloaded
-                        .push(json!({"file_id": request.file_id, "managed_rel_path": path}));
+                    summary.existing(request.file_id, path);
                     continue;
                 }
             }
@@ -1989,21 +2042,18 @@ pub(crate) fn enqueue_downloads(
             ));
         }
         let queued = store.enqueue_downloads(&new, priority)?;
-        missing += new.len() - queued.len();
-        done += step.len();
+        summary.missing_files += (new.len() - queued.len()) as u64;
+        summary.advance(step.len(), |done, total| work.report(state, done, total));
         state.jobs_runner.notify();
         for job in queued {
             state.events.publish(
                 "job_updated",
                 json!({"job_id":job.job_id,"state":job.state}),
             );
-            jobs.push(job);
+            summary.queued(&job);
         }
     }
-    Ok(json!({
-        "jobs": jobs, "already_downloaded": already_downloaded, "missing_files": missing,
-        "total_files": requests.len(), "stopped": done < requests.len(),
-    }))
+    Ok(())
 }
 
 pub(crate) fn json_ok(value: Value) -> Response {
@@ -3245,6 +3295,7 @@ async fn authenticate_request(
 
 pub(crate) enum ApiError {
     Contract(ContractError),
+    Media(ContractError),
     Unavailable(&'static str),
     Missing(&'static str),
 }
@@ -3259,7 +3310,7 @@ impl ApiError {
     /// What the page says when there is no response to put it in.
     pub(crate) fn message(&self) -> String {
         match self {
-            Self::Contract(err) => crate::failure_text::response(err),
+            Self::Contract(err) | Self::Media(err) => crate::failure_text::response(err),
             Self::Unavailable(message) | Self::Missing(message) => (*message).to_owned(),
         }
     }
@@ -3269,6 +3320,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         match self {
             Self::Contract(err) => contract_err_response(err),
+            Self::Media(err) => media_error(err, false),
             Self::Unavailable(message) => {
                 json_error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", message)
             }
@@ -3394,10 +3446,24 @@ async fn query_grouped(
     let request = req.query.request();
     let listing = opens.map(|opens| list_jobs_api::grouped(&request, &req.options, opens));
     Ok(json_ok(list_jobs_api::with_job(listing, || {
-        let page = s.catalog.browse_grouped(request, &req.options)?;
+        let mut page = s.catalog.browse_grouped(request, &req.options)?;
         let mut items: Vec<Value> = page.items.iter().map(serialize_file_row).collect();
         if collapse_archives {
-            items = collapse_archive_json_rows(items);
+            // Consume the rows before each heading using its original offset. Parent
+            // and child headings (and closed groups) may share the same offset.
+            let len = items.len();
+            let mut rows = items.into_iter();
+            let mut collapsed = Vec::with_capacity(len);
+            let mut start = 0;
+            for heading in &mut page.headings {
+                let end = heading.at.clamp(start, len);
+                let slice = rows.by_ref().take(end - start).collect();
+                collapsed.extend(collapse_archive_json_rows(slice));
+                heading.at = collapsed.len();
+                start = end;
+            }
+            collapsed.extend(collapse_archive_json_rows(rows.collect()));
+            items = collapsed;
         }
         Ok(json!({
             "meta": page.meta,
@@ -4174,47 +4240,62 @@ pub(crate) async fn publish_offline_downloads(
     state: &AppState,
     requests: Vec<DownloadRequest>,
 ) -> ApiResult {
-    use bindiggity_engine::storage::{DestinationRoot, FilesystemIntentManager};
     let root = root(state)?;
+    if requests.iter().any(|request| request.repair) {
+        return Err(invalid("repair is not available in offline mode").into());
+    }
     for request in requests {
-        let id = request.file_id;
-        require_retrieval(state, id)?;
-        let bytes = match state.media.get(id) {
-            Some(crate::range::MediaEntry::Available { data, .. }) => data,
-            _ => match state.media_coordinator.get_or_retrieve(id).await {
-                Ok(bytes) => bytes,
-                Err(err) => return Ok(media_error(err, false)),
-            },
-        };
-        let _claims = state.jobs_runner.lock_claims();
-        require_retrieval(state, id)?;
-        let destination = request.destination(&state.catalog, Some(&root))?;
-        let managed = format!("downloads/{destination}");
-        if state
-            .catalog
-            .get_local_copy_for_path(id, &managed)?
-            .is_some()
-            && let Some(file) = bindiggity_engine::storage::open_managed_file(&root, &managed)?
-            && file
-                .metadata()
-                .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
-        {
-            let mut hash = blake3::Hasher::new();
-            if hash.update_reader(file).is_ok() && hash.finalize() == blake3::hash(&bytes) {
-                continue;
-            }
-        }
-        crate::worker::ensure_parents(&root, &destination)?;
-        FilesystemIntentManager::new(&root, &state.catalog).publish(
-            id,
-            DestinationRoot::Downloads,
-            &destination,
-            bytes.as_slice(),
-        )?;
-        let hash = blake3::hash(&bytes).to_hex();
-        crate::automation::after_download(state, id, &hash, bytes.len() as u64);
+        let _ = publish_offline_file(state, &root, &request).await?;
     }
     Ok(json_ok(json!({"jobs":[]})))
+}
+
+/// Returns the managed path when the local copy already matched the cached bytes.
+async fn publish_offline_file(
+    state: &AppState,
+    root: &PrivateRootManager,
+    request: &DownloadRequest,
+) -> Result<Option<String>, ApiError> {
+    use bindiggity_engine::storage::DestinationRoot;
+    let id = request.file_id;
+    require_retrieval(state, id)?;
+    let bytes = match state.media.get(id) {
+        Some(crate::range::MediaEntry::Available { data, .. }) => data,
+        _ => state
+            .media_coordinator
+            .get_or_retrieve(id)
+            .await
+            .map_err(ApiError::Media)?,
+    };
+    // Only the synchronous publication below needs the claims lock.
+    let _claims = state.jobs_runner.lock_claims();
+    require_retrieval(state, id)?;
+    let destination = request.destination(&state.catalog, Some(root))?;
+    let managed = format!("downloads/{destination}");
+    if state
+        .catalog
+        .get_local_copy_for_path(id, &managed)?
+        .is_some()
+        && let Some(file) = bindiggity_engine::storage::open_managed_file(root, &managed)?
+        && file
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+    {
+        let mut hash = blake3::Hasher::new();
+        if hash.update_reader(file).is_ok() && hash.finalize() == blake3::hash(&bytes) {
+            return Ok(Some(managed));
+        }
+    }
+    crate::worker::ensure_parents(root, &destination)?;
+    FilesystemIntentManager::new(root, &state.catalog).publish(
+        id,
+        DestinationRoot::Downloads,
+        &destination,
+        bytes.as_slice(),
+    )?;
+    let hash = blake3::hash(&bytes).to_hex();
+    crate::automation::after_download(state, id, &hash, bytes.len() as u64);
+    Ok(None)
 }
 
 fn read_archive_header(
@@ -4247,6 +4328,43 @@ mod start_tests;
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn stopped_manifest_counts_only_completed_steps_across_pages() {
+        let mut summary = DownloadSummary::new(Some(10_000), MAX_RETURNED_ITEMS);
+        let mut reports = Vec::new();
+        // One full page, then a stop after the first write of the next page.
+        for _ in 0..26 {
+            summary.advance(200, |done, total| reports.push((done, total)));
+        }
+        assert_eq!(
+            reports[24..],
+            [(5_000, Some(10_000)), (5_200, Some(10_000))]
+        );
+        let result = summary.manifest_result(true);
+        assert_eq!(result["total_files"], 5_200);
+        assert_eq!(result["stopped"], true);
+        assert_eq!(result["items_truncated"], false);
+    }
+
+    #[test]
+    fn manifest_limits_each_array_but_counts_every_item() {
+        for extra in [0, 1] {
+            let mut summary = DownloadSummary::new(None, MAX_RETURNED_ITEMS);
+            let count = MAX_RETURNED_ITEMS + extra;
+            for id in 1..=count {
+                summary.queued(&id);
+                summary.existing(FileId::new(id as i64).unwrap(), format!("downloads/{id}"));
+            }
+            let result = summary.manifest_result(false);
+            assert_eq!(result["jobs_count"], count);
+            assert_eq!(result["already_downloaded_count"], count);
+            assert_eq!(result["items_truncated"], extra != 0);
+            for key in ["jobs", "already_downloaded"] {
+                assert_eq!(result[key].as_array().unwrap().len(), MAX_RETURNED_ITEMS);
+            }
+        }
+    }
 
     /// On one runtime thread, a handler that ran there would stop every timer.
     #[tokio::test(flavor = "current_thread")]

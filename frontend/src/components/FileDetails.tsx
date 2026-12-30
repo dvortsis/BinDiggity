@@ -6,9 +6,9 @@ import { ArchiveEntriesTable, loadArchiveEntries } from "./WorkflowViews";
 import { contentRows } from "./ContentChecks";
 import { useReconnected } from "./connection";
 import { ConfirmButton } from "./ConfirmButton";
-import { formatBytes, formatUtc } from "./format";
+import { formatBytes, formatUtc, plural } from "./format";
 import { PresetDownloadDialog } from "./PresetDownloads";
-import { AlertIcon, ArchiveIcon, BookmarkIcon, CheckCircleIcon, DownloadIcon, EyeOffIcon, FileIcon, FileTextIcon, ImageIcon, InfoIcon, ShieldIcon, VideoIcon, NzbIcon } from "./Icons";
+import { AlertIcon, ArchiveIcon, BookmarkIcon, CheckCircleIcon, ChevronDownIcon, ChevronRightIcon, DownloadIcon, EyeOffIcon, FileIcon, FileTextIcon, ImageIcon, InfoIcon, ShieldIcon, VideoIcon, NzbIcon } from "./Icons";
 import { loadInView } from "./inView";
 import { loadPhoto } from "../turns";
 import { SavedFileActions, useSavedCopy } from "./SavedFiles";
@@ -59,14 +59,25 @@ export function CompletenessBadge({ file }: { file: Pick<FileRowDto, "completene
   return <span className={"badge status-badge tone-" + entry.tone} title="Whether every part of the file was posted"><Icon size={16} />{entry.label}</span>;
 }
 
+export function ArchiveToggle({ name, expanded, onToggle }: { name: string; expanded: boolean; onToggle: () => void }) {
+  return <button type="button" className="icon-button archive-toggle"
+    aria-label={`${expanded ? "Hide" : "Show"} archive parts for ${name}`} aria-expanded={expanded} onClick={onToggle}>
+    {expanded ? <ChevronDownIcon size={16} /> : <ChevronRightIcon size={16} />}
+  </button>;
+}
+
 /** What stands in the way of a file: missing parts, or a provider that no longer has it. Nothing for a good file. */
 export function FileProblems({ file }: { file: Pick<FileRowDto, "completeness" | "availability" | "collapsed_archive"> }) {
   const gone = file.availability !== "available" && file.availability !== "unknown";
   const archive = file.collapsed_archive;
-  return <>{file.completeness === "known_incomplete" && <CompletenessBadge file={file} />}
+  return <>{archive && <span className="badge status-badge">{plural(archive.present_count, "part")}</span>}
+    {file.completeness === "known_incomplete" && <CompletenessBadge file={file} />}
     {gone && <span className="badge badge-warning status-badge">{sentence(file.availability)}</span>}
-    {archive && archive.missing_count > 0 && <span className="badge badge-warning status-badge"
-      title={`Missing parts: ${archive.missing_parts.join(", ")}`}>Missing {archive.missing_count} {archive.missing_count === 1 ? "part" : "parts"}</span>}</>;
+    {archive && archive.missing_count > 0 && <span className="badge badge-warning status-badge" role="note"
+      title={`Missing parts: ${archive.missing_parts.join(", ")}`}>Missing {plural(archive.missing_count, "part")}{archive.missing_parts.length > 0 &&
+        <>: {archive.missing_parts.slice(0, 6).join(", ")}{archive.missing_parts.length > 6 ? "…" : ""}</>}</span>}
+    {archive?.has_duplicates && <span className="badge badge-warning status-badge" role="note">Duplicate parts</span>}
+    {archive?.unknown_completeness && <span className="badge status-badge tone-neutral" role="note">Completeness unknown</span>}</>;
 }
 const sentence = (value: string) => value.charAt(0).toUpperCase() + value.slice(1).replaceAll("_", " ");
 

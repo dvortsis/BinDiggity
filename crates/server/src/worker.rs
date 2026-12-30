@@ -911,7 +911,7 @@ impl JobRunner {
                 }));
             }
             if !quiet && !coordinator.is_offline()? {
-                if providers > 0 {
+                if providers > 0 && !held.crawls {
                     runnable_kinds.push(JobKind::HeaderCrawl);
                 }
                 let queue = JobStore(&catalog).queue_settings()?;
