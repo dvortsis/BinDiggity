@@ -60,7 +60,7 @@ it("sends matching limits with flat, summary, grouped and threaded reads", async
       onToggle={vi.fn()} onPreview={vi.fn()} onInspect={vi.fn()} onInspectSet={vi.fn()} onRefresh={vi.fn()} />;
   }
   await act(async () => root.render(<Lists />));
-  const expected = catalogQuery(query);
+  const expected = JSON.parse(JSON.stringify(catalogQuery(query)));
   expect(calls.get("/api/v1/query")).toMatchObject(expected);
   expect(calls.get("/api/v1/query/summary")).toMatchObject(expected);
   expect(calls.get("/api/v1/query/grouped")).toMatchObject({ query: expected });

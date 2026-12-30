@@ -325,6 +325,7 @@ it("describes combined and picked branches, announces the count and restores foc
     const pick = document.querySelector<HTMLElement>('[role="menuitem"][data-label="Combine with…"]')!;
     await act(async () => pick.focus());
     await pressKey(pick, "Enter");
+    await act(async () => { await Promise.resolve(); });
     expect(row.querySelector(".thread-toggle")?.getAttribute("aria-description")).toContain("Selected to combine");
   }
   const tray = host.querySelector('[role="region"][aria-label="Combine groups"]')!;
