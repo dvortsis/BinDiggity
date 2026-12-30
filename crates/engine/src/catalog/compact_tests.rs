@@ -495,7 +495,7 @@ fn tables_with_implicit_row_ids_are_known() {
         .collect::<Result<_, _>>()
         .unwrap();
     let known = "automation_switches crawl_range_leases download_partials file_epochs \
-                 filesystem_operations grouping_rejections id_reservations monotonic_id_floors \
+                 filesystem_operations group_aliases grouping_rejections id_reservations monotonic_id_floors \
                  newsgroup_directory pending_local_deletions policy_affected_file_rules \
                  policy_ruled_locations selection_manifest_items settings";
     assert_eq!(implicit.join(" "), known);

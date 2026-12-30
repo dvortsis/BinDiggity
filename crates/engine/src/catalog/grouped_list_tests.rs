@@ -1092,3 +1092,155 @@ fn sender_names_and_alias_totals_stay_with_their_parent() {
         );
     }
 }
+
+#[test]
+fn staging_manifest_isolation_abort_and_from_query_generation_checks() {
+    use crate::catalog::{browse::FileBrowseRequest, interface::CatalogReadRepository};
+    let (fx, _, _) = catalog(6);
+    let cat = &fx.catalog;
+    let meta = cat.current_publication_meta().unwrap();
+    let list = QueryAst {
+        semantic_version: 1,
+        scope: QueryScope::FollowedGroups,
+        content_type: ContentType::Photos,
+        projection: Projection::Files,
+        member_selector: None,
+        set_gate: None,
+        hide_known_incomplete: false,
+        include_singletons_in_sets: true,
+        sort_keys: vec![],
+        hierarchy_keys: vec![],
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        page_size: 50,
+    };
+
+    // 1. A 'building' manifest is invisible to keyset consumers and abort cleans up its rows.
+    let staged_id = cat
+        .begin_staging_manifest(
+            "download_matching",
+            meta.catalog_revision,
+            meta.policy_generation,
+        )
+        .unwrap();
+    assert_eq!(cat.append_manifest_batch(staged_id, &[1, 2, 3]).unwrap(), 3);
+    let read_err = cat.list_selection_manifest_items_after(staged_id, 0, 100);
+    assert!(
+        matches!(read_err, Err(ContractError::StaleRevision)),
+        "building manifest must not be readable: {read_err:?}"
+    );
+    cat.abort_staging_manifest(staged_id, "cancelled").unwrap();
+    let status = cat.manifest_status(staged_id).unwrap().unwrap();
+    assert_eq!(status.state, "cancelled");
+    let rows_left: i64 = cat
+        .checkout_reader()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM selection_manifest_items WHERE manifest_id=?1",
+            [staged_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows_left, 0);
+
+    // 2. build_selection_manifest_from_query rejects stale alias/policy generations.
+    let req = FileBrowseRequest {
+        ast: &list,
+        max_crosspost_groups: None,
+        search_phrase: None,
+        branch: None,
+        cursor: None,
+    };
+    let stale_alias = cat.build_selection_manifest_from_query(
+        "download_matching",
+        req,
+        None,
+        &[],
+        None,
+        None,
+        Some(999),
+        || false,
+        |_, _| {},
+    );
+    assert!(matches!(stale_alias, Err(ContractError::StaleRevision)));
+    let stale_policy = cat.build_selection_manifest_from_query(
+        "download_matching",
+        req,
+        None,
+        &[],
+        None,
+        Some(meta.policy_generation + 1),
+        None,
+        || false,
+        |_, _| {},
+    );
+    assert!(matches!(stale_policy, Err(ContractError::StaleRevision)));
+
+    // 3. Succeeds on matching generations and exposes all items via keyset reader.
+    let alias_gen = cat.alias_generation().unwrap();
+    let built = cat
+        .build_selection_manifest_from_query(
+            "download_matching",
+            req,
+            None,
+            &[],
+            Some(meta.catalog_revision),
+            Some(meta.policy_generation),
+            Some(alias_gen),
+            || false,
+            |_, _| {},
+        )
+        .unwrap();
+    assert_eq!(built.total_files, 6);
+    let items = cat
+        .list_selection_manifest_items_after(built.manifest_id, 0, 100)
+        .unwrap();
+    assert_eq!(items.len(), 6);
+    fx.cleanup();
+}
+
+#[test]
+fn migration_0026_backup_and_restore_preserves_aliases_and_schema_version() {
+    use crate::storage::{PrivateRootManager, lifecycle::restore_tier_b_backup};
+    let src = crate::catalog::test_support::unique_temp_dir("mig26_backup_src");
+    let dst = crate::catalog::test_support::unique_temp_dir("mig26_backup_dst");
+    let cat = SqliteCatalog::open(&src).unwrap();
+    cat.combine_groups(
+        "sender",
+        &[
+            "Alice <alice@example.com>".into(),
+            "Bob <bob@example.com>".into(),
+        ],
+        Some("alice@example.com"),
+        Some("Team AB"),
+    )
+    .unwrap();
+    let snapshot = src.join("snapshot.sqlite");
+    drop(cat);
+    let db = crate::catalog::open_contained_catalog(&src).unwrap().conn;
+    db.execute("VACUUM INTO ?1", [snapshot.to_str().unwrap()])
+        .unwrap();
+    drop(db);
+
+    let root = PrivateRootManager::open(&dst.join("root")).unwrap();
+    let catalog_dir = root.path().join("catalog");
+    drop(SqliteCatalog::open(&catalog_dir).unwrap());
+    restore_tier_b_backup(&root, &snapshot, None).unwrap();
+
+    let restored = SqliteCatalog::open(&catalog_dir).unwrap();
+    let version: i64 = restored
+        .checkout_reader()
+        .unwrap()
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, 26);
+    let (generation, groups) = restored.list_group_aliases(Some("sender")).unwrap();
+    assert_eq!(generation, 1);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].display_label.as_deref(), Some("Team AB"));
+    drop(restored);
+    let _ = std::fs::remove_dir_all(src);
+    let _ = std::fs::remove_dir_all(dst);
+}

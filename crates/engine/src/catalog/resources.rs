@@ -434,3 +434,37 @@ impl ScanTelemetry {
         self.point_reads.store(0, Ordering::Relaxed);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::test_support::unique_temp_dir;
+
+    #[test]
+    fn scratch_space_rejects_excessive_reservation_and_cleans_abandoned_runs() {
+        let dir = unique_temp_dir("scratch_hardening");
+        let scratch = Arc::new(ScratchSpace::new(&dir));
+        // Seed an abandoned run file inside catalog_dir/scratch and a non-run file that must survive.
+        let scratch_dir = dir.join(SCRATCH_DIR_NAME);
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let abandoned = scratch_dir.join("run-abandoned-999.tmp");
+        let unrelated = scratch_dir.join("keep-me.txt");
+        std::fs::write(&abandoned, b"stale").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+
+        scratch.ensure_clean().unwrap();
+        assert!(!abandoned.exists(), "abandoned run file must be cleaned up");
+        assert!(unrelated.exists(), "unrelated file must not be deleted");
+
+        // Requesting an impossible reservation must fail closed with ResourcePressure.
+        let err = scratch.try_reserve(u64::MAX / 2).unwrap_err();
+        assert!(
+            matches!(&err, ContractError::Persistence(msg) if msg.contains("ResourcePressure")),
+            "expected ResourcePressure error, got: {err:?}"
+        );
+        assert_eq!(scratch.reserved_bytes(), 0);
+
+        drop(scratch);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

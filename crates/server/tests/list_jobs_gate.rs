@@ -206,3 +206,138 @@ async fn the_setting_is_kept_and_the_routes_need_a_session() {
         assert!([401, 403].contains(&denied.status), "{method} {path}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn aliases_from_query_stale_409_and_collapse_archives_over_http() {
+    let fx = signed_in::fixture_after(|catalog, _| {
+        let mut batch = generate_synthetic_corpus(1, 3);
+        for (i, (rec, name)) in batch
+            .iter_mut()
+            .zip([
+                "Release.part01.rar",
+                "Release.part02.rar",
+                "Release.part04.rar",
+            ])
+            .enumerate()
+        {
+            rec.file_id = bindiggity_contracts::FileId(9_000 + i as i64);
+            rec.article_number = 9_000 + i as i64;
+            rec.message_id = Some(format!("<rar-collapse-{i}@example.com>"));
+            rec.subject = format!("Release [0{}/04] - \"{name}\" yEnc", i + 1);
+            rec.sender = Some("Alice <alice@example.com>".into());
+            rec.filename = Some(name.into());
+            rec.content_type = bindiggity_contracts::ContentType::Archives;
+            rec.known_bytes = Some(1024);
+        }
+        catalog.ingest_batch(&batch).unwrap();
+    })
+    .await;
+    let client = &fx.client;
+
+    // 1. Group aliases round-trip over HTTP.
+    let combined = ok(client
+        .post(
+            "/api/v1/group-aliases/combine",
+            json!({
+                "group_key": "sender",
+                "members": ["Alice <alice@example.com>", "Bob <bob@example.com>"],
+                "canonical_key": "alice@example.com",
+                "display_label": "Alice & Bob"
+            }),
+        )
+        .await)
+    .await;
+    assert_eq!(combined["alias_generation"], 1);
+    let listed = ok(client.get("/api/v1/group-aliases?group_key=sender").await).await;
+    assert_eq!(listed["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["groups"][0]["display_label"], "Alice & Bob");
+
+    // 2. selection-manifests/from-query rejects stale alias generation with HTTP 409.
+    let ast = json!({
+        "semantic_version": 1,
+        "scope": {"scope": "followed_groups"},
+        "content_type": "archives",
+        "projection": "files",
+        "include_singletons_in_sets": true,
+        "hide_known_incomplete": false,
+        "sort_keys": [],
+        "hierarchy_keys": [],
+        "evaluated_at_utc_secs": 0,
+        "timezone_offset_secs": 0,
+        "page_size": 50
+    });
+    let stale = client
+        .post(
+            "/api/v1/selection-manifests/from-query",
+            json!({
+                "action_kind": "download_matching",
+                "query": {"ast": ast},
+                "expected_alias_generation": 999
+            }),
+        )
+        .await;
+    assert_eq!(
+        stale.status,
+        409,
+        "{}",
+        String::from_utf8_lossy(&stale.body)
+    );
+
+    // Succeeds when alias generation matches.
+    let created = client
+        .post(
+            "/api/v1/selection-manifests/from-query",
+            json!({
+                "action_kind": "download_matching",
+                "query": {"ast": ast},
+                "expected_alias_generation": 1
+            }),
+        )
+        .await;
+    assert!(
+        created.status == 201 || created.status == 202,
+        "unexpected status {}: {}",
+        created.status,
+        String::from_utf8_lossy(&created.body)
+    );
+    if created.status == 201 {
+        let body = created.json();
+        assert_eq!(body["total_files"], 3);
+        let status_path = format!(
+            "/api/v1/selection-manifests/{}/status",
+            body["manifest_id"].as_str().unwrap()
+        );
+        let st = ok(client.get(&status_path).await).await;
+        assert_eq!(st["state"], "ready");
+        assert_eq!(st["total_files"], 3);
+    }
+
+    // 3. collapse_archives=true collapses multi-volume .partNN.rar files and flags missing part 3.
+    let mut tree_req = thread(Some(false), "extension");
+    tree_req["content_type"] = json!("archives");
+    tree_req["path"] = json!([{"key": "extension", "value": "rar", "set_id": null}]);
+    tree_req["collapse_archives"] = json!(true);
+    let page = ok(client.post("/api/v1/query/thread-nodes", tree_req).await).await;
+    assert_eq!(page["kind"], "files");
+    let files = page["files"].as_array().unwrap();
+    assert_eq!(
+        files.len(),
+        1,
+        "expected 1 collapsed archive row: {files:?}"
+    );
+    let arch = &files[0]["collapsed_archive"];
+    assert_eq!(arch["present_count"], 3);
+    assert_eq!(arch["missing_count"], 1);
+    assert_eq!(arch["missing_parts"], json!([3]));
+    assert_eq!(arch["member_file_ids"].as_array().unwrap().len(), 3);
+
+    // Uncombine cleanup.
+    let removed = ok(client
+        .post(
+            "/api/v1/group-aliases/uncombine",
+            json!({"group_key": "sender", "canonical_key": "alice@example.com"}),
+        )
+        .await)
+    .await;
+    assert_eq!(removed["removed"], 1);
+}

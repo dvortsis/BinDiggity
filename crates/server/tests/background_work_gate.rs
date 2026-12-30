@@ -16,7 +16,7 @@ async fn finished(f: &Fixture, accepted: http::HttpResponse) -> Value {
     let id = accepted.json()["work"]["id"].as_str().unwrap().to_owned();
     for _ in 0..1_000 {
         let work = f.client.get(&format!("/api/v1/work/{id}")).await.json()["work"].clone();
-        if work["state"] != "running" {
+        if work["state"] != "running" && work["state"] != "queued" {
             return work;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;

@@ -316,7 +316,7 @@ fn prune_reference_graph_and_backup() {
         INSERT INTO set_members(set_id,file_id,ordinal,origin) VALUES(1,2,1,'inferred');
         INSERT INTO local_copies(file_id,managed_rel_path,blake3_hex,byte_size,state,verified_at_utc) VALUES(4,'downloads/local','00',1,'finalized',1);
         INSERT INTO policy_rules(axis,target_kind,target_id,enabled) VALUES('protect','logical_file',5,1);
-        INSERT INTO selection_manifests VALUES(1,'fixture','download',1,1,1);
+        INSERT INTO selection_manifests(manifest_id,digest_hex,action_kind,catalog_revision,policy_generation,created_at_utc) VALUES(1,'fixture','download',1,1,1);
         INSERT INTO selection_manifest_items VALUES(1,6);
         INSERT INTO file_segments(file_id,article_id,part_number,range_start,range_end) VALUES(2,7,2,0,5);
         INSERT INTO crawl_ranges(range_id,epoch_id,range_start,range_end,state,updated_at_utc)
