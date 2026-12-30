@@ -141,6 +141,9 @@ pub(super) struct Part {
     pub set_number_lazy: OnceLock<Texts>,
     pub names: Option<Names>,
     tested: Mutex<HashMap<(bool, NameTest), Arc<Tested>>>,
+    accounting: OnceLock<(i64, super::DirtyBlocks)>,
+    #[cfg(test)]
+    pub recounts: std::sync::atomic::AtomicUsize,
 }
 
 pub(super) const FUNCTIONS: [NamePattern; 3] = [subject_pattern, subject_start, file_pattern];
@@ -233,16 +236,38 @@ impl Part {
                 filename: Texts::new(names().map(|(_, filename)| filename)),
             }),
             tested: Mutex::default(),
+            accounting: OnceLock::new(),
+            #[cfg(test)]
+            recounts: Default::default(),
+        }
+    }
+
+    pub fn track_growth(&self, block: i64, dirty: &super::DirtyBlocks) {
+        self.accounting.get_or_init(|| (block, dirty.clone()));
+    }
+
+    pub fn changed_size(&self) {
+        if let Some((block, dirty)) = self.accounting.get() {
+            dirty
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(*block);
         }
     }
 
     /// Lazily computes and caches canonical sender identities for each distinct dictionary entry.
     pub fn sender_keys(&self) -> &[String] {
-        self.sender_keys.get_or_init(|| {
+        let mut installed = false;
+        let keys = self.sender_keys.get_or_init(|| {
+            installed = true;
             (0..self.sender.count())
                 .map(|i| crate::catalog::senders::key(self.sender.text(i)))
                 .collect()
-        })
+        });
+        if installed {
+            self.changed_size();
+        }
+        keys
     }
 
     pub fn len(&self) -> usize {
@@ -346,6 +371,8 @@ impl Part {
             kept.clear();
         }
         kept.insert((subject, test.clone()), found.clone());
+        drop(kept);
+        self.changed_size();
         Ok(found)
     }
 
@@ -417,6 +444,9 @@ impl Part {
             set_number_lazy: OnceLock::new(),
             names: None,
             tested: Mutex::default(),
+            accounting: OnceLock::new(),
+            #[cfg(test)]
+            recounts: Default::default(),
         };
         // Validate strictly ascending packed IDs (required for safe binary/galloping search).
         let mut prev_id: Option<i64> = None;
@@ -522,6 +552,23 @@ impl Part {
     }
 
     pub fn held_bytes(&self) -> usize {
+        #[cfg(test)]
+        self.recounts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tested = self.tested.lock().unwrap_or_else(|e| e.into_inner());
+        let test_bytes = tested.capacity() * size_of::<((bool, NameTest), Arc<Tested>)>()
+            + tested
+                .iter()
+                .map(|((_, test), result)| {
+                    let (NameTest::Equals(text)
+                    | NameTest::Contains(text)
+                    | NameTest::Matches(text)) = test;
+                    text.capacity()
+                        + size_of::<Tested>()
+                        + result.0.capacity()
+                        + 2 * size_of::<usize>()
+                })
+                .sum::<usize>();
         let texts = |t: &[&Texts]| t.iter().map(|t| t.held_bytes()).sum::<usize>();
         let lists: usize = (self.groups.all.iter().chain(&self.sets.all))
             .map(|list| size_of::<Vec<i64>>() + list.len() * 8)
@@ -548,16 +595,15 @@ impl Part {
                 .patterns_col()
                 .map_or(0, |p| texts(&[&p[0], &p[1], &p[2]]))
             + self.set_number_col().map_or(0, Texts::held_bytes)
-            + self
-                .sender_keys
-                .get()
-                .map_or(0, |keys| keys.iter().map(|s| s.len() + 24).sum())
+            + self.sender_keys.get().map_or(0, |keys| {
+                keys.capacity() * size_of::<String>()
+                    + keys.iter().map(String::capacity).sum::<usize>()
+            })
             + self
                 .names
                 .as_ref()
                 .map_or(0, |n| texts(&[&n.subject, &n.filename]))
-            + self.tested.lock().unwrap_or_else(|e| e.into_inner()).len()
-                * (self.len().div_ceil(4) + 64)
+            + test_bytes
     }
 }
 

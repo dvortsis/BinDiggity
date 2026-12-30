@@ -47,6 +47,14 @@ const presets: [string, ThreadGroupKey[]][] = [
   ["File pattern › Set number", ["file_pattern", "set_number"]],
   ["Date › Group › Subject", ["date_day", "group_name", "subject_pattern"]],
 ];
+/** The branch predicate knows the senders even before the alias list arrives. */
+function branchSenders({ key, value, predicate }: BranchRow["node"], alias?: CombinedGroupDto) {
+  if (key !== "sender") return undefined;
+  const parts = predicate?.node === "or" ? predicate.value : [predicate];
+  const senders = parts.flatMap(part => part?.node === "leaf" && part.value.op === "eq" && part.value.field === "sender" ? [part.value.value] : []);
+  return senders.length ? senders : alias?.members ?? (value ? [value] : undefined);
+}
+
 function levelFor(key: ThreadGroupKey): ThreadLevelSpec {
   return DEFAULT_THREAD_LEVELS.find(level => level.key === key) ?? { key, sort_by: "count", direction: "desc" };
 }
@@ -470,7 +478,7 @@ function ThreadTree(props: ThreadProps & { thumbnails: boolean; request: Omit<Th
   ]);
   const combinedMatch = (key: ThreadGroupKey, value: string | null): CombinedGroupDto | undefined => {
     if (!value) return undefined;
-    return aliases.find(g => g.group_key === key && (g.canonical_key === value || g.display_label === value || g.members.includes(value)));
+    return aliases.find(g => g.group_key === key && (g.canonical_key === value || g.members.includes(value)));
   };
   async function commitCombine(key: ThreadGroupKey, members: string[], label?: string) {
     if (members.length < 2) return;
@@ -706,7 +714,7 @@ function ThreadTree(props: ThreadProps & { thumbnails: boolean; request: Omit<Th
           run: () => props.onDownloadBranch?.(row.path, row.node.file_count, origin(row)) },
         { label: mark === "all" ? `Deselect ${files}` : `Select ${files}`,
           icon: mark === "all" ? CloseIcon : CheckCircleIcon, disabled: props.busy, run: () => selectBranch(row, mark !== "all") }, "separator", // The box in the row does the same as the entry above.
-        ...rowEntries(e.currentTarget, groupCopies(node.key, node.value, label)).filter(entry => !entry || entry === "separator" || entry.label !== `Select ${files}`)], label)}>
+        ...rowEntries(e.currentTarget, groupCopies(node.key, node.value, nameOf(row))).filter(entry => !entry || entry === "separator" || entry.label !== `Select ${files}`)], label)}>
       <MarkBox mark={mark} label={"Select group " + label} title={`Select ${files}`} disabled={props.busy} onChange={on => selectBranch(row, on)} />
       <button type="button" className="thread-toggle" title={label} aria-expanded={open} aria-description={combination} data-menu-label={open ? "Collapse" : "Expand"} aria-label={(open ? "Collapse " : "Expand ") + label} onClick={() => toggle(row)}>
         {open ? <ChevronDownIcon size={16} /> : <ChevronRightIcon size={16} />}<span>{nameOf(row)}</span>
@@ -715,7 +723,7 @@ function ThreadTree(props: ThreadProps & { thumbnails: boolean; request: Omit<Th
         {isPicked && <span className="pill combination" data-picked="">Combine ✓</span>}</button><span className="item-size">{!growing && totalSize(node)}</span>
       <span className="item-date">{node.latest_post_date_utc !== null && formatDay(node.latest_post_date_utc)}</span>
       <CategoryActions {...props} onRefresh={changed} scope={request.scope} contentType={request.content_type} predicates={predicate ? [predicate] : []} label={label}
-        branch={{ path: row.path, count: node.file_count, section: sectionOf(row) }} senders={node.key === "sender" && node.value ? [node.value] : undefined}
+        branch={{ path: row.path, count: node.file_count, section: sectionOf(row) }} senders={branchSenders(node, existingAlias)}
         policyScopeNote={byText ? "The rule goes by the text, so it covers every subject that contains it." : undefined} />
       {node.set_id && <button type="button" className="quiet-btn" onClick={() => props.onInspectSet(node.set_id!)}>Set details</button>}
       <button type="button" className="icon-button" aria-label={"More actions for " + label} title="More actions" aria-haspopup="menu" onClick={openMenuBelow}><MoreIcon size={16} /></button>

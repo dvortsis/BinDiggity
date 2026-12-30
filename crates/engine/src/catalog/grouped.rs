@@ -11,7 +11,7 @@ use std::{
 /// nobody pages through a million branches, and the frequent ones stay exact.
 pub(super) const MAX_DISTINCT: usize = 1_000_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Grouping {
     Attribute(AttributeKey),
     Day,
@@ -76,7 +76,11 @@ impl Newsgroups {
     }
 
     /// What tells whether a newsgroup of a file may be named.
-    pub fn read(&self, db: &Connection) -> Result<NamedNewsgroups, ContractError> {
+    pub fn read(
+        &self,
+        db: &Connection,
+        aliases: &super::aliases::AliasMap,
+    ) -> Result<NamedNewsgroups, ContractError> {
         let all = |sql: &str, ids: Vec<i64>| -> rusqlite::Result<HashSet<String>> {
             db.prepare(sql)?
                 .query_map(params_from_iter(ids), |r| r.get(0))?
@@ -100,10 +104,20 @@ impl Newsgroups {
             }
             Some(QueryScope::Set(_)) | None => None,
         };
-        Ok(NamedNewsgroups {
-            in_scope: in_scope.transpose().map_err(persistence)?,
-            names: self.names.clone(),
-        })
+        let mut in_scope = in_scope.transpose().map_err(persistence)?;
+        let mut names = self.names.clone();
+        // Expand only the names a matching file may contribute. The population itself
+        // must still intersect the original scope and satisfy the original predicates.
+        if aliases.has_aliases_for("group_name") {
+            let members = |name: &String| aliases.equivalence_class("group_name", name);
+            if let Some(groups) = &mut in_scope {
+                *groups = groups.iter().flat_map(members).collect();
+            }
+            names = names.iter().flat_map(members).collect();
+            names.sort_unstable();
+            names.dedup();
+        }
+        Ok(NamedNewsgroups { in_scope, names })
     }
 }
 
@@ -266,6 +280,62 @@ impl Bucket {
 
 type Bounds = (Option<i64>, Option<i64>);
 
+/// Builds a predicate that matches every member of a combined alias group,
+/// keeping raw single-member predicates unchanged when no alias applies.
+pub(super) fn alias_predicate(
+    key: Grouping,
+    value: Option<&str>,
+    latest: Option<i64>,
+    now: i64,
+    offset: i32,
+    aliases: &super::aliases::AliasMap,
+) -> Option<MemberExpr> {
+    alias_predicate_with(key, value, latest, now, offset, aliases, None)
+}
+
+pub(super) fn alias_predicate_with(
+    key: Grouping,
+    value: Option<&str>,
+    latest: Option<i64>,
+    now: i64,
+    offset: i32,
+    aliases: &super::aliases::AliasMap,
+    names: Option<&super::senders::Names>,
+) -> Option<MemberExpr> {
+    let single = |val: Option<&str>| {
+        if key == Grouping::Attribute(AttributeKey::Sender)
+            && let Some(val) = val
+        {
+            return Some(MemberExpr::Leaf(FieldPredicate::Eq {
+                field: AttributeKey::Sender,
+                value: super::senders::predicate_spelling_with(
+                    val,
+                    names.and_then(|n| n.raw_spelling(val)),
+                )?,
+            }));
+        }
+        key.predicate(val, latest, now, offset)
+    };
+    if let (Some(ak), Some(val)) = (key.alias_key(), value)
+        && aliases.has_aliases_for(ak)
+    {
+        let class = aliases.equivalence_class(ak, val);
+        if class.len() > 1 {
+            let parts: Vec<MemberExpr> = class.iter().filter_map(|m| single(Some(m))).collect();
+            if parts.len() != class.len() {
+                return None;
+            }
+            if parts.len() > 1 {
+                return Some(MemberExpr::Or(parts));
+            }
+            if let Some(one) = parts.into_iter().next() {
+                return Some(one);
+            }
+        }
+    }
+    single(value)
+}
+
 impl Grouping {
     pub fn alias_key(self) -> Option<&'static str> {
         match self {
@@ -385,6 +455,12 @@ impl Grouping {
             Self::Month => {
                 let (from, until) = month_bounds(latest?, offset);
                 (Some(from), Some(until))
+            }
+            Self::Attribute(AttributeKey::Sender) => {
+                return Some(MemberExpr::Leaf(FieldPredicate::Eq {
+                    field,
+                    value: super::senders::predicate_spelling(value)?,
+                }));
             }
             Self::Attribute(_) => {
                 return Some(MemberExpr::Leaf(FieldPredicate::Eq {
@@ -571,10 +647,8 @@ impl Population {
         let test = match key {
             Grouping::Attribute(AttributeKey::Sender) => {
                 let expr = self.key_expression(key);
-                format!(
-                    "sender_key({expr}) IS {}",
-                    self.bind(value.as_deref().map(super::senders::key))
-                )
+                // Path values are already canonical. Only decode the stored spelling.
+                format!("sender_key({expr}) IS {}", self.bind(value))
             }
             Grouping::ReleaseSet => match set_id {
                 Some(id) => format!(
@@ -624,12 +698,7 @@ impl Population {
         else {
             return self.narrow(source, index, key, value, set_id);
         };
-        let normalized = if alias_key == "sender" {
-            super::senders::key(val)
-        } else {
-            val.to_owned()
-        };
-        let class = aliases.equivalence_class(alias_key, &normalized);
+        let class = aliases.equivalence_class(alias_key, val);
         if class.len() <= 1 {
             return self.narrow(source, index, key, value, set_id);
         }
@@ -682,10 +751,10 @@ impl Population {
             .map_err(persistence)?;
         let mut total: u64 = 0;
         let group_name = Grouping::Attribute(AttributeKey::GroupName);
-        let newsgroups = (keys.contains(&group_name))
-            .then(|| self.newsgroups.read(db))
-            .transpose()?;
         let aliases = super::aliases::AliasMap::load(db)?;
+        let newsgroups = (keys.contains(&group_name))
+            .then(|| self.newsgroups.read(db, &aliases))
+            .transpose()?;
         // Release sets are keyed by ID; every other grouping by its text.
         type Identity = (Option<i64>, Option<Box<str>>);
         let mut names = super::senders::Names::default();
@@ -789,6 +858,19 @@ impl Population {
                             && let Some(label) = aliases.label(ak, &bucket.label)
                         {
                             bucket.label = label.to_owned();
+                        }
+                        if (alias_key.is_some() || key == Grouping::Attribute(AttributeKey::Sender))
+                            && bucket.value.is_some()
+                        {
+                            bucket.predicate = alias_predicate_with(
+                                key,
+                                bucket.value.as_deref(),
+                                bucket.latest,
+                                self.now,
+                                self.offset,
+                                &aliases,
+                                Some(&names),
+                            );
                         }
                         bucket
                     })

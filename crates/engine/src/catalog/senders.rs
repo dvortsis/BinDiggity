@@ -1,7 +1,7 @@
 use super::{SqliteCatalog, repository::persistence};
 use bindiggity_contracts::{ContentType, ContractError};
 use rusqlite::Connection;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::RwLock};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Segment {
@@ -48,23 +48,24 @@ fn clean_raw(raw: &str) -> String {
         raw.to_owned()
     };
     let mut s = decoded.to_lowercase();
-    if [
-        "&amp;", "&lt;", "&gt;", "&quot;", "&apos;", "&#34;", "&#39;", "&#60;", "&#62;",
-    ]
-    .iter()
-    .any(|entity| s.contains(entity))
-    {
-        s = s
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'")
-            .replace("&#34;", "\"")
-            .replace("&#39;", "'")
-            .replace("&#60;", "<")
-            .replace("&#62;", ">")
-            // Decode ampersands last so &amp;lt; stays literal &lt;.
-            .replace("&amp;", "&");
+    if let Some((first, rest)) = s.split_once('&') {
+        // Only original ampersands start entities, just as in format.ts.
+        let mut out = String::with_capacity(s.len());
+        out.push_str(first);
+        for part in rest.split('&') {
+            let (ch, tail) = match part.split_once(';') {
+                Some(("nbsp", tail)) => (' ', tail),
+                Some(("lt" | "#60" | "#x3c", tail)) => ('<', tail),
+                Some(("gt" | "#62" | "#x3e", tail)) => ('>', tail),
+                Some(("quot" | "#34" | "#x22", tail)) => ('"', tail),
+                Some(("apos" | "#39" | "#x27", tail)) => ('\'', tail),
+                Some(("amp" | "#38" | "#x26", tail)) => ('&', tail),
+                _ => ('&', part),
+            };
+            out.push(ch);
+            out.push_str(tail);
+        }
+        s = out;
     }
     let cleaned: String = s
         .chars()
@@ -465,6 +466,50 @@ pub(crate) fn key(raw: &str) -> String {
     identity(raw).0
 }
 
+fn encode_q_word(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2 + 12);
+    out.push_str("=?utf-8?q?");
+    for b in s.bytes() {
+        match b {
+            b' ' => out.push('_'),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => out.push(b as char),
+            _ => out.push_str(&format!("={b:02X}")),
+        }
+    }
+    out.push_str("?=");
+    out
+}
+
+/// Returns a verified spelling whose single-pass `key()` reproduces `canonical`.
+pub(crate) fn predicate_spelling(canonical: &str) -> Option<String> {
+    if key(canonical) == canonical {
+        return Some(canonical.to_owned());
+    }
+    let amp = canonical.replace('&', "&amp;");
+    let doubled = format!("{amp} {amp}");
+    let q_amp = encode_q_word(&amp);
+    let q_doubled = encode_q_word(&doubled);
+    [amp, doubled, q_amp, q_doubled]
+        .into_iter()
+        .find(|cand| key(cand) == canonical)
+}
+
+/// Prefers an observed raw spelling when it round-trips to `canonical`.
+pub(crate) fn predicate_spelling_with(
+    canonical: &str,
+    observed_raw: Option<&str>,
+) -> Option<String> {
+    if key(canonical) == canonical {
+        return Some(canonical.to_owned());
+    }
+    if let Some(raw) = observed_raw
+        && key(raw) == canonical
+    {
+        return Some(raw.to_owned());
+    }
+    predicate_spelling(canonical)
+}
+
 pub(crate) fn register(db: &Connection) -> rusqlite::Result<()> {
     use rusqlite::functions::FunctionFlags;
     db.create_scalar_function(
@@ -481,6 +526,7 @@ pub(crate) fn register(db: &Connection) -> rusqlite::Result<()> {
 pub(super) struct Names {
     keys: HashMap<String, String>,
     labels: HashMap<String, String>,
+    raws: HashMap<String, String>,
 }
 impl Names {
     pub fn observe(&mut self, raw: &str) -> &str {
@@ -495,24 +541,379 @@ impl Names {
                     *best = label;
                 }
             }
+            let best_raw = self
+                .raws
+                .entry(key.clone())
+                .or_insert_with(|| raw.to_owned());
+            if raw < best_raw.as_str() {
+                *best_raw = raw.to_owned();
+            }
             self.keys.insert(raw.to_owned(), key);
         }
         &self.keys[raw]
     }
+    pub fn merge(
+        &mut self,
+        other: Self,
+        check: &mut dyn FnMut() -> Result<(), ContractError>,
+    ) -> Result<(), ContractError> {
+        for (i, (raw, key)) in other.keys.into_iter().enumerate() {
+            if i > 0 && i.is_multiple_of(4096) {
+                check()?;
+            }
+            self.keys.insert(raw, key);
+        }
+        for (i, (key, label)) in other.labels.into_iter().enumerate() {
+            if i > 0 && i.is_multiple_of(4096) {
+                check()?;
+            }
+            let best = self.labels.entry(key).or_insert_with(|| label.clone());
+            if label < *best {
+                *best = label;
+            }
+        }
+        for (i, (key, raw)) in other.raws.into_iter().enumerate() {
+            if i > 0 && i.is_multiple_of(4096) {
+                check()?;
+            }
+            let best = self.raws.entry(key).or_insert_with(|| raw.clone());
+            if raw < *best {
+                *best = raw;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn raw_spelling(&self, key: &str) -> Option<&str> {
+        self.raws.get(key).map(String::as_str)
+    }
+
     pub fn label<'a>(&'a self, key: &'a str) -> &'a str {
         self.labels.get(key).map_or(key, String::as_str)
     }
 }
 
-/// Exact candidate spellings for indexed file lookups, including NZB-only posters.
-pub(super) fn variants(db: &Connection, raw: &str) -> Result<Vec<String>, ContractError> {
-    db.prepare_cached(
-        "SELECT normalized_sender FROM senders WHERE sender_key(normalized_sender)=?1
-        UNION SELECT f.normalized_sender FROM nzb_file_groups n CROSS JOIN files f USING(file_id)
-        WHERE sender_key(f.normalized_sender)=?1 UNION SELECT ?2 UNION SELECT ?1",
-    )
-    .and_then(|mut q| q.query_map((key(raw), raw), |r| r.get(0))?.collect())
-    .map_err(persistence)
+/// Literal `VALUES` seeds for loose skip-scans over `idx_files_browse_sender`.
+/// `None` when `content_type` is `Unidentified` (excluded from the partial index).
+pub(super) fn indexed_sender_cte(content_type: Option<ContentType>) -> Option<&'static str> {
+    match content_type {
+        Some(ContentType::Unidentified) => None,
+        Some(ContentType::Photos) => Some("VALUES ('photos','')"),
+        Some(ContentType::Videos) => Some("VALUES ('videos','')"),
+        Some(ContentType::Archives) => Some("VALUES ('archives','')"),
+        Some(ContentType::Nzb) => Some("VALUES ('nzb','')"),
+        None => Some("VALUES ('photos',''),('videos',''),('archives',''),('nzb','')"),
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SenderDictionary {
+    state: RwLock<Option<SenderDictState>>,
+    #[cfg(test)]
+    rebuilds: std::sync::atomic::AtomicU64,
+}
+
+struct SenderDictState {
+    catalog_revision: i64,
+    by_key: HashMap<String, Vec<String>>,
+    all_spellings: Vec<String>,
+    // Only spellings absent from senders need an origin check for autocomplete.
+    file_only: HashMap<String, u8>,
+}
+
+impl SenderDictState {
+    fn read(db: &Connection, catalog_revision: i64) -> Result<Self, ContractError> {
+        let seed = indexed_sender_cte(None).expect("all indexed kinds");
+        let sql = format!(
+            "WITH RECURSIVE names(kind, name) AS (
+                {seed}
+                UNION ALL
+                SELECT kind, (
+                    SELECT normalized_sender FROM files INDEXED BY idx_files_browse_sender
+                    WHERE content_type <> 'unidentified' AND content_type = names.kind
+                      AND normalized_sender > names.name
+                    ORDER BY normalized_sender LIMIT 1
+                )
+                FROM names WHERE name IS NOT NULL
+            )
+            SELECT name,kind FROM names WHERE name IS NOT NULL AND name <> ''
+            UNION SELECT normalized_sender,'sender' FROM senders
+            UNION SELECT f.normalized_sender,'nzb_only' FROM nzb_file_groups n CROSS JOIN files f USING(file_id)
+              WHERE f.normalized_sender IS NOT NULL
+            ORDER BY 1"
+        );
+        let mut state = Self {
+            catalog_revision,
+            by_key: HashMap::new(),
+            all_spellings: Vec::new(),
+            file_only: HashMap::new(),
+        };
+        let mut q = db.prepare_cached(&sql).map_err(persistence)?;
+        let mut rows = q.query([]).map_err(persistence)?;
+        let mut from_senders = false;
+        while let Some(row) = rows.next().map_err(persistence)? {
+            let name: String = row.get(0).map_err(persistence)?;
+            let source: String = row.get(1).map_err(persistence)?;
+            if state.all_spellings.last() != Some(&name) {
+                state
+                    .by_key
+                    .entry(key(&name))
+                    .or_default()
+                    .push(name.clone());
+                state.all_spellings.push(name.clone());
+                from_senders = false;
+            }
+            if source == "sender" {
+                state.file_only.remove(&name);
+                from_senders = true;
+            } else if !from_senders {
+                *state.file_only.entry(name).or_default() |= match source.as_str() {
+                    "photos" => 1,
+                    "videos" => 2,
+                    "archives" => 4,
+                    "nzb" => 8,
+                    _ => 0,
+                };
+            }
+        }
+        Ok(state)
+    }
+}
+
+impl SenderDictionary {
+    pub fn clear(&self) {
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn note_added(&self, new_revision: i64, senders: impl IntoIterator<Item = String>) {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard
+            .as_mut()
+            .filter(|s| s.catalog_revision.checked_add(1) == Some(new_revision))
+        else {
+            return;
+        };
+        let mut added = false;
+        for name in senders {
+            if name.is_empty() {
+                continue;
+            }
+            state.file_only.remove(&name);
+            let variants = state.by_key.entry(key(&name)).or_default();
+            if let Err(pos) = variants.binary_search(&name) {
+                variants.insert(pos, name.clone());
+                state.all_spellings.push(name);
+                added = true;
+            }
+        }
+        if added {
+            state.all_spellings.sort_unstable();
+        }
+        state.catalog_revision = new_revision;
+    }
+
+    #[cfg(test)]
+    pub fn rebuild_count(&self) -> u64 {
+        self.rebuilds.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn with_state<T>(
+        &self,
+        db: &Connection,
+        f: impl FnOnce(&SenderDictState) -> T,
+    ) -> Result<T, ContractError> {
+        let rev = super::repository::publication(db)
+            .map_err(persistence)?
+            .catalog_revision;
+        {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = guard.as_ref().filter(|s| s.catalog_revision == rev) {
+                return Ok(f(state));
+            }
+        }
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_ref().filter(|s| s.catalog_revision == rev) {
+            return Ok(f(state));
+        }
+        let state = SenderDictState::read(db, rev)?;
+        #[cfg(test)]
+        self.rebuilds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(f(guard.insert(state)))
+    }
+
+    pub(super) fn has_canonical_key(
+        &self,
+        db: &Connection,
+        canonical: &str,
+    ) -> Result<bool, ContractError> {
+        self.with_state(db, |state| state.by_key.contains_key(canonical))
+    }
+
+    pub fn variants_for(
+        &self,
+        db: &Connection,
+        raws: &[&str],
+        _content_type: Option<ContentType>,
+    ) -> Result<Vec<String>, ContractError> {
+        let keys: Vec<_> = raws.iter().map(|raw| key(raw)).collect();
+        let mut out = self.variants_for_canonical(db, &keys)?;
+        out.extend(raws.iter().map(|raw| raw.to_string()));
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// Branch keys have already been decoded. They need not be spellings of themselves.
+    pub(super) fn variants_for_canonical(
+        &self,
+        db: &Connection,
+        keys: &[String],
+    ) -> Result<Vec<String>, ContractError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_state(db, |state| {
+            let mut out = Vec::new();
+            for canonical in keys {
+                if let Some(variants) = state.by_key.get(canonical) {
+                    out.extend_from_slice(variants);
+                }
+                // The skip-scan starts strictly after the empty spelling.
+                if canonical.is_empty() {
+                    out.push(String::new());
+                }
+            }
+            out.sort_unstable();
+            out.dedup();
+            out
+        })
+    }
+
+    pub(super) fn matching(
+        &self,
+        db: &Connection,
+        pattern: &str,
+        limit: usize,
+    ) -> Result<Option<Vec<String>>, ContractError> {
+        let pattern = crate::query::pattern::Pattern::parse(pattern)?;
+        self.with_state(db, |state| {
+            let found: Vec<_> = state
+                .all_spellings
+                .iter()
+                .filter(|s| pattern.matches(s))
+                .take(limit + 1)
+                .cloned()
+                .collect();
+            (found.len() <= limit).then_some(found)
+        })
+    }
+
+    fn candidates(
+        &self,
+        db: &Connection,
+        text: &str,
+        kind: Option<ContentType>,
+    ) -> Result<Vec<String>, ContractError> {
+        let mask = match kind {
+            None => 15,
+            Some(ContentType::Photos) => 1,
+            Some(ContentType::Videos) => 2,
+            Some(ContentType::Archives) => 4,
+            Some(ContentType::Nzb) => 8,
+            Some(ContentType::Unidentified) => 0,
+        };
+        self.with_state(db, |state| {
+            let (mut prefix, mut other) = (Vec::new(), Vec::new());
+            for name in &state.all_spellings {
+                // SQLite lower() folds ASCII only. Traverse in binary order within each class.
+                let Some(pos) = name.to_ascii_lowercase().find(text) else {
+                    continue;
+                };
+                if state
+                    .file_only
+                    .get(name)
+                    .is_some_and(|bits| bits & mask == 0)
+                {
+                    continue;
+                }
+                if pos == 0 {
+                    prefix.push(name);
+                    if prefix.len() == CANDIDATES {
+                        break;
+                    }
+                } else if other.len() < CANDIDATES {
+                    other.push(name);
+                }
+            }
+            prefix
+                .into_iter()
+                .chain(other)
+                .take(CANDIDATES)
+                .cloned()
+                .collect()
+        })
+    }
+}
+
+/// Exact candidate spellings for indexed file lookups, covering `files` via
+/// `idx_files_browse_sender` skip-scan as well as `senders` and NZB-only posters.
+pub(super) fn variants_for(
+    db: &Connection,
+    raws: &[&str],
+    content_type: Option<ContentType>,
+) -> Result<Vec<String>, ContractError> {
+    if raws.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut keys: Vec<String> = raws.iter().map(|r| key(r)).collect();
+    keys.sort();
+    keys.dedup();
+    let mut out = variants_for_canonical(db, &keys, content_type)?;
+    out.extend(raws.iter().map(|raw| raw.to_string()));
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+pub(super) fn variants_for_canonical(
+    db: &Connection,
+    keys: &[String],
+    content_type: Option<ContentType>,
+) -> Result<Vec<String>, ContractError> {
+    let keys_json = serde_json::to_string(keys).map_err(persistence)?;
+    let sql = match indexed_sender_cte(content_type) {
+        Some(seed) => format!(
+            "WITH RECURSIVE names(kind, name) AS (
+                {seed}
+                UNION ALL
+                SELECT kind, (
+                    SELECT normalized_sender FROM files INDEXED BY idx_files_browse_sender
+                    WHERE content_type <> 'unidentified' AND content_type = names.kind
+                      AND normalized_sender > names.name
+                    ORDER BY normalized_sender LIMIT 1
+                )
+                FROM names WHERE name IS NOT NULL
+            )
+            SELECT DISTINCT name FROM names
+              WHERE name IS NOT NULL
+                AND sender_key(name) IN (SELECT value FROM json_each(?1))
+            UNION SELECT normalized_sender FROM senders
+              WHERE sender_key(normalized_sender) IN (SELECT value FROM json_each(?1))
+            UNION SELECT f.normalized_sender FROM nzb_file_groups n CROSS JOIN files f USING(file_id)
+              WHERE f.normalized_sender IS NOT NULL
+                AND sender_key(f.normalized_sender) IN (SELECT value FROM json_each(?1))"
+        ),
+        None => "SELECT normalized_sender FROM senders
+              WHERE sender_key(normalized_sender) IN (SELECT value FROM json_each(?1))
+            UNION SELECT f.normalized_sender FROM nzb_file_groups n CROSS JOIN files f USING(file_id)
+              WHERE f.normalized_sender IS NOT NULL
+                AND sender_key(f.normalized_sender) IN (SELECT value FROM json_each(?1))"
+            .to_owned(),
+    };
+    db.prepare_cached(&sql)
+        .and_then(|mut q| q.query_map([&keys_json], |r| r.get(0))?.collect())
+        .map_err(persistence)
 }
 
 /// The most senders that one answer names.
@@ -530,27 +931,23 @@ impl SqliteCatalog {
         content_type: Option<ContentType>,
         limit: usize,
     ) -> Result<Vec<String>, ContractError> {
+        let text = text.trim().to_lowercase();
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
         let db = self.checkout_reader()?;
-        find(&db, text, content_type, limit.min(MAX_SENDERS)).map_err(persistence)
+        let tx = db.unchecked_transaction().map_err(persistence)?;
+        let names = self.sender_dict.candidates(&tx, &text, content_type)?;
+        find(&tx, names, content_type, limit.min(MAX_SENDERS)).map_err(persistence)
     }
 }
 
 fn find(
     db: &Connection,
-    text: &str,
+    names: Vec<String>,
     content_type: Option<ContentType>,
     limit: usize,
 ) -> rusqlite::Result<Vec<String>> {
-    let text = text.trim().to_lowercase();
-    if text.is_empty() {
-        return Ok(Vec::new());
-    }
-    // One small row for each sender, read from the index of the names.
-    let mut named = db.prepare_cached(
-        "SELECT normalized_sender FROM senders WHERE instr(lower(normalized_sender),?1)>0
-         ORDER BY instr(normalized_sender,?1)>1,normalized_sender LIMIT ?2",
-    )?;
-    let names = named.query_map((&text, CANDIDATES as i64), |r| r.get::<_, String>(0))?;
     // The index leaves out unidentified files, so nothing says quickly who posted those.
     let indexed = content_type.filter(|ty| *ty != ContentType::Unidentified);
     let mut posted = db.prepare_cached(
@@ -561,7 +958,6 @@ fn find(
     let mut display = Names::default();
     let mut unique = std::collections::HashSet::new();
     for name in names {
-        let name = name?;
         let wanted = match indexed {
             Some(ty) => posted.query_row((super::content_type_name(ty), &name), |r| r.get(0))?,
             None => true,
@@ -792,6 +1188,26 @@ mod tests {
             "o'neil & o'brien"
         );
         assert_eq!(clean_raw("&amp;lt;hello&amp;gt;"), "&lt;hello&gt;");
+        assert_eq!(clean_raw("&amp;#38;"), "&#38;");
+        assert_eq!(clean_raw("&#38;#x26;"), "&#x26;");
+        assert_eq!(clean_raw("&amp;lt;"), "&lt;");
+        assert_eq!(clean_raw("&#x3C;"), "<");
+        assert_eq!(
+            identity("&#x22;Tom&nbsp;&#x26;&nbsp;Jerry&#x22; &#x3c;hello@email.com&#x3e;"),
+            (
+                "hello@email.com".into(),
+                Some("tom & jerry <hello@email.com>".into())
+            )
+        );
+        assert_eq!(
+            identity("O&#x27;Brien &#38; Co &#x3c;hello@email.com&#x3e;"),
+            (
+                "hello@email.com".into(),
+                Some("o'brien & co <hello@email.com>".into())
+            )
+        );
+        assert_eq!(clean_raw("&amp;#x3c;hello&amp;#x3e;"), "&#x3c;hello&#x3e;");
+        assert_round_trip("&#x22;Tom&nbsp;&#x26;&nbsp;Jerry&#x22; &#x3c;hello@email.com&#x3e;");
         assert_round_trip(raw);
     }
 
@@ -848,5 +1264,32 @@ mod tests {
         );
         assert_round_trip("Alice <bad:alice@example.com>");
         assert_ne!(key("Alice <bad:alice@example.com>"), "alice@example.com");
+    }
+
+    #[test]
+    fn predicate_spelling_round_trips_non_idempotent_sender_keys() {
+        for raw in [
+            "a&amp;#38;",
+            "a&#38;",
+            "(a&amp;[b]) (a&amp;[b])",
+            "(a[b]) (a[b])",
+            "=?utf-8?q?=3D=3Futf-8=3Fq=3Fbob=3F=3D?=",
+            "(=?utf-8?q?=3D=3Futf-8=3Fq=3F[b]=3F=3D?=) (=?utf-8?q?=3D=3Futf-8=3Fq=3F[b]=3F=3D?=)",
+        ] {
+            let canonical = key(raw);
+            let spelling = predicate_spelling(&canonical)
+                .unwrap_or_else(|| panic!("no spelling for raw={raw:?} canonical={canonical:?}"));
+            assert_eq!(
+                key(&spelling),
+                canonical,
+                "raw={raw:?} spelling={spelling:?}"
+            );
+            let from_raw = predicate_spelling_with(&canonical, Some(raw)).unwrap();
+            assert_eq!(
+                key(&from_raw),
+                canonical,
+                "raw={raw:?} from_raw={from_raw:?}"
+            );
+        }
     }
 }

@@ -477,6 +477,92 @@ fn a_job_does_not_wait_for_the_numbers_on_its_page() {
 }
 
 #[test]
+fn pinned_small_polls_keep_the_job_until_explicit_reopen() {
+    let (fx, _, _) = catalog(8);
+    let cat = &fx.catalog;
+    cat.show_quick_list_jobs();
+    let meta = publication(&cat.checkout_reader().unwrap()).unwrap();
+    let read = |opens, wait, end: Option<mpsc::Receiver<()>>| {
+        let asker = Asker::default().asking_for(Listing {
+            pinned: true,
+            ..listing(2, opens)
+        });
+        let found = Asker::during(Some(asker.clone()), || {
+            cat.aggregates
+                .get([2; 32], Rank::Small, meta.clone(), wait, move |db| {
+                    if let Some(end) = &end {
+                        work_until(db, end)?;
+                    }
+                    Ok(Number(2))
+                })
+        });
+        (found.unwrap().map(|page| page.value.0), asker.job())
+    };
+    let (_end, until) = mpsc::channel();
+    let (page, job) = read(true, Duration::ZERO, Some(until));
+    assert!(page.is_none());
+    settle(cat, &[(2, Running)]);
+    let job = job.unwrap();
+    assert_eq!(read(false, Duration::ZERO, None), (None, Some(job)));
+    assert!(cat.cancel_list_job(job));
+    let runs = cat.aggregates.runs();
+    assert_eq!(read(false, LONG, None), (None, Some(job)));
+    assert_eq!(cat.aggregates.runs(), runs);
+    let (page, reopened) = read(true, LONG, None);
+    assert_eq!(page, Some(2));
+    assert_ne!(reopened.unwrap(), job);
+    assert_eq!(cat.aggregates.runs(), runs + 1);
+}
+
+#[test]
+fn pinned_small_cancelled_just_before_success_stays_cancelled_until_reopened() {
+    use std::sync::{Arc, Barrier};
+
+    let (fx, _, _) = catalog(8);
+    let cat = &fx.catalog;
+    let meta = publication(&cat.checkout_reader().unwrap()).unwrap();
+    let read = |opens, gate: Option<Arc<Barrier>>| {
+        let asker = Asker::default().asking_for(Listing {
+            pinned: true,
+            ..listing(2, opens)
+        });
+        let found = Asker::during(Some(asker.clone()), || {
+            cat.aggregates
+                .get([2; 32], Rank::Small, meta.clone(), LONG, move |_| {
+                    if let Some(gate) = &gate {
+                        gate.wait();
+                        gate.wait();
+                    }
+                    Ok(Number(2))
+                })
+        });
+        (found.unwrap().map(|page| page.value.0), asker.job())
+    };
+    let job = std::thread::scope(|scope| {
+        let gate = Arc::new(Barrier::new(2));
+        let worker = gate.clone();
+        let first = scope.spawn(|| read(true, Some(worker)));
+        gate.wait();
+        let job = id(cat, 2);
+        let cancelled = cat.cancel_list_job(job);
+        gate.wait();
+        assert!(cancelled);
+        assert_eq!(first.join().unwrap(), (None, Some(job)));
+        job
+    });
+    let runs = cat.aggregates.runs();
+    for _ in 0..2 {
+        assert_eq!(read(false, None), (None, Some(job)));
+        assert_eq!(cat.aggregates.runs(), runs);
+        assert_eq!(states(cat), [(2, Cancelled)]);
+    }
+    let (page, reopened) = read(true, None);
+    assert_eq!(page, Some(2));
+    assert_ne!(reopened.unwrap(), job);
+    assert_eq!(cat.aggregates.runs(), runs + 1);
+}
+
+#[test]
 fn a_single_nzb_leaf_can_be_cancelled_and_reopened() {
     use crate::catalog::{AggregateWait, browse_tests::sql, threaded::ThreadNodesRequest};
     let (fx, _, _) = catalog(1200);

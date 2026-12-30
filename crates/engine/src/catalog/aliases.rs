@@ -260,6 +260,29 @@ impl SqliteCatalog {
         read_alias_generation(&reader)
     }
 
+    fn resolve_alias_key(
+        &self,
+        tx: &Connection,
+        group_key: &str,
+        raw: &str,
+    ) -> Result<String, ContractError> {
+        let trimmed = raw.trim();
+        if group_key != "sender" || trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+        let existing: bool = tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM group_aliases
+                  WHERE group_key = 'sender' AND (canonical_key = ?1 OR member_key = ?1))",
+            )
+            .and_then(|mut q| q.query_row([trimmed], |r| r.get(0)))
+            .map_err(persistence)?;
+        if existing || self.sender_dict.has_canonical_key(tx, trimmed)? {
+            return Ok(trimmed.to_owned());
+        }
+        Ok(super::senders::key(trimmed))
+    }
+
     /// Combines two or more grouping keys at `group_key` into one canonical group.
     /// Chains are flattened so all existing members of any referenced group move under
     /// the resolved canonical key, and cycles are rejected.
@@ -282,9 +305,16 @@ impl SqliteCatalog {
             ));
         }
         let label = label.map(str::to_owned);
+
+        let mut handle = self.lock()?;
+        let tx = handle
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(persistence)?;
+
         let mut normalized_members: BTreeSet<String> = BTreeSet::new();
         for member in members {
-            let norm = normalize_alias_key(group_key, member);
+            let norm = self.resolve_alias_key(&tx, group_key, member)?;
             if norm.is_empty() {
                 return Err(ContractError::InvalidQuery(
                     "group members cannot be blank".into(),
@@ -300,7 +330,7 @@ impl SqliteCatalog {
 
         let chosen_canon = match canonical_key {
             Some(raw) => {
-                let key = normalize_alias_key(group_key, raw);
+                let key = self.resolve_alias_key(&tx, group_key, raw)?;
                 if key.is_empty() || !normalized_members.contains(&key) {
                     return Err(ContractError::InvalidQuery(
                         "canonical key must be a nonblank member of the group".into(),
@@ -313,12 +343,6 @@ impl SqliteCatalog {
                 .expect("at least two members")
                 .clone(),
         };
-
-        let mut handle = self.lock()?;
-        let tx = handle
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(persistence)?;
 
         // Check existing roots to prevent cycles and flatten existing groups cleanly.
         let root_canon = resolve_root(&tx, group_key, &chosen_canon)?;
@@ -412,7 +436,7 @@ impl SqliteCatalog {
             .map_err(persistence)?;
         let removed = match (member_key, canonical_key) {
             (Some(member), _) => {
-                let norm = normalize_alias_key(group_key, member);
+                let norm = self.resolve_alias_key(&tx, group_key, member)?;
                 let mut count = tx
                     .execute(
                         "DELETE FROM group_aliases WHERE group_key = ?1 AND member_key = ?2",
@@ -460,7 +484,7 @@ impl SqliteCatalog {
                 count
             }
             (None, Some(canon)) => {
-                let norm = normalize_alias_key(group_key, canon);
+                let norm = self.resolve_alias_key(&tx, group_key, canon)?;
                 tx.execute(
                     "DELETE FROM group_aliases WHERE group_key = ?1 AND canonical_key = ?2",
                     params![group_key, norm],

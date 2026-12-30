@@ -361,12 +361,16 @@ impl ExactTally {
     /// in ascending key order with its exact merged [`ExactEntry`]. Deletes run files on drop.
     pub fn finish_each(
         mut self,
+        check: &mut dyn FnMut() -> Result<(), ContractError>,
         mut visit: impl FnMut(TallyKey, ExactEntry) -> Result<(), ContractError>,
     ) -> Result<(), ContractError> {
         if self.runs.is_empty() {
             let mut sorted: Vec<(TallyKey, ExactEntry)> = self.map.into_iter().collect();
             sorted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            for (k, e) in sorted {
+            for (i, (k, e)) in sorted.into_iter().enumerate() {
+                if i.is_multiple_of(4096) {
+                    check()?;
+                }
                 visit(k, e)?;
             }
             return Ok(());
@@ -389,7 +393,13 @@ impl ExactTally {
             }
         }
         let mut current: Option<(TallyKey, ExactEntry)> = None;
+        // Count input records, including duplicates that never reach the visitor.
+        let mut processed = 0usize;
         while let Some(item) = heap.pop() {
+            if processed.is_multiple_of(4096) {
+                check()?;
+            }
+            processed += 1;
             if let Some((key, entry)) =
                 read_record(&mut readers[item.source]).map_err(persistence)?
             {
@@ -422,6 +432,38 @@ impl ExactTally {
 mod tests {
     use super::super::test_support::unique_temp_dir;
     use super::*;
+
+    #[test]
+    fn spilled_merge_checks_again_before_finishing_large_runs() {
+        let dir = unique_temp_dir("exact_tally_cancel");
+        let scratch = Arc::new(ScratchSpace::new(&dir));
+        let mut tally = ExactTally::new(128 << 10, Some(scratch.clone()));
+        for id in 0..8200 {
+            tally
+                .add(TallyKey::Set(id), None, None, None, None)
+                .unwrap();
+        }
+        assert!(tally.spilled());
+        let mut checks = 0;
+        let mut visited = 0;
+        let result = tally.finish_each(
+            &mut || {
+                checks += 1;
+                if checks == 2 {
+                    return Err(persistence("cancelled"));
+                }
+                Ok(())
+            },
+            |_, _| {
+                visited += 1;
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!((1..=4096).contains(&visited));
+        assert_eq!(scratch.reserved_bytes(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn repeat_straddling_across_multiple_spill_runs_stays_exact() {
@@ -464,7 +506,7 @@ mod tests {
         let mut seen_total = 0usize;
         let mut target_entry = None;
         tally
-            .finish_each(|key, entry| {
+            .finish_each(&mut || Ok(()), |key, entry| {
                 seen_total += 1;
                 if key == TallyKey::Text("target".into()) {
                     target_entry = Some(entry);

@@ -32,6 +32,8 @@ pub(super) struct BatchCache {
     locations: HashMap<(i64, i64), (i64, Option<String>)>,
     messages: HashMap<String, i64>,
     senders: HashMap<String, i64>,
+    new_senders: Vec<String>,
+    file_only_sender: bool,
     files: HashSet<i64>,
 }
 
@@ -174,6 +176,9 @@ impl SqliteCatalog {
             .map_err(persistence)?;
         }
         tx.commit().map_err(persistence)?;
+        if counts.inserted > 0 && !cache.file_only_sender {
+            self.sender_dict.note_added(revision, cache.new_senders);
+        }
         Ok(counts)
     }
 }
@@ -187,7 +192,12 @@ impl BatchCache {
         let inserted = tx.prepare_cached("INSERT INTO senders(normalized_sender) VALUES(?) ON CONFLICT DO NOTHING RETURNING sender_id")
             .and_then(|mut q| q.query_row([&normalized], |r| r.get(0)).optional()).map_err(persistence)?;
         let id = match inserted {
-            Some(id) => id,
+            Some(id) => {
+                if !normalized.is_empty() {
+                    self.new_senders.push(normalized.clone());
+                }
+                id
+            }
             None => tx
                 .prepare_cached("SELECT sender_id FROM senders WHERE normalized_sender=?")
                 .and_then(|mut q| q.query_row([&normalized], |r| r.get(0)))
@@ -272,6 +282,12 @@ impl BatchCache {
         extension_of(r.filename.as_deref(),r.content_type),
         norm_subject,r.sender.as_deref().map(str::to_lowercase),r.post_date_utc,r.known_bytes,revision])).map_err(persistence)?;
             if inserted != 0 {
+                // A reused article may supply a file spelling absent from senders.
+                if let Some(sender) = &r.sender
+                    && !self.senders.contains_key(&sender.to_lowercase())
+                {
+                    self.file_only_sender = true;
+                }
                 tx.prepare_cached("INSERT INTO files_fts(rowid,display_filename,normalized_subject,normalized_sender)
                            SELECT file_id,display_filename,normalized_subject,normalized_sender FROM files WHERE file_id=?")
             .and_then(|mut q| q.execute([file])).map_err(persistence)?;

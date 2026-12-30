@@ -148,6 +148,8 @@ pub(super) struct Batch<'a> {
     located: HashMap<i64, (i64, Option<String>)>,
     messages: HashMap<String, i64>,
     senders: HashMap<String, i64>,
+    new_senders: Vec<String>,
+    file_only_sender: bool,
     families: HashMap<FamilyKey, Family>,
     group_counts: HashMap<(i64, i64), i64>,
     /// Files that reached another newsgroup.
@@ -196,6 +198,8 @@ impl<'a> Batch<'a> {
             located: HashMap::new(),
             messages: HashMap::new(),
             senders: HashMap::new(),
+            new_senders: Vec::new(),
+            file_only_sender: false,
             families: HashMap::new(),
             group_counts: HashMap::new(),
             left: HashSet::new(),
@@ -319,7 +323,13 @@ impl<'a> Batch<'a> {
             .optional()?
         {
             Some(id) => id,
-            None => self.insert_sender.insert([normalized])?,
+            None => {
+                let id = self.insert_sender.insert([normalized])?;
+                if !normalized.is_empty() {
+                    self.new_senders.push(normalized.to_owned());
+                }
+                id
+            }
         };
         self.senders.insert(normalized.to_owned(), id);
         Ok(id)
@@ -519,6 +529,13 @@ impl<'a> Batch<'a> {
             None => {
                 let file = allocate_file_id(next_file)?.get();
                 self.found.add_file(c.content_type);
+                if stored_article
+                    && sender
+                        .as_ref()
+                        .is_some_and(|s| !self.senders.contains_key(s))
+                {
+                    self.file_only_sender = true;
+                }
                 let extension = extension_of(c.filename.as_deref(), c.content_type);
                 self.insert_file
                     .execute(params![
@@ -733,6 +750,7 @@ impl SqliteCatalog {
         };
         let segments = last_segment()?;
         let mut grown = HashSet::new();
+        let mut new_senders = None;
         if !candidates.is_empty() {
             let _off = WithoutTriggers::new(&tx).map_err(persistence)?;
             let mut next_file = file_id_floor(&tx)?;
@@ -749,6 +767,9 @@ impl SqliteCatalog {
                 }
             }
             grown.clone_from(&batch.grown);
+            if !batch.file_only_sender && batch.left.is_empty() {
+                new_senders = Some(std::mem::take(&mut batch.new_senders));
+            }
             (found, identified) = batch.finish(&tx).map_err(persistence)?;
         }
         if !identified.is_empty() {
@@ -767,6 +788,13 @@ impl SqliteCatalog {
         }
         let segments_now = last_segment()?;
         tx.commit().map_err(persistence)?;
+        // Reclassification and NZB-only removals require a fresh union at the next read.
+        if counts.inserted > 0
+            && found.identified == 0
+            && let Some(names) = new_senders
+        {
+            self.sender_dict.note_added(revision, names);
+        }
         self.crawl_pace.took(candidates.len(), began.elapsed());
         self.posted_sizes.grew(segments, segments_now, grown);
         Ok((counts, found))

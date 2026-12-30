@@ -63,12 +63,16 @@ const OPEN_TO_CLOSE: Record<string, string> = {
 const CLOSE_CHARS = new Set(Object.values(OPEN_TO_CLOSE));
 const INVISIBLE_SENDER_CHARS = /[\u00AD\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
 const SENDER_ENTITIES: Record<string, string> = {
-  "&lt;": "<", "&#60;": "<", "&gt;": ">", "&#62;": ">",
-  "&quot;": "\"", "&#34;": "\"", "&apos;": "'", "&#39;": "'", "&amp;": "&",
+  "&nbsp;": " ",
+  "&lt;": "<", "&#60;": "<", "&#x3c;": "<",
+  "&gt;": ">", "&#62;": ">", "&#x3e;": ">",
+  "&quot;": "\"", "&#34;": "\"", "&#x22;": "\"",
+  "&apos;": "'", "&#39;": "'", "&#x27;": "'",
+  "&amp;": "&", "&#38;": "&", "&#x26;": "&",
 };
 
 function cleanSenderText(raw: string): string {
-  return raw.replace(/&(?:[a-z]+|#\d+);/gi, entity => SENDER_ENTITIES[entity.toLowerCase()] ?? entity)
+  return raw.replace(/&(?:[a-z]+|#\d+|#x[\da-f]+);/gi, entity => SENDER_ENTITIES[entity.toLowerCase()] ?? entity)
     .replace(INVISIBLE_SENDER_CHARS, "").replace(/\s+/g, " ").trim();
 }
 

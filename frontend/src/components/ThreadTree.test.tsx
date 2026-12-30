@@ -5,6 +5,7 @@ import { ApiClient, ApiError } from "../api";
 import { buildDefaultQueryAst, DEFAULT_THREAD_LEVELS, type FileRowDto, type ThreadBranchNodeDto, type ThreadNodesRequest, type ThreadNodesResponse } from "../contracts";
 import { BrowseView, useBrowsePage, type BrowseQuery, type BrowseViewProps } from "./BrowseView";
 import { UNLIMITED } from "./pageSize";
+import { CategoryQuestionProvider } from "./CategoryDialogs";
 import { ContextMenuHost } from "./contextMenu";
 import { ThreadedBrowseView } from "./ThreadedBrowseView";
 import { threadDownload, appendNodes, treeRows, updateNodes } from "./threadRows";
@@ -309,8 +310,33 @@ it.each(["details", "grid", "gallery"] as const)("keeps all archive warnings and
   expect(host.contains(parts[1])).toBe(false);
 });
 
+it("targets sender identities from the branch even when a combined label collides or aliases are delayed", async () => {
+  const alice = "alice@example.com", bob = "bob@example.com", carol = "carol@example.com";
+  const eq = (value: string) => ({ node: "leaf", value: { op: "eq", field: "sender", value } } as const);
+  const combined = { ...branch(alice), label: carol, predicate: { node: "or" as const, value: [eq(alice), eq(bob)] } };
+  answer = () => nodes([alice, carol], { branches: [combined, { ...branch(carol), predicate: eq(carol) }] });
+  const aliases = { alias_generation: 1, groups: [
+    { group_key: "sender" as const, canonical_key: alice, display_label: carol, members: [alice, bob], created_at_utc: 1 },
+  ] };
+  let resolve!: (response: typeof aliases) => void;
+  vi.spyOn(client, "listGroupAliases").mockReturnValue(new Promise<typeof aliases>(done => { resolve = done; }));
+  const ask = vi.fn();
+  await act(async () => root.render(<CategoryQuestionProvider value={ask}>{tree(query())}</CategoryQuestionProvider>));
+  const rows = host.querySelectorAll<HTMLElement>('[role="treeitem"]');
+  const check = (row: HTMLElement, senders: string[]) => {
+    act(() => row.querySelector<HTMLButtonElement>('[aria-label^="Delete "]')!.click());
+    expect(ask).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "delete", senders }));
+  };
+  check(rows[0], [alice, bob]);
+  await act(async () => resolve(aliases));
+  expect(rows[0].getAttribute("aria-description")).toBe("Combined");
+  expect(rows[1].getAttribute("aria-description")).toBeNull();
+  check(rows[0], [alice, bob]);
+  check(rows[1], [carol]);
+});
+
 it("describes combined and picked branches, announces the count and restores focus on cancel", async () => {
-  answer = () => nodes(["North", "West"]);
+  answer = () => nodes(["north", "West"], { branches: [{ ...branch("north"), label: "North" }, branch("West")] });
   vi.spyOn(client, "listGroupAliases").mockResolvedValue({ alias_generation: 1, groups: [
     { group_key: "sender", canonical_key: "north", display_label: "North", members: ["north", "south"], created_at_utc: 1 },
   ] });

@@ -58,7 +58,11 @@ export const groupExpr = ({ key, value }: WithinGroup): MemberExpr | null => key
 /** What the files under a heading have in common. `file` is one of them, where the list shows one. */
 export function headingFacts(heading: GroupHeadingDto, file?: Described | null): (Fact | null)[] {
   if (heading.single || heading.value === null) return [];
-  if (heading.key === "sender") return [senderFact(heading.value)];
+  if (heading.key === "sender") {
+    const display = headingLabel(heading);
+    const expr: MemberExpr = heading.predicate ?? { node: "leaf", value: { op: "eq", field: "sender", value: heading.value } };
+    return [{ kind: "sender", label: `Sender “${short(display)}”`, phrase: `from “${display}”`, copy: heading.value, expr }];
+  }
   if (heading.key === "subject_pattern") return [file && !file.normalized_subject?.includes(heading.value) ? null : patternFact(heading.value)];
   const label = `${GROUP_LABELS[heading.key]} “${short(headingLabel(heading))}”`;
   return [heading.predicate && { kind: heading.key === "extension" ? "extension" : "group", label, phrase: `with ${label.charAt(0).toLowerCase() + label.slice(1)}`, expr: heading.predicate }];
@@ -213,13 +217,12 @@ function copyEntries(facts: readonly Fact[], names: MenuEntries = []): { label: 
     [{ label: titleCase(fact.kind), run: () => copyText(fact.copy!) }])] };
 }
 /** The name as the lists show it, and the whole sender where that says more. */
-function senderCopies(sender: string): MenuAction[] {
-  const name = senderName(sender);
+function senderCopies(sender: string, name = senderName(sender)): MenuAction[] {
   return [{ label: "Sender’s name", run: () => copyText(name) }, ...(name === sender.trim() ? [] : [{ label: "Sender with address", run: () => copyText(sender) }])];
 }
 /** Copies what a heading or a branch is called, without its number of files. */
 export function groupCopies(key: ThreadGroupKey, value: string | null, label: string): MenuEntries {
-  if (key === "sender" && value) return senderCopies(value).map(entry => ({ ...entry, label: "Copy " + entry.label.charAt(0).toLowerCase() + entry.label.slice(1), icon: FileIcon }));
+  if (key === "sender" && value) return senderCopies(value, label === value ? senderName(value) : label).map(entry => ({ ...entry, label: "Copy " + entry.label.charAt(0).toLowerCase() + entry.label.slice(1), icon: FileIcon }));
   return [{ label: key === "subject_pattern" ? "Copy subject" : "Copy name", icon: FileIcon, run: () => copyText(value && key === "subject_pattern" ? value : label) }];
 }
 

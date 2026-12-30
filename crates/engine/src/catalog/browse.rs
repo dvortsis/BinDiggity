@@ -13,6 +13,7 @@ use super::{
     posted_size::Sizer,
     read::file_row,
     repository::{persistence, publication},
+    senders::SenderDictionary,
 };
 use crate::query::{Drive, PopulationMode, QueryInputs, group_scalar};
 use bindiggity_contracts::*;
@@ -231,6 +232,8 @@ impl Cursor {
 
 /// One page of file IDs in display order.
 pub(super) struct IdPage {
+    /// Exact population size when a first page visited every match.
+    pub total: Option<u64>,
     pub ids: Vec<i64>,
     /// Where the next page starts, or `None` at the end.
     pub next: Option<Position>,
@@ -749,10 +752,35 @@ impl PopulationSpec {
     /// are few. An index finds those of a sender or a set, where a scan would read the whole
     /// newsgroup.
     pub fn few(&self, db: &Connection) -> Result<Option<Vec<i64>>, ContractError> {
-        self.up_to(db, SMALL)
+        self.few_with_dict(db, None)
     }
 
-    fn up_to(&self, db: &Connection, most: u64) -> Result<Option<Vec<i64>>, ContractError> {
+    pub fn few_with_dict(
+        &self,
+        db: &Connection,
+        dict: Option<&SenderDictionary>,
+    ) -> Result<Option<Vec<i64>>, ContractError> {
+        self.up_to_with_dict(db, SMALL, dict)
+    }
+
+    fn variants(
+        &self,
+        db: &Connection,
+        raws: &[&str],
+        dict: Option<&SenderDictionary>,
+    ) -> Result<Vec<String>, ContractError> {
+        match dict {
+            Some(dict) => dict.variants_for(db, raws, self.content_type),
+            None => super::senders::variants_for(db, raws, self.content_type),
+        }
+    }
+
+    fn up_to_with_dict(
+        &self,
+        db: &Connection,
+        most: u64,
+        dict: Option<&SenderDictionary>,
+    ) -> Result<Option<Vec<i64>>, ContractError> {
         // Files in a set need not have a crawl or NZB sender dictionary entry.
         if matches!(self.scope, QueryScope::Set(_)) {
             return Ok(None);
@@ -763,13 +791,13 @@ impl PopulationSpec {
                 (Grouping::Attribute(AttributeKey::Sender), Some(sender), _) => {
                     // L11: expand full reverse alias class BEFORE candidate lookup so combined
                     // sender members are never excluded prior to canonical tallying.
-                    let base = super::senders::key(sender);
-                    let mut all_variants = Vec::new();
-                    for member in aliases.equivalence_class("sender", &base) {
-                        all_variants.extend(super::senders::variants(db, &member)?);
-                    }
-                    all_variants.sort();
-                    all_variants.dedup();
+                    let class = aliases.equivalence_class("sender", sender);
+                    let all_variants = match dict {
+                        Some(dict) => dict.variants_for_canonical(db, &class)?,
+                        None => {
+                            super::senders::variants_for_canonical(db, &class, self.content_type)?
+                        }
+                    };
                     self.few_of_senders(db, &all_variants, most)?
                 }
                 (Grouping::Attribute(AttributeKey::Extension), Some(ext), _) => {
@@ -815,7 +843,7 @@ impl PopulationSpec {
             None => &[],
         };
         for part in parts {
-            if let Some(senders) = self.senders_of(db, part)?
+            if let Some(senders) = self.senders_of(db, part, dict)?
                 && let Some(files) = self.few_of_senders(db, &senders, most)?
             {
                 return Ok(Some(files));
@@ -829,24 +857,27 @@ impl PopulationSpec {
         &self,
         db: &Connection,
         filter: &MemberExpr,
+        dict: Option<&SenderDictionary>,
     ) -> Result<Option<Vec<String>>, ContractError> {
         use FieldPredicate::{Eq, Matches};
         const SENDER: AttributeKey = AttributeKey::Sender;
         match filter {
             MemberExpr::Leaf(Eq { field, value }) if *field == SENDER => {
-                Ok(Some(super::senders::variants(db, value)?))
+                Ok(Some(self.variants(db, &[value.as_str()], dict)?))
             }
             MemberExpr::Leaf(Matches { field, value }) if *field == SENDER => {
-                self.senders_like(db, value)
+                self.senders_like(db, value, dict)
             }
             MemberExpr::Or(any) => {
                 let mut all = Vec::new();
                 for one in any {
-                    match self.senders_of(db, one)? {
+                    match self.senders_of(db, one, dict)? {
                         Some(some) => all.extend(some),
                         None => return Ok(None),
                     }
                 }
+                all.sort();
+                all.dedup();
                 Ok((all.len() <= MOST_SENDERS).then_some(all))
             }
             _ => Ok(None),
@@ -858,20 +889,49 @@ impl PopulationSpec {
         &self,
         db: &Connection,
         pattern: &str,
+        dict: Option<&SenderDictionary>,
     ) -> Result<Option<Vec<String>>, ContractError> {
         // Outside of newsgroups there can be files that nothing lists the sender of.
         if matches!(self.scope, QueryScope::Set(_)) {
             return Ok(None);
         }
+        if let Some(dict) = dict {
+            return dict.matching(db, pattern, MOST_SENDERS);
+        }
         let like = crate::query::like_operand(pattern)?;
-        let found: Vec<String> = db
-            .prepare_cached(
+        let sql = match super::senders::indexed_sender_cte(self.content_type) {
+            Some(seed) => format!(
+                "WITH RECURSIVE names(kind, name) AS (
+                    {seed}
+                    UNION ALL
+                    SELECT kind, (
+                        SELECT normalized_sender FROM files INDEXED BY idx_files_browse_sender
+                        WHERE content_type <> 'unidentified' AND content_type = names.kind
+                          AND normalized_sender > names.name
+                        ORDER BY normalized_sender LIMIT 1
+                    )
+                    FROM names WHERE name IS NOT NULL
+                )
+                SELECT DISTINCT name FROM names
+                  WHERE name IS NOT NULL AND name <> '' AND name LIKE ?1 ESCAPE '\\'
+                UNION
+                SELECT normalized_sender FROM senders WHERE normalized_sender LIKE ?1 ESCAPE '\\'
+                UNION
+                SELECT f.normalized_sender FROM nzb_file_groups n CROSS JOIN files f USING(file_id)
+                  WHERE f.normalized_sender LIKE ?1 ESCAPE '\\'
+                LIMIT ?2"
+            ),
+            None => {
                 "SELECT normalized_sender FROM senders WHERE normalized_sender LIKE ?1 ESCAPE '\\'
-                 UNION
-                 SELECT f.normalized_sender FROM nzb_file_groups n CROSS JOIN files f USING(file_id)
-                 WHERE f.normalized_sender LIKE ?1 ESCAPE '\\'
-                 LIMIT ?2",
-            )
+                UNION
+                SELECT f.normalized_sender FROM nzb_file_groups n CROSS JOIN files f USING(file_id)
+                  WHERE f.normalized_sender LIKE ?1 ESCAPE '\\'
+                LIMIT ?2"
+                    .to_owned()
+            }
+        };
+        let found: Vec<String> = db
+            .prepare_cached(&sql)
             .and_then(|mut q| {
                 q.query_map(rusqlite::params![like, MOST_SENDERS as i64 + 1], |r| {
                     r.get(0)
@@ -939,13 +999,6 @@ impl PopulationSpec {
         self.build_with_aliases(drive, Some(&aliases))
     }
 
-    /// Those of these files that belong to the population.
-    pub fn among(&self, files: &[i64]) -> Result<(Population, String), ContractError> {
-        let (mut pop, source) = self.build(Drive::Ids)?;
-        pop.args[0] = Value::Text(serde_json::to_string(files).map_err(persistence)?);
-        Ok((pop, source))
-    }
-
     /// Those of these files that belong to the population, respecting persistent group aliases.
     pub fn among_with_aliases(
         &self,
@@ -1002,7 +1055,7 @@ impl PopulationSpec {
             nulls_first: false,
         };
         let started = Instant::now();
-        let candidates = self.candidates(db, true)?;
+        let candidates = self.candidates(db, true, None)?;
         let most = files.len() + LOOK_FILES;
         while files.len() < most {
             let left = LOOK_BUDGET.saturating_sub(started.elapsed());
@@ -1049,8 +1102,15 @@ impl PopulationSpec {
     }
 
     /// The population and the name of its final relation.
-    pub fn build(&self, drive: Drive) -> Result<(Population, String), ContractError> {
-        self.build_with_aliases(drive, None)
+    pub fn build(
+        &self,
+        db: &Connection,
+        drive: Drive,
+    ) -> Result<(Population, String), ContractError> {
+        let aliases = (!self.path.is_empty())
+            .then(|| super::aliases::AliasMap::load(db))
+            .transpose()?;
+        self.build_with_aliases(drive, aliases.as_ref())
     }
 
     pub fn build_with_aliases(
@@ -1059,7 +1119,10 @@ impl PopulationSpec {
         aliases: Option<&super::aliases::AliasMap>,
     ) -> Result<(Population, String), ContractError> {
         let inputs = QueryInputs {
-            lead_group: self.lead_group(),
+            // A single group cannot supply the other members of a combined branch.
+            lead_group: self
+                .lead_group()
+                .filter(|_| !aliases.is_some_and(|a| a.has_aliases_for("group_name"))),
             search_phrase: self.search_phrase.as_deref(),
             max_crosspost_groups: self.max_crosspost_groups,
             inline_predicate_rules: Some(self.rules.clone()),
@@ -1152,7 +1215,13 @@ impl PopulationSpec {
         index: &'a FileIndex,
     ) -> Result<Option<IndexedList<'a>>, ContractError> {
         // Tests have small catalogs, and are to use the index all the same.
-        if !cfg!(test) && self.is_tiny(db)? {
+        if !cfg!(test)
+            && !index.narrow_in_snapshot(db, self)?
+            && (ScopeSize::of(db, self)?.is_none_or(|size| size.files <= SORT_AT_ONCE)
+                || self
+                    .few_with_dict(db, Some(&index.sender_dict))?
+                    .is_some_and(|files| files.len() <= QUICK_TO_READ))
+        {
             return Ok(None);
         }
         self.indexed(db, index, true)
@@ -1211,8 +1280,17 @@ impl PopulationSpec {
             }
         };
         if small > 0
+            && index.is_ready()
+            && !self.path.is_empty()
+            && IndexedList::sorts_by(sort)
+            && index.narrow_in_snapshot(db, self)?
+            && let Some(page) = indexed()?
+        {
+            return Ok(page);
+        }
+        if small > 0
             && size.files > small
-            && let Some(files) = self.few(db)?
+            && let Some(files) = self.few_with_dict(db, Some(&index.sender_dict))?
         {
             // Even these are some reads for each file, and the index is mostly in memory.
             if files.len() > QUICK_TO_READ
@@ -1233,7 +1311,7 @@ impl PopulationSpec {
             && let Some(walk) = Walk::new(sort, self.content_type)
         {
             // The index is quicker than looking up all files of a busy sender.
-            let candidates = self.candidates(db, !index.is_ready())?;
+            let candidates = self.candidates(db, !index.is_ready(), Some(&index.sender_dict))?;
             let candidates = candidates.as_ref();
             // A filter that few files pass makes the walk long, and then the index is faster.
             if small > 0 && index.is_ready() {
@@ -1253,15 +1331,7 @@ impl PopulationSpec {
         } else {
             size.drive(db, None)?
         };
-        let aliases = super::aliases::AliasMap::load(db)?;
-        self.sorted(
-            db,
-            self.build_with_aliases(drive, Some(&aliases))?,
-            sort,
-            after,
-            skip,
-            limit,
-        )
+        self.sorted(db, self.build(db, drive)?, sort, after, skip, limit)
     }
 
     /// What the search found and, if asked for, what the wanted senders posted, for
@@ -1271,12 +1341,17 @@ impl PopulationSpec {
         &self,
         db: &Connection,
         senders: bool,
+        dict: Option<&SenderDictionary>,
     ) -> Result<Option<Candidates>, ContractError> {
         let found = match &self.search_phrase {
             Some(phrase) => found_files(db, phrase)?,
             None => None,
         };
-        let sent = if senders { self.up_to(db, MANY)? } else { None };
+        let sent = if senders {
+            self.up_to_with_dict(db, MANY, dict)?
+        } else {
+            None
+        };
         let sent = sent.map(|mut files| {
             files.sort_unstable();
             files
@@ -1302,14 +1377,15 @@ impl PopulationSpec {
     ) -> Result<IdPage, ContractError> {
         let started = Instant::now();
         let mut after = after.cloned();
+        let aliases = super::aliases::AliasMap::load(db)?;
         let (pop, source) = if candidates.is_some_and(|c| c.searched) {
             let rest = Self {
                 search_phrase: None,
                 ..self.clone()
             };
-            rest.build(Drive::Ids)?
+            rest.build_with_aliases(Drive::Ids, Some(&aliases))?
         } else {
-            self.build(Drive::Ids)?
+            self.build_with_aliases(Drive::Ids, Some(&aliases))?
         };
         let sql = format!("{} SELECT f.file_id FROM {source} f", pop.sql);
         let mut filter = db.prepare(&sql).map_err(persistence)?;
@@ -1352,12 +1428,14 @@ impl PopulationSpec {
                     found.truncate(limit);
                     let next = found.last().cloned();
                     return Ok(IdPage {
+                        total: None,
                         ids: found.iter().map(|p| p.id).collect(),
                         next,
                     });
                 }
                 if !rest.is_empty() && started.elapsed() > budget {
                     return Ok(IdPage {
+                        total: None,
                         ids: found.iter().map(|p| p.id).collect(),
                         next: now.last().cloned(),
                     });
@@ -1367,6 +1445,7 @@ impl PopulationSpec {
             after = last.or(after);
             if exhausted || started.elapsed() > budget {
                 return Ok(IdPage {
+                    total: None,
                     ids: found.iter().map(|p| p.id).collect(),
                     next: if exhausted { None } else { after },
                 });
@@ -1422,6 +1501,7 @@ impl PopulationSpec {
         let more = found.len() > limit;
         found.truncate(limit);
         Ok(IdPage {
+            total: None,
             ids: found.iter().map(|p| p.id).collect(),
             next: if more { found.pop() } else { None },
         })
@@ -1497,6 +1577,7 @@ impl Sample {
     pub fn page(&self, db: &Connection, limit: usize) -> Result<IdPage, ContractError> {
         if self.files.len() <= limit {
             return Ok(IdPage {
+                total: None,
                 ids: self.files.clone(),
                 next: self.next.clone(),
             });
@@ -1517,7 +1598,11 @@ impl Sample {
             })
             .transpose()
             .map_err(persistence)?;
-        Ok(IdPage { ids, next })
+        Ok(IdPage {
+            total: None,
+            ids,
+            next,
+        })
     }
 
     /// Whether it is time to look at more files for somebody who has seen all of these.
@@ -1611,7 +1696,7 @@ impl SqliteCatalog {
         let reader = self.checkout_reader()?;
         let tx = reader.unchecked_transaction().map_err(persistence)?;
         let (spec, _, meta) = self.browse_spec(&tx, &req)?;
-        let (pop, source) = spec.build(Drive::Ids)?;
+        let (pop, source) = spec.build(&tx, Drive::Ids)?;
         let mut args = pop.args;
         let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
         args[0] = Value::Text(serde_json::to_string(&ids).map_err(persistence)?);

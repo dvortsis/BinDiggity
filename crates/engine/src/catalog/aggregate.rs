@@ -221,21 +221,25 @@ impl State {
             return true; // It was cancelled.
         };
         let others = || self.running.iter().filter(|(k, _)| *k != key);
-        let (mut all, mut beside, mut job_runs) = (0, None, false);
+        let (mut all, mut beside) = (0, None);
+        let (mut ordinary_job_runs, mut small_job_runs) = (false, false);
         for (_, other) in others().filter(|(_, r)| r.placed) {
             all += 1;
-            job_runs |= other.queues();
+            ordinary_job_runs |= other.queues() && other.rank > Rank::Small;
+            small_job_runs |= other.queues() && other.rank == Rank::Small;
             if other.rank > Rank::List {
                 beside = Some(other);
             }
         }
-        if mine.queues() && job_runs {
+        if mine.queues() && mine.rank > Rank::Small && ordinary_job_runs {
             return false;
         }
         // Reading for a list and for the numbers beside it at once is enough for a slow drive.
         let blocked = mine.rank > Rank::List && beside.is_some();
         let most = match mine.rank {
             Rank::Small => MAX_WITH_SMALL,
+            // One pinned small job can use the supplemental slot even if it started first.
+            _ if mine.queues() && small_job_runs => MAX_WITH_SMALL,
             _ if mine.queues() => MAX_WITH_JOB,
             _ => MAX_RUNNING,
         };
@@ -257,7 +261,7 @@ impl State {
         }
         !others().any(|(_, r)| {
             !r.placed
-                && !(r.queues() && job_runs)
+                && !(r.queues() && r.rank > Rank::Small && ordinary_job_runs)
                 && match (r.queues(), mine.queues()) {
                     (true, true) => self.turn(r) < self.turn(mine),
                     (false, true) => false,
@@ -736,13 +740,12 @@ impl Aggregates {
             }
         }
         let asker = Asker::current();
-        // A small list is ready before anyone could do something about it, and one that is only
-        // brought up to date can be seen all the time. So these are no jobs.
+        // Pinned small lists keep their job identity on polls. Refreshes have no job.
         let listing = (asker.as_ref().and_then(Asker::listing)).filter(|listing| {
             stale.is_none()
                 && (rank == Rank::List
                     || (rank == Rank::Beside && listing.counts)
-                    || (rank == Rank::Small && listing.pinned && listing.opens))
+                    || (rank == Rank::Small && listing.pinned))
         });
         let cancelled = |job: &Job| job.key == key && job.state == JobState::Cancelled;
         if let Some(listing) = listing
@@ -1027,7 +1030,7 @@ fn run<T: Held + Send + Sync + 'static>(
     state.clock += 1;
     let used = state.clock;
     match result {
-        Ok(Ok((value, meta, cost))) => {
+        Ok(Ok((value, meta, cost))) if !cancel.is_final() => {
             let bytes = value.held_bytes();
             state.entries.remove(&key);
             state.looks.retain(|(k, _)| *k != key);
@@ -1054,6 +1057,7 @@ fn run<T: Held + Send + Sync + 'static>(
                 },
             );
         }
+        Ok(Ok(_)) => {}
         _ if cancel.is_set() => {}
         Ok(Err(err)) => {
             let _ = cancel.failure.set(match err {
@@ -1093,40 +1097,71 @@ impl Drop for Aggregates {
 mod tests {
     use super::*;
 
+    fn enqueue(state: &mut State, n: usize, rank: Rank, pinned: bool) -> Key {
+        let key = [n as u8; 32];
+        state.running.insert(
+            key,
+            Running {
+                cancel: Arc::default(),
+                waiters: 0,
+                started: n as u64,
+                rank,
+                asked: Instant::now(),
+                connected: false,
+                placed: false,
+                job: None,
+                progress: Arc::default(),
+            },
+        );
+        let listing = Listing {
+            identity: n.to_string(),
+            about: serde_json::Value::Null,
+            request: serde_json::Value::Null,
+            tree: String::new(),
+            above: vec![],
+            lane: String::new(),
+            page: String::new(),
+            opens: true,
+            counts: false,
+            pinned,
+            whole: None,
+        };
+        state.add_job(key, listing).unwrap();
+        key
+    }
+
+    #[test]
+    fn overlapping_pinned_small_jobs_leave_a_turn_for_an_ordinary_list() {
+        let mut state = State::default();
+        let first = enqueue(&mut state, 0, Rank::Small, true);
+        state.place(&first, true, JobState::Running);
+        let list = enqueue(&mut state, 1, Rank::List, false);
+        assert!(state.may_begin(&list));
+
+        // Other small jobs already have places when the ordinary slot becomes free.
+        for n in 2..=MAX_WITH_SMALL {
+            let small = enqueue(&mut state, n, Rank::Small, true);
+            state.place(&small, true, JobState::Running);
+        }
+        let newer = enqueue(&mut state, 5, Rank::Small, true);
+        assert!(!state.may_begin(&list));
+        assert!(!state.may_begin(&newer));
+        state.running.remove(&first);
+        assert!(!state.may_begin(&newer));
+        assert!(state.may_begin(&list));
+        state.place(&list, true, JobState::Running);
+        state.running.remove(&[2; 32]);
+        assert!(state.may_begin(&newer));
+        let next = enqueue(&mut state, 6, Rank::List, false);
+        assert!(!state.may_begin(&next));
+    }
+
     #[test]
     fn queue_overflow_spares_pinned_waiters_even_when_all_are_pinned() {
         let mut state = State::default();
         // The oldest job is pinned. The next two are the only eviction candidates.
         for n in 0..MOST_JOBS + 3 {
-            let key = [n as u8; 32];
-            state.running.insert(
-                key,
-                Running {
-                    cancel: Arc::default(),
-                    waiters: 0,
-                    started: n as u64,
-                    rank: Rank::List,
-                    asked: Instant::now(),
-                    connected: false,
-                    placed: false,
-                    job: None,
-                    progress: Arc::default(),
-                },
-            );
-            let listing = Listing {
-                identity: n.to_string(),
-                about: serde_json::Value::Null,
-                request: serde_json::Value::Null,
-                tree: String::new(),
-                above: vec![],
-                lane: String::new(),
-                page: String::new(),
-                opens: true,
-                counts: false,
-                pinned: !matches!(n, 1 | 2),
-                whole: None,
-            };
-            state.add_job(key, listing).unwrap();
+            enqueue(&mut state, n, Rank::List, !matches!(n, 1 | 2));
             if n == MOST_JOBS {
                 assert!(state.running[&[1; 32]].cancel.is_final());
                 assert!(!state.running[&[2; 32]].cancel.is_final());

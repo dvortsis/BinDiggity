@@ -36,7 +36,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, LazyLock, Mutex, RwLock, RwLockReadGuard,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -57,11 +57,11 @@ const MANY_CHANGES: usize = BLOCK as usize / 16;
 /// Files with up to this distance between their IDs are read together, because they are on the
 /// same pages of the drive.
 const NEAR: i64 = 8;
-/// What stays in memory at most. The photos, videos, archives and NZB files of a catalog with
-/// 40 million files take about 250 MB.
-const MOST_BYTES: usize = 384 << 20;
-/// Parts that no list has used for this long make room for others.
-const UNUSED: Duration = Duration::from_secs(60);
+static INDEX_CLOCK: LazyLock<Instant> = LazyLock::new(Instant::now);
+fn now_ms() -> u64 {
+    INDEX_CLOCK.elapsed().as_millis() as u64
+}
+
 /// A list from the index usually takes less than this.
 const MOMENT: Duration = Duration::from_millis(800);
 /// All parts go when no list has used the index for this long.
@@ -161,21 +161,47 @@ struct BlockMeta {
 
 impl BlockMeta {
     pub(super) fn from_rows(base_version: i64, rows: &[FileRow]) -> Self {
+        Self::from_values(
+            base_version,
+            rows.iter().map(|r| (r.kind, r.date, r.bytes, &r.groups)),
+        )
+    }
+
+    fn from_parts(base_version: i64, parts: &[Part]) -> Self {
+        Self::from_values(
+            base_version,
+            parts.iter().enumerate().flat_map(|(kind, part)| {
+                (0..part.len()).map(move |at| {
+                    (
+                        kind,
+                        part.date.get(at),
+                        part.bytes.get(at),
+                        part.groups.get(at),
+                    )
+                })
+            }),
+        )
+    }
+
+    fn from_values<'a>(
+        base_version: i64,
+        rows: impl Iterator<Item = (usize, Option<i64>, Option<i64>, &'a Vec<i64>)>,
+    ) -> Self {
         let mut meta = Self {
             base_version,
             ..Self::default()
         };
         let mut groups = std::collections::BTreeSet::new();
-        for row in rows {
-            meta.kinds_mask |= 1u8 << row.kind;
-            match row.date {
+        for (kind, date, bytes, row_groups) in rows {
+            meta.kinds_mask |= 1u8 << kind;
+            match date {
                 Some(d) => {
                     meta.min_date = Some(meta.min_date.map_or(d, |m| m.min(d)));
                     meta.max_date = Some(meta.max_date.map_or(d, |m| m.max(d)));
                 }
                 None => meta.has_null_date = true,
             }
-            match row.bytes {
+            match bytes {
                 Some(b) => {
                     meta.min_bytes = Some(meta.min_bytes.map_or(b, |m| m.min(b)));
                     meta.max_bytes = Some(meta.max_bytes.map_or(b, |m| m.max(b)));
@@ -183,7 +209,7 @@ impl BlockMeta {
                 None => meta.has_null_bytes = true,
             }
             if !meta.groups_overflow {
-                for &g in &row.groups {
+                for &g in row_groups {
                     groups.insert(g);
                     if groups.len() > MAX_META_GROUPS {
                         meta.groups_overflow = true;
@@ -360,7 +386,9 @@ struct Held {
     /// The rows of the changed files. Those of deleted files are absent.
     changed: Arc<HashMap<i64, Option<FileRow>>>,
     parts: [Option<Arc<Part>>; KINDS.len()],
-    used: Option<Instant>,
+    used: Arc<AtomicU64>,
+    // Retain the charged size separately because lazy columns grow shared parts in place.
+    charged: usize,
 }
 
 impl Held {
@@ -379,13 +407,23 @@ impl Held {
 struct Cache {
     blocks: HashMap<i64, Held>,
     bytes: usize,
-    used: Option<Instant>,
 }
+
+// Parts can outlive eviction. A late notification only rechecks the current block.
+type DirtyBlocks = Arc<Mutex<std::collections::HashSet<i64>>>;
 
 /// What of the index is in memory, and how the background work on it is getting on.
 #[derive(Default)]
 pub(super) struct FileIndex {
-    cache: Mutex<Cache>,
+    cache: RwLock<Cache>,
+    dirty_blocks: DirtyBlocks,
+    #[cfg(test)]
+    parallel_blocks: AtomicU64,
+    last_used_ms: AtomicU64,
+    pub sender_dict: Arc<super::senders::SenderDictionary>,
+    pub opt_flags: Arc<super::resources::OptFlags>,
+    pub memory_budget: Arc<super::resources::MemoryBudget>,
+    membership: Mutex<list::Membership>,
     /// Lists that wait until enough blocks are stored.
     waiting: AtomicUsize,
     working: Mutex<build::Working>,
@@ -405,8 +443,8 @@ impl FileIndex {
         self.telemetry.first_decodes.load(Ordering::Relaxed)
     }
 
-    fn cache(&self) -> MutexGuard<'_, Cache> {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    fn cache(&self) -> RwLockReadGuard<'_, Cache> {
+        self.cache.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Whether the next list is likely to be ready in a moment.
@@ -430,14 +468,24 @@ impl FileIndex {
 
     /// The catalog file was replaced, or nobody needs what is held any more.
     pub fn forget(&self) {
-        *self.cache() = Cache::default();
+        *self.cache.write().unwrap_or_else(|e| e.into_inner()) = Cache::default();
+        *self.membership.lock().unwrap_or_else(|e| e.into_inner()) = list::Membership::default();
+        self.sender_dict.clear();
     }
 
     fn forget_unused(&self) {
-        let mut cache = self.cache();
-        if cache.used.is_some_and(|used| used.elapsed() > IDLE) {
-            *cache = Cache::default();
+        if now_ms().saturating_sub(self.last_used_ms.load(Ordering::Relaxed))
+            > IDLE.as_millis() as u64
+        {
+            self.forget();
+            self.last_used_ms.store(now_ms(), Ordering::Relaxed);
         }
+    }
+
+    fn touch(&self, held: &Held) {
+        let now = now_ms();
+        self.last_used_ms.store(now, Ordering::Relaxed);
+        held.used.store(now, Ordering::Relaxed);
     }
 
     /// One type of one block with at least these columns. `None` if it has no such files.
@@ -455,22 +503,23 @@ impl FileIndex {
             // There is no other place that has the sizes.
             columns = columns.without(Columns::POSTED);
         }
-        let held = {
-            let mut cache = self.cache();
-            cache.used = Some(Instant::now());
-            cache.blocks.get_mut(&block).map(|held| {
-                held.used = Some(Instant::now());
-                held.clone()
-            })
+        let there = |held: &Held| {
+            held.parts[kind]
+                .clone()
+                .filter(|part| part.columns().has(columns))
         };
-        let there =
-            |held: &Held| (held.parts[kind].clone()).filter(|part| part.columns().has(columns));
-        if let Some(held) = &held
-            && held.sign == *sign
-            && let Some(part) = there(held)
-        {
-            return Ok((part.len() > 0).then_some(part));
-        }
+        let held = {
+            let cache = self.cache();
+            let held = cache.blocks.get(&block);
+            if let Some(held) = held
+                && held.sign == *sign
+                && let Some(part) = there(held)
+            {
+                self.touch(held);
+                return Ok((part.len() > 0).then_some(part));
+            }
+            held.cloned()
+        };
         let columns = columns.with(Columns::FIRST);
         let mut new = match held {
             Some(held) if held.sign == *sign => held,
@@ -512,7 +561,7 @@ impl FileIndex {
                 new.parts = parts_of(block, &rows, |_| wanted).map(|part| Some(Arc::new(part)));
             }
         }
-        new.used = Some(Instant::now());
+        self.touch(&new);
         let part = new.parts[kind].clone();
         self.keep(block, new);
         Ok(part.filter(|part| part.len() > 0))
@@ -617,28 +666,60 @@ impl FileIndex {
     }
 
     fn keep(&self, block: i64, held: Held) {
-        let mut cache = self.cache();
-        let bytes = held.bytes();
-        let before = cache.blocks.get(&block).map_or(0, Held::bytes);
-        if cache.bytes - before + bytes > MOST_BYTES {
-            // One list after the other must not push out what the next one needs. So only what
-            // nobody used for a while goes, and otherwise the new block is not kept.
-            let unused = |held: &Held| held.used.is_none_or(|used| used.elapsed() > UNUSED);
-            let gone: Vec<i64> = (cache.blocks.iter())
-                .filter(|(other, held)| **other != block && unused(held))
-                .map(|(other, _)| *other)
-                .collect();
-            for other in gone {
-                cache.bytes -= cache.blocks.remove(&other).map_or(0, |held| held.bytes());
+        let limit =
+            (self.memory_budget.limit_bytes().saturating_mul(4) / 5).clamp(64 << 20, 512 << 20);
+        self.keep_with_limit(block, held, limit);
+    }
+
+    fn keep_with_limit(&self, block: i64, mut held: Held, limit: usize) {
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = cache.blocks.remove(&block) {
+            cache.bytes -= old.charged;
+            if held.sign == old.sign {
+                // Concurrent readers can fill different kinds of the same block.
+                for (part, previous) in held.parts.iter_mut().zip(old.parts) {
+                    if part.is_none() {
+                        *part = previous;
+                    }
+                }
             }
         }
-        if cache.bytes - before + bytes > MOST_BYTES {
-            cache.blocks.remove(&block);
-            cache.bytes -= before;
-            return;
+        // Release the notification lock before taking any part's predicate lock.
+        let dirty =
+            std::mem::take(&mut *self.dirty_blocks.lock().unwrap_or_else(|e| e.into_inner()));
+        for id in dirty {
+            if let Some(entry) = cache.blocks.get_mut(&id) {
+                let current = entry.bytes();
+                let previous = std::mem::replace(&mut entry.charged, current);
+                cache.bytes = cache.bytes - previous + current;
+            }
         }
-        cache.bytes = cache.bytes - before + bytes;
-        cache.blocks.insert(block, held);
+        for part in held.parts.iter().flatten() {
+            part.track_growth(block, &self.dirty_blocks);
+        }
+        held.charged = held.bytes();
+        let admit = held.charged <= limit;
+        let remaining = if admit { limit - held.charged } else { limit };
+        if cache.bytes > remaining {
+            let mut oldest: Vec<_> = cache
+                .blocks
+                .iter()
+                .map(|(&id, h)| (h.used.load(Ordering::Relaxed), id))
+                .collect();
+            oldest.sort_unstable();
+            for (_, id) in oldest {
+                if cache.bytes <= remaining {
+                    break;
+                }
+                if let Some(old) = cache.blocks.remove(&id) {
+                    cache.bytes -= old.charged;
+                }
+            }
+        }
+        if admit {
+            cache.bytes += held.charged;
+            cache.blocks.insert(block, held);
+        }
     }
 }
 
@@ -681,8 +762,9 @@ fn attach_missing_optional(
         && let Some(bytes) = read(Columns::POSTED)?
         && let Some(col) = columns::Ints::read(&mut columns::Reader(&bytes))
         && col.len() == part.len()
+        && part.posted_lazy.set(col).is_ok()
     {
-        let _ = part.posted_lazy.set(col);
+        part.changed_size();
     }
     if columns.has(Columns::PATTERNS)
         && part.patterns_col().is_none()
@@ -694,8 +776,9 @@ fn attach_missing_optional(
             && a.index.len() == part.len()
             && b.index.len() == part.len()
             && c.index.len() == part.len()
+            && part.patterns_lazy.set([a, b, c]).is_ok()
         {
-            let _ = part.patterns_lazy.set([a, b, c]);
+            part.changed_size();
         }
     }
     if columns.has(Columns::SET_NUMBER)
@@ -708,8 +791,9 @@ fn attach_missing_optional(
             && let Some(col) = Texts::read(from)
             && col.index.len() == part.len()
             && from.0.is_empty()
+            && part.set_number_lazy.set(col).is_ok()
         {
-            let _ = part.set_number_lazy.set(col);
+            part.changed_size();
         }
     }
     Ok(())
@@ -723,6 +807,18 @@ fn stored_part(
     sign: &Sign,
     columns: Columns,
 ) -> Result<Part, ContractError> {
+    try_stored_part(db, block, kind, sign, columns)?
+        .ok_or_else(|| persistence("the index of files is damaged"))
+}
+
+/// A malformed FIRST is recoverable by the builder. Keep SQL failures distinct.
+fn try_stored_part(
+    db: &Connection,
+    block: i64,
+    kind: usize,
+    sign: &Sign,
+    columns: Columns,
+) -> Result<Option<Part>, ContractError> {
     let read = |which: Columns| -> Result<Option<Vec<u8>>, ContractError> {
         db.prepare_cached("SELECT data FROM file_index WHERE part=?1")
             .and_then(|mut q| {
@@ -734,9 +830,11 @@ fn stored_part(
     let damaged = || persistence("the index of files is damaged");
     let Some(first) = read(Columns::FIRST)? else {
         // The block has no files of this type.
-        return Ok(Part::new(block * BLOCK, &[], columns));
+        return Ok(Some(Part::new(block * BLOCK, &[], columns)));
     };
-    let mut part = Part::read_first(&first).ok_or_else(damaged)?;
+    let Some(mut part) = Part::read_first(&first) else {
+        return Ok(None);
+    };
     if columns.has(Columns::POSTED)
         && Columns(sign.stored).has(Columns::POSTED)
         && let Some(posted) = read(Columns::POSTED)?
@@ -773,7 +871,7 @@ fn stored_part(
     if !columns.has(Columns::NAMES) {
         part.names = None;
     }
-    Ok(part)
+    Ok(Some(part))
 }
 
 /// Unidentified files have random letters for names as a rule. Storing them again would take more

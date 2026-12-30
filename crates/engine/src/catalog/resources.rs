@@ -44,8 +44,7 @@ impl Default for OptFlags {
             optional_projections: AtomicBool::new(true),
             membership_reuse: AtomicBool::new(true),
             range_reads: AtomicBool::new(true),
-            // Stage 3: stays off until release benchmarks confirm CPU saturation.
-            parallel_reduction: AtomicBool::new(false),
+            parallel_reduction: AtomicBool::new(true),
         }
     }
 }

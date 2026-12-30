@@ -6,16 +6,20 @@
 use super::{
     BLOCK, Blocks, Bounds, Columns, FileIndex, KINDS, MOST_UNSTORED,
     build::AT_WORK,
+    mask::{BlockMask, BlockPresence, BranchDirectory},
+    now_ms,
     part::{NO, NameTest, Names, Part, UNKNOWN, YES},
     read_names, stores_names,
 };
 use crate::catalog::{
+    aliases::AliasMap,
     browse::{IdPage, PopulationSpec, Position, SMALL, ScopeSize, common},
     exact_tally::{DEFAULT_TALLY_MEMORY_BYTES, ExactEntry, ExactTally, TallyKey},
     grouped::{Bucket, Grouping, NamedNewsgroups, Newsgroups, Tally, calendar_key},
     list_jobs,
     posted_size::Sizer,
-    repository::persistence,
+    repository::{persistence, publication},
+    senders,
 };
 use crate::query::{PopulationMode, pattern::Pattern};
 use bindiggity_contracts::*;
@@ -24,7 +28,10 @@ use std::{
     borrow::Cow,
     cell::OnceCell,
     collections::{BinaryHeap, HashMap, HashSet},
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -37,6 +44,292 @@ const LOOK_AGAIN: Duration = Duration::from_millis(200);
 const NOBODY: u32 = u32::MAX;
 /// After so many blocks a list looks whether someone still wants it.
 const CHECK_EVERY: i64 = 256;
+/// Minimum warm blocks before fanning out `tally()` across worker threads.
+const PARALLEL_MIN_BLOCKS: usize = if cfg!(test) { 4 } else { 16 };
+/// Bounds on cached `BranchDirectory` and parent `BlockMask` maps.
+const MAX_BRANCH_DIRS: usize = 32;
+const MAX_BRANCH_DIR_BYTES: usize = 32 << 20;
+const MAX_BRANCH_DIR_BUCKETS: usize = 100_000;
+const MAX_PARENT_MASKS: usize = 16;
+const MAX_PARENT_MASK_BYTES: usize = 32 << 20;
+const MAX_MASK_MATCHED_ROWS: u64 = 250_000;
+
+type BranchDirKey = ([u8; 32], u8, i64, i64, i64);
+type MaskKey = ([u8; 32], i64, i64, i64);
+type BlockMaskMap = HashMap<(i64, usize), BlockMask>;
+
+struct LruMap<K, V> {
+    entries: HashMap<K, (V, usize, u64)>,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> LruMap<K, V> {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        let entry = self.entries.get_mut(key)?;
+        entry.2 = now_ms();
+        Some(&entry.0)
+    }
+
+    fn insert(&mut self, key: K, value: V, bytes: usize) {
+        if bytes > self.max_bytes {
+            return;
+        }
+        if let Some((_, old_bytes, _)) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old_bytes);
+        }
+        while self.entries.len() >= self.max_entries
+            || self.bytes.saturating_add(bytes) > self.max_bytes
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, _, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((_, old_bytes, _)) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(old_bytes);
+            }
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.entries.insert(key, (value, bytes, now_ms()));
+    }
+}
+
+fn level_tag(key: Grouping) -> u8 {
+    use AttributeKey::*;
+    use Grouping::*;
+    match key {
+        Attribute(GroupName) => 0,
+        Attribute(ContentType) => 1,
+        Attribute(Extension) => 2,
+        Attribute(Sender) => 3,
+        Attribute(Completeness) => 4,
+        Attribute(Availability) => 5,
+        Attribute(SetTag) => 6,
+        Attribute(_) => 7,
+        Day => 8,
+        Month => 9,
+        Age => 10,
+        Size => 11,
+        Resolution => 12,
+        Duration => 13,
+        SetStatus => 14,
+        ReleaseSet => 15,
+        SubjectPattern => 16,
+        SubjectStart => 17,
+        FilePattern => 18,
+        SetNumber => 19,
+    }
+}
+
+fn is_narrow_presence(p: &BlockPresence) -> bool {
+    matches!(p, BlockPresence::Singleton(_))
+        || matches!(p, BlockPresence::Sparse(v) if v.len() <= 32)
+}
+
+fn bucket_key(
+    key: Grouping,
+    value: Option<&str>,
+    set_id: Option<SetId>,
+    aliases: &AliasMap,
+) -> String {
+    if key == Grouping::ReleaseSet {
+        return set_id.map_or_else(|| "null".to_owned(), |s| format!("set:{}", s.get()));
+    }
+    let Some(v) = value else {
+        return "null".to_owned();
+    };
+    let canon = key
+        .alias_key()
+        .filter(|ak| aliases.has_aliases_for(ak))
+        .map_or(v, |ak| aliases.canonical(ak, v));
+    format!("v:{canon}")
+}
+
+type PathSegment = (Grouping, Option<String>, Option<SetId>);
+type WarmBlock = (i64, Vec<(usize, Arc<Part>)>);
+
+fn parent_spec_of(spec: &PopulationSpec) -> Option<(PopulationSpec, &PathSegment)> {
+    let last = spec.path.last()?;
+    let mut parent = spec.clone();
+    parent.path.pop();
+    Some((parent, last))
+}
+
+impl FileIndex {
+    fn branch_presence(
+        &self,
+        spec: &PopulationSpec,
+        policy_generation: i64,
+        catalog_revision: i64,
+        aliases: &AliasMap,
+    ) -> Option<BlockPresence> {
+        if !self.opt_flags.membership_reuse.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (parent, (last_key, last_val, last_set)) = parent_spec_of(spec)?;
+        let parent_key = parent.key("idx", "", policy_generation);
+        let dir_key = (
+            parent_key,
+            level_tag(*last_key),
+            catalog_revision,
+            policy_generation,
+            aliases.generation(),
+        );
+        let bkey = bucket_key(*last_key, last_val.as_deref(), *last_set, aliases);
+        let mut mem = self.membership.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = mem.branch_dirs.get(&dir_key)?;
+        dir.get(&bkey).cloned()
+    }
+
+    fn parent_masks(
+        &self,
+        spec: &PopulationSpec,
+        policy_generation: i64,
+        catalog_revision: i64,
+        alias_generation: i64,
+    ) -> Option<Arc<BlockMaskMap>> {
+        if !self.opt_flags.membership_reuse.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (parent, _) = parent_spec_of(spec)?;
+        let mask_key = (
+            parent.key("idx", "", policy_generation),
+            catalog_revision,
+            policy_generation,
+            alias_generation,
+        );
+        let mut mem = self.membership.lock().unwrap_or_else(|e| e.into_inner());
+        mem.parent_masks.get(&mask_key).cloned()
+    }
+
+    fn store_branch_dir(&self, key: BranchDirKey, dir: BranchDirectory) {
+        let bytes = dir.bytes();
+        let mut mem = self.membership.lock().unwrap_or_else(|e| e.into_inner());
+        mem.branch_dirs.insert(key, Arc::new(dir), bytes);
+    }
+
+    fn store_parent_masks(&self, key: MaskKey, masks: BlockMaskMap) {
+        let bytes: usize = masks.values().map(|m| m.held_bytes() + 48).sum();
+        let mut mem = self.membership.lock().unwrap_or_else(|e| e.into_inner());
+        mem.parent_masks.insert(key, Arc::new(masks), bytes);
+    }
+
+    pub(in crate::catalog) fn narrow_in_snapshot(
+        &self,
+        db: &Connection,
+        spec: &PopulationSpec,
+    ) -> Result<bool, ContractError> {
+        if spec.path.is_empty() || !self.opt_flags.membership_reuse.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let meta = publication(db).map_err(persistence)?;
+        let aliases = AliasMap::load(db)?;
+        Ok(self
+            .branch_presence(
+                spec,
+                meta.policy_generation,
+                meta.catalog_revision,
+                &aliases,
+            )
+            .is_some_and(|p| is_narrow_presence(&p)))
+    }
+
+    pub(in crate::catalog) fn has_narrow_branch(
+        &self,
+        spec: &PopulationSpec,
+        policy_generation: i64,
+        catalog_revision: i64,
+        alias_generation: i64,
+    ) -> bool {
+        if !self.opt_flags.membership_reuse.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some((parent, (last_key, last_val, last_set))) = parent_spec_of(spec) else {
+            return false;
+        };
+        let dir_key = (
+            parent.key("idx", "", policy_generation),
+            level_tag(*last_key),
+            catalog_revision,
+            policy_generation,
+            alias_generation,
+        );
+        let bkey = if *last_key == Grouping::ReleaseSet {
+            last_set.map_or_else(|| "null".to_owned(), |s| format!("set:{}", s.get()))
+        } else if let Some(v) = last_val.as_deref() {
+            format!("v:{v}")
+        } else {
+            "null".to_owned()
+        };
+        let mut mem = self.membership.lock().unwrap_or_else(|e| e.into_inner());
+        mem.branch_dirs
+            .get(&dir_key)
+            .and_then(|dir| dir.get(&bkey))
+            .is_some_and(is_narrow_presence)
+    }
+
+    /// Reads an already-cached part without hitting SQLite.
+    fn cached_part(
+        &self,
+        blocks: &Blocks,
+        block: i64,
+        kind: usize,
+        columns: Columns,
+    ) -> Option<Option<Arc<Part>>> {
+        let sign = &blocks.all[block as usize];
+        let mut needed = columns;
+        if !sign.is_near() || !Columns(sign.stored).has(Columns::POSTED) {
+            needed = needed.without(Columns::POSTED);
+        }
+        let cache = self.cache();
+        let held = cache.blocks.get(&block)?;
+        if held.sign != *sign {
+            return None;
+        }
+        let part = held.parts[kind].as_ref()?;
+        if !part.columns().has(needed) {
+            return None;
+        }
+        self.touch(held);
+        Some((part.len() > 0).then(|| Arc::clone(part)))
+    }
+}
+
+/// Generation-scoped caches for `BranchDirectory` and parent `BlockMask` reuse.
+pub(super) struct Membership {
+    branch_dirs: LruMap<BranchDirKey, Arc<BranchDirectory>>,
+    parent_masks: LruMap<MaskKey, Arc<BlockMaskMap>>,
+}
+
+#[cfg(test)]
+impl Membership {
+    pub(super) fn is_empty(&self) -> bool {
+        self.branch_dirs.entries.is_empty() && self.parent_masks.entries.is_empty()
+    }
+}
+
+impl Default for Membership {
+    fn default() -> Self {
+        Self {
+            branch_dirs: LruMap::new(MAX_BRANCH_DIRS, MAX_BRANCH_DIR_BYTES),
+            parent_masks: LruMap::new(MAX_PARENT_MASKS, MAX_PARENT_MASK_BYTES),
+        }
+    }
+}
 
 /// A hide or block rule with a condition.
 struct Rule {
@@ -69,6 +362,12 @@ struct Plan {
     path: Vec<(Grouping, Option<String>, Option<SetId>)>,
     /// Persistent manual group aliases captured in the same snapshot transaction as `rules`.
     aliases: Arc<crate::catalog::aliases::AliasMap>,
+    /// Generation identity for `BranchDirectory` and parent `BlockMask` caches.
+    spec_key: [u8; 32],
+    catalog_revision: i64,
+    policy_generation: i64,
+    branch_presence: Option<BlockPresence>,
+    parent_masks: Option<Arc<BlockMaskMap>>,
     /// Whether the request sees tags at all.
     tagged: bool,
     now: i64,
@@ -292,7 +591,11 @@ fn denied(kind: &str) -> String {
 
 impl Plan {
     /// `None` if the index does not have everything that the population depends on.
-    fn new(db: &Connection, spec: &PopulationSpec) -> Result<Option<Self>, ContractError> {
+    fn new(
+        db: &Connection,
+        spec: &PopulationSpec,
+        index: &FileIndex,
+    ) -> Result<Option<Self>, ContractError> {
         let mut patterns = 0;
         if spec.mode == PopulationMode::CategoryDelete
             || matches!(spec.scope, QueryScope::Set(_))
@@ -334,15 +637,35 @@ impl Plan {
             },
             None => None,
         };
-        // Blocks without any file of the wanted senders need not be read.
-        let found = match (found, spec.few(db)?) {
-            (found, None) => found,
-            (found, Some(mut few)) => {
-                few.sort_unstable();
-                Some(match found {
-                    Some(found) => common(few, &found),
-                    None => few,
-                })
+        let meta = publication(db).map_err(persistence)?;
+        let aliases = Arc::new(crate::catalog::aliases::AliasMap::load(db)?);
+        let spec_key = spec.key("idx", "", meta.policy_generation);
+        let branch_presence = index.branch_presence(
+            spec,
+            meta.policy_generation,
+            meta.catalog_revision,
+            &aliases,
+        );
+        let parent_masks = index.parent_masks(
+            spec,
+            meta.policy_generation,
+            meta.catalog_revision,
+            aliases.generation(),
+        );
+        // Skip SQLite sender candidate lookups when a cached BranchDirectory already narrows blocks.
+        let skip_few = branch_presence.as_ref().is_some_and(is_narrow_presence);
+        let found = if skip_few {
+            found
+        } else {
+            match (found, spec.few_with_dict(db, Some(&index.sender_dict))?) {
+                (found, None) => found,
+                (found, Some(mut few)) => {
+                    few.sort_unstable();
+                    Some(match found {
+                        Some(found) => common(few, &found),
+                        None => few,
+                    })
+                }
             }
         };
         let scope = match &spec.scope {
@@ -368,7 +691,6 @@ impl Plan {
             let sql = format!("{} ORDER BY 1", denied("logical_file"));
             all(db, &sql, [])?
         };
-        let aliases = Arc::new(crate::catalog::aliases::AliasMap::load(db)?);
         let hidden_members = pairs(
             db,
             &format!(
@@ -388,7 +710,8 @@ impl Plan {
             },
             scope,
             names: pairs(db, "SELECT group_id,group_name FROM newsgroups")?,
-            newsgroups: Newsgroups::of(&spec.scope, spec.selector.as_ref(), &spec.path).read(db)?,
+            newsgroups: Newsgroups::of(&spec.scope, spec.selector.as_ref(), &spec.path)
+                .read(db, &aliases)?,
             complete_only: spec.hide_known_incomplete,
             max_crosspost_groups: spec.max_crosspost_groups.map(|n| n as usize),
             found,
@@ -401,6 +724,11 @@ impl Plan {
             size,
             path: spec.path.clone(),
             aliases,
+            spec_key,
+            catalog_revision: meta.catalog_revision,
+            policy_generation: meta.policy_generation,
+            branch_presence,
+            parent_masks,
             tagged: spec.mode != PopulationMode::QueryV1,
             now: spec.now,
             offset: spec.offset,
@@ -439,7 +767,7 @@ impl PopulationSpec {
     ) -> Result<Option<IndexedList<'a>>, ContractError> {
         let mut waiting = None;
         loop {
-            let Some(plan) = Plan::new(db, self)? else {
+            let Some(plan) = Plan::new(db, self, index)? else {
                 return Ok(None);
             };
             let blocks = Blocks::read(db)?;
@@ -486,6 +814,71 @@ fn check_wanted(db: &Connection) -> Result<(), ContractError> {
     .map_err(persistence)
 }
 
+/// Workers cannot use the coordinator's SQLite connection or its progress handler.
+fn reduce_parallel<T: Send>(
+    db: &Connection,
+    warm: &[WarmBlock],
+    reduce: impl Fn(&[WarmBlock], &AtomicBool) -> Result<T, ContractError> + Sync,
+) -> Result<Vec<T>, ContractError> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .clamp(1, 4)
+        .min(warm.len());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        // Disconnect wakes the coordinator immediately on short tallies.
+        let (running, finished) = std::sync::mpsc::channel::<()>();
+        let handles: Vec<_> = warm
+            .chunks(warm.len().div_ceil(workers))
+            .map(|slice| {
+                let reduce = &reduce;
+                let running = running.clone();
+                let cancelled = cancelled.clone();
+                scope.spawn(move || {
+                    let _running = running;
+                    reduce(slice, &cancelled)
+                        .inspect_err(|_| cancelled.store(true, Ordering::Relaxed))
+                })
+            })
+            .collect();
+        drop(running);
+        while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            finished.recv_timeout(Duration::from_millis(5))
+        {
+            if let Err(err) = check_wanted(db) {
+                cancelled.store(true, Ordering::Relaxed);
+                // The scope joins every worker before returning.
+                return Err(err);
+            }
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().map_err(|_| persistence("tally worker panicked"))?)
+            .collect()
+    })
+}
+
+#[test]
+fn parallel_wait_propagates_asker_cancellation_to_running_workers() {
+    use crate::catalog::asker::Asker;
+    let mut db = Connection::open_in_memory().unwrap();
+    let asker = Asker::default();
+    let request = asker.clone();
+    db.progress_handler(1000, Some(move || request.has_left()))
+        .unwrap();
+    let start = Instant::now();
+    let result = reduce_parallel(&db, &[(0, vec![])], |_, cancelled| {
+        asker.leave();
+        // Only coordinator polling can release this worker before the safety timeout.
+        while !cancelled.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(cancelled.load(Ordering::Relaxed))
+    });
+    assert!(result.is_err());
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
 /// While this exists, the background work on the index does not pause.
 pub(in crate::catalog) struct Waiting<'a>(&'a FileIndex);
 
@@ -510,17 +903,69 @@ impl Drop for Waiting<'_> {
 }
 
 impl IndexedList<'_> {
+    fn new_masks(&self) -> Option<BlockMaskMap> {
+        (self
+            .index
+            .opt_flags
+            .membership_reuse
+            .load(Ordering::Relaxed)
+            && self.plan.parent_masks.is_none()
+            && !self.plan.path.is_empty())
+        .then(HashMap::new)
+    }
+
+    fn publish_masks(&self, masks: Option<BlockMaskMap>) {
+        if let Some(map) = masks {
+            self.index.store_parent_masks(
+                (
+                    self.plan.spec_key,
+                    self.plan.catalog_revision,
+                    self.plan.policy_generation,
+                    self.plan.aliases.generation(),
+                ),
+                map,
+            );
+        }
+    }
+
     /// Calls `each` with the files of the population, block by block in the order of their IDs.
     fn views(
         &self,
         columns: Columns,
+        each: impl FnMut(&View<'_>) -> Result<(), ContractError>,
+    ) -> Result<(), ContractError> {
+        let mut masks = self.new_masks();
+        self.scan_views(
+            columns,
+            0..self.blocks.all.len() as i64,
+            &mut masks,
+            0,
+            each,
+        )?;
+        self.publish_masks(masks);
+        list_jobs::arrange();
+        Ok(())
+    }
+
+    /// A mixed tally visits only its cold blocks here and publishes membership after merging.
+    fn scan_views(
+        &self,
+        columns: Columns,
+        blocks: impl Iterator<Item = i64>,
+        masks: &mut Option<BlockMaskMap>,
+        mut total_matched: u64,
         mut each: impl FnMut(&View<'_>) -> Result<(), ContractError>,
     ) -> Result<(), ContractError> {
         let columns =
             (self.plan.path.iter()).fold(columns, |columns, (key, ..)| columns.with(needs(*key)));
-        for block in 0..self.blocks.all.len() as i64 {
-            if block % CHECK_EVERY == 0 {
+        for (at, block) in blocks.enumerate() {
+            if at % CHECK_EVERY as usize == 0 {
                 check_wanted(self.db)?;
+            }
+            if let Some(presence) = &self.plan.branch_presence
+                && !presence.may_contain(block as u32)
+            {
+                continue;
             }
             let block_slice = self
                 .plan
@@ -551,13 +996,21 @@ impl IndexedList<'_> {
                 .blocks_loaded
                 .fetch_add(1, Ordering::Relaxed);
             for &kind in &self.plan.kinds {
+                let parent_mask = self
+                    .plan
+                    .parent_masks
+                    .as_ref()
+                    .map(|m| m.get(&(block, kind)));
+                if matches!(parent_mask, Some(None)) {
+                    continue;
+                }
                 let columns = match stores_names(kind) {
                     true => columns,
                     false => columns
                         .without(Columns::PATTERNS)
                         .without(Columns::SET_NUMBER),
                 };
-                // L3: Dictionary-first impossibility rejection on FIRST-resident path filters
+                // L3: Stage 1 — dictionary-first rejection on FIRST-resident path filters
                 // avoids loading optional PATTERNS / SET_NUMBER / POSTED blobs when zero codes match.
                 let needs_optional = columns != Columns::FIRST;
                 let has_first_filter = self.plan.path.iter().any(|(key, val, _)| {
@@ -584,13 +1037,41 @@ impl IndexedList<'_> {
                         continue;
                     }
                 }
+                // L3: Stage 2 — dictionary-first rejection on PATTERNS / SET_NUMBER path filters
+                // avoids loading POSTED blobs for blocks with zero matching dictionary entries.
+                let has_pattern_filter = self.plan.path.iter().any(|(key, val, _)| {
+                    val.is_some()
+                        && matches!(
+                            key,
+                            Grouping::SubjectPattern
+                                | Grouping::SubjectStart
+                                | Grouping::FilePattern
+                                | Grouping::SetNumber
+                        )
+                });
+                if columns.has(Columns::POSTED) && has_pattern_filter && stores_names(kind) {
+                    let probe_cols = columns.without(Columns::POSTED);
+                    let Some(probe) =
+                        self.index
+                            .part(self.db, &self.blocks, block, kind, probe_cols)?
+                    else {
+                        continue;
+                    };
+                    if self.dict_rejects_path(&probe) {
+                        self.index
+                            .telemetry
+                            .blocks_skipped_dict
+                            .fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
                 let part = self
                     .index
                     .part(self.db, &self.blocks, block, kind, columns)?;
                 let Some(part) = part else { continue };
                 // B1: Build candidate-driven initial View directly using density-adaptive
                 // binary/galloping search or monotonic merge on strictly ascending packed IDs.
-                let initial_at = match block_slice {
+                let mut initial_at = match block_slice {
                     Some(cands) => super::mask::intersect_sorted_candidates(
                         block * BLOCK,
                         part.len(),
@@ -599,22 +1080,50 @@ impl IndexedList<'_> {
                     ),
                     None => (0..part.len() as u32).collect(),
                 };
+                if let Some(Some(mask)) = parent_mask {
+                    initial_at.retain(|&at| mask.contains(part.id(at as usize) as u16));
+                }
                 if initial_at.is_empty() {
                     continue;
                 }
-                let view = self.select(View {
-                    at: initial_at,
-                    part: &part,
-                    block,
-                    kind,
-                })?;
+                let view = if matches!(parent_mask, Some(Some(_))) {
+                    let mut view = View {
+                        at: initial_at,
+                        part: &part,
+                        block,
+                        kind,
+                    };
+                    if let Some(last) = self.plan.path.last() {
+                        self.select_path_segment(&mut view, last)?;
+                    }
+                    view
+                } else {
+                    self.select(View {
+                        at: initial_at,
+                        part: &part,
+                        block,
+                        kind,
+                    })?
+                };
                 if !view.at.is_empty() {
+                    if let Some(map) = masks {
+                        total_matched += view.at.len() as u64;
+                        if total_matched <= MAX_MASK_MATCHED_ROWS {
+                            let offsets: Vec<u16> = view
+                                .at
+                                .iter()
+                                .map(|&at| view.part.id(at as usize) as u16)
+                                .collect();
+                            map.insert((block, kind), BlockMask::from_sorted_offsets(offsets));
+                        } else {
+                            *masks = None;
+                        }
+                    }
                     list_jobs::read(view.at.len() as u64);
                     each(&view)?;
                 }
             }
         }
-        list_jobs::arrange();
         Ok(())
     }
 
@@ -631,11 +1140,7 @@ impl IndexedList<'_> {
                     let alias_key = key
                         .alias_key()
                         .filter(|ak| plan.aliases.has_aliases_for(ak));
-                    let base = crate::catalog::senders::key(val);
-                    let wanted = match alias_key {
-                        Some(ak) => plan.aliases.canonical(ak, &base),
-                        None => base.as_str(),
-                    };
+                    let wanted = plan.aliases.canonical("sender", val);
                     let any = part.sender_keys().iter().any(|k| match alias_key {
                         Some(ak) => plan.aliases.canonical(ak, k) == wanted,
                         None => k == wanted,
@@ -683,142 +1188,78 @@ impl IndexedList<'_> {
                         return true;
                     }
                 }
+                Grouping::SubjectPattern | Grouping::SubjectStart | Grouping::FilePattern => {
+                    let Some(patterns) = part.patterns_col() else {
+                        continue;
+                    };
+                    let idx = match key {
+                        Grouping::SubjectPattern => 0,
+                        Grouping::SubjectStart => 1,
+                        _ => 2,
+                    };
+                    let texts = &patterns[idx];
+                    let alias_key = key
+                        .alias_key()
+                        .filter(|ak| plan.aliases.has_aliases_for(ak));
+                    let wanted = match alias_key {
+                        Some(ak) => plan.aliases.canonical(ak, val),
+                        None => val,
+                    };
+                    let any = (0..texts.count()).any(|i| {
+                        let raw = texts.text(i);
+                        match alias_key {
+                            Some(ak) => plan.aliases.canonical(ak, raw) == wanted,
+                            None => raw == wanted,
+                        }
+                    });
+                    if !any {
+                        return true;
+                    }
+                }
+                Grouping::SetNumber => {
+                    let Some(texts) = part.set_number_col() else {
+                        continue;
+                    };
+                    let alias_key = key
+                        .alias_key()
+                        .filter(|ak| plan.aliases.has_aliases_for(ak));
+                    let wanted = match alias_key {
+                        Some(ak) => plan.aliases.canonical(ak, val),
+                        None => val,
+                    };
+                    let any = (0..texts.count()).any(|i| {
+                        let raw = texts.text(i);
+                        match alias_key {
+                            Some(ak) => plan.aliases.canonical(ak, raw) == wanted,
+                            None => raw == wanted,
+                        }
+                    });
+                    if !any {
+                        return true;
+                    }
+                }
                 _ => {}
             }
         }
         false
     }
 
+    fn select_path_segment(
+        &self,
+        view: &mut View<'_>,
+        segment: &(Grouping, Option<String>, Option<SetId>),
+    ) -> Result<(), ContractError> {
+        select_path_segment_with(&self.plan, view, segment, |v, k| self.coded(v, k))
+    }
+
     /// Leaves the files that belong to the population.
-    fn select<'v>(&self, mut view: View<'v>) -> Result<View<'v>, ContractError> {
-        let (plan, part) = (&self.plan, view.part);
-        let inside: Vec<bool> = (part.groups.all.iter())
-            .map(|groups| {
-                plan.max_crosspost_groups
-                    .is_none_or(|limit| groups.len() <= limit)
-                    && groups.iter().any(|group| plan.scope.contains(group))
-            })
-            .collect();
-        view.at.retain(|&at| inside[part.groups.place(at as usize)]);
-        if plan.complete_only {
-            let known = |at: &u32| part.completeness.get(*at as usize) != Some("known_incomplete");
-            view.at.retain(known);
-        }
-        let first = view.block * BLOCK;
-        // `plan.found` was already intersected directly in `views()` via adaptive candidate search.
-        let hidden = slice_of(&plan.hidden, view.block);
-        if !hidden.is_empty() {
-            let listed = |at: &u32| hidden.binary_search(&(first + part.id(*at as usize)));
-            view.at.retain(|at| listed(at).is_err());
-        }
-        for (key, value, set) in &plan.path {
-            if view.at.is_empty() {
-                return Ok(view);
-            }
-            let alias_key = key
-                .alias_key()
-                .filter(|ak| plan.aliases.has_aliases_for(ak));
-            let coded = self.coded(&view, *key)?;
-            let fits: Vec<bool> = match &coded.values {
-                Values::Texts(texts) if *key == Grouping::Attribute(AttributeKey::Sender) => {
-                    let wanted_canon = value.as_deref().map(|v| {
-                        let base = crate::catalog::senders::key(v);
-                        match alias_key {
-                            Some(ak) => plan.aliases.canonical(ak, &base).to_owned(),
-                            None => base,
-                        }
-                    });
-                    // Reuse lazily cached canonical sender keys on the immutable Part.
-                    let cached_keys = view.part.sender_keys();
-                    (0..texts.count())
-                        .map(|i| {
-                            let base = cached_keys[i].as_str();
-                            let canon = match alias_key {
-                                Some(ak) => plan.aliases.canonical(ak, base),
-                                None => base,
-                            };
-                            Some(canon) == wanted_canon.as_deref()
-                        })
-                        .collect()
-                }
-                Values::Texts(texts) => {
-                    let wanted_canon = value.as_deref().map(|v| match alias_key {
-                        Some(ak) => plan.aliases.canonical(ak, v),
-                        None => v,
-                    });
-                    (0..texts.count())
-                        .map(|place| {
-                            let raw = texts.text(place);
-                            let canon = match alias_key {
-                                Some(ak) => plan.aliases.canonical(ak, raw),
-                                None => raw,
-                            };
-                            Some(canon) == wanted_canon
-                        })
-                        .collect()
-                }
-                Values::Own(values) => {
-                    let wanted_canon = value.as_deref().map(|v| match alias_key {
-                        Some(ak) => plan.aliases.canonical(ak, v),
-                        None => v,
-                    });
-                    (values.iter())
-                        .map(|own| {
-                            let canon = match alias_key {
-                                Some(ak) => plan.aliases.canonical(ak, own),
-                                None => &**own,
-                            };
-                            Some(canon) == wanted_canon
-                        })
-                        .collect()
-                }
-                Values::Lists(lists) => {
-                    let wanted_canon = value.as_deref().map(|v| match alias_key {
-                        Some(ak) => plan.aliases.canonical(ak, v),
-                        None => v,
-                    });
-                    (lists.iter())
-                        .map(|list| {
-                            wanted_canon.is_some_and(|wanted| {
-                                list.iter().any(|item| match alias_key {
-                                    Some(ak) => plan.aliases.canonical(ak, item) == wanted,
-                                    None => item == wanted,
-                                })
-                            })
-                        })
-                        .collect()
-                }
-                Values::Sets(sets) => (sets.iter())
-                    .map(|sets| set.is_some_and(|set| sets.contains(&set.get())))
-                    .collect(),
-            };
-            let nobody = match coded.values {
-                Values::Sets(_) => set.is_none(),
-                _ => value.is_none(),
-            };
-            let mut codes = coded.codes.iter();
-            view.at.retain(|_| match codes.next() {
-                Some(&NOBODY) | None => nobody,
-                Some(&code) => fits[code as usize],
-            });
-        }
-        if let Some(selector) = &plan.selector {
-            let mut results = self.test(&view, selector, plan.tagged)?.into_iter();
-            view.at.retain(|_| results.next() == Some(YES));
-        }
-        for rule in &plan.rules {
-            if view.at.is_empty() {
-                return Ok(view);
-            }
-            let mut results = self.test(&view, &rule.test, true)?.into_iter();
-            let mut gone = Vec::new();
-            for &at in &view.at {
-                gone.push(results.next() == Some(YES) && !rule.except.contains(&view.file(at)));
-            }
-            let mut gone = gone.into_iter();
-            view.at.retain(|_| gone.next() == Some(false));
-        }
-        Ok(view)
+    fn select<'v>(&self, view: View<'v>) -> Result<View<'v>, ContractError> {
+        select_with(
+            &self.plan,
+            view,
+            |v, k| self.coded(v, k),
+            |v, e, t| self.test(v, e, t),
+        )
     }
 
     /// What a condition gives for each file of the view.
@@ -828,98 +1269,9 @@ impl IndexedList<'_> {
         expr: &MemberExpr,
         tagged: bool,
     ) -> Result<Vec<u8>, ContractError> {
-        let (all, start, and) = match expr {
-            MemberExpr::Leaf(leaf) => return self.test_leaf(view, leaf, tagged),
-            MemberExpr::Not(inner) => {
-                let mut results = self.test(view, inner, tagged)?;
-                results
-                    .iter_mut()
-                    .for_each(|result| *result = YES - *result);
-                return Ok(results);
-            }
-            MemberExpr::And(all) => (all, YES, true),
-            MemberExpr::Or(any) => (any, NO, false),
-        };
-        let mut results = vec![start; view.at.len()];
-        // Names take longest, and the other conditions often settle it.
-        for names in [false, true] {
-            for expr in all.iter().filter(|expr| uses(expr, &is_name) == names) {
-                if results.iter().all(|&result| result == YES - start) {
-                    return Ok(results);
-                }
-                for (result, one) in results.iter_mut().zip(self.test(view, expr, tagged)?) {
-                    *result = if and {
-                        one.min(*result)
-                    } else {
-                        one.max(*result)
-                    };
-                }
-            }
-        }
-        Ok(results)
-    }
-
-    fn test_leaf(
-        &self,
-        view: &View<'_>,
-        leaf: &FieldPredicate,
-        tagged: bool,
-    ) -> Result<Vec<u8>, ContractError> {
-        use FieldPredicate::*;
-        let yes = |yes: bool| if yes { YES } else { NO };
-        let same = |result: u8| Ok(vec![result; view.at.len()]);
-        let numbers = |field: AttributeKey, test: &dyn Fn(i64) -> bool| {
-            let column = match field {
-                AttributeKey::PostDateUtc => &view.part.date,
-                AttributeKey::SizeBytes => &view.part.bytes,
-                // It has no order.
-                _ => return vec![UNKNOWN; view.at.len()],
-            };
-            (view.at.iter())
-                .map(|&at| column.get(at as usize).map_or(UNKNOWN, |n| yes(test(n))))
-                .collect()
-        };
-        match leaf {
-            GteI64 { field, value } => Ok(numbers(*field, &|n| n >= *value)),
-            LteI64 { field, value } => Ok(numbers(*field, &|n| n <= *value)),
-            // query::expr binds Eq as TEXT against an affinity-free CASE expression.
-            // A known integer never equals TEXT in SQLite, and NULL stays UNKNOWN.
-            Eq { field, .. } if field.is_numeric() => Ok(numbers(*field, &|_| false)),
-            // Only what is read from media can be either of these.
-            IsNotApplicable { .. } | HasConflict { .. } => same(NO),
-            IsUnknown { field } if field.is_numeric() => {
-                let known = numbers(*field, &|_| true);
-                Ok(known
-                    .into_iter()
-                    .map(|known| yes(known == UNKNOWN))
-                    .collect())
-            }
-            IsUnknown { field } => {
-                let any = NameTest::Equals(String::new());
-                let known = self.test_text(view, *field, &any, tagged)?;
-                Ok(known
-                    .into_iter()
-                    .map(|known| yes(known == UNKNOWN))
-                    .collect())
-            }
-            Eq { field, value } => {
-                self.test_text(view, *field, &NameTest::Equals(value.clone()), tagged)
-            }
-            Contains { field, value } => {
-                self.test_text(view, *field, &NameTest::Contains(value.clone()), tagged)
-            }
-            Matches { field, value } => {
-                self.test_text(view, *field, &NameTest::Matches(value.clone()), tagged)
-            }
-            NoneInCollection { field, value } => {
-                let test = NameTest::Equals(value.clone());
-                let mut results = self.test_text(view, *field, &test, tagged)?;
-                results
-                    .iter_mut()
-                    .for_each(|result| *result = YES - *result);
-                Ok(results)
-            }
-        }
+        test_with(view, expr, tagged, |v, f, test, t| {
+            self.test_text(v, f, test, t)
+        })
     }
 
     fn test_text(
@@ -946,54 +1298,7 @@ impl IndexedList<'_> {
             };
             return Ok(view.at.iter().map(|&at| found.get(at as usize)).collect());
         }
-        if field == AttributeKey::SetTag && !tagged {
-            return Ok(vec![UNKNOWN; view.at.len()]);
-        }
-        let pattern = match test {
-            NameTest::Matches(text) => Some(Pattern::parse(text)?),
-            _ => None,
-        };
-        let sender = match test {
-            NameTest::Equals(value) if field == AttributeKey::Sender => {
-                Some(crate::catalog::senders::key(value))
-            }
-            _ => None,
-        };
-        let fits = |text: &str| match (test, &pattern) {
-            (NameTest::Equals(value), _) => match &sender {
-                Some(key) => crate::catalog::senders::key(text) == *key,
-                None => text == value,
-            },
-            (NameTest::Contains(value), _) => text.contains(value.as_str()),
-            (_, Some(pattern)) => pattern.matches(text),
-            _ => false,
-        };
-        let coded = self.coded_as(view, Grouping::Attribute(field), true)?;
-        // Each value is looked at when the first file has it, because most of them can belong to
-        // files that are not in the list.
-        const OPEN: u8 = 9;
-        let mut known = vec![OPEN; coded.count()];
-        Ok((coded.codes.iter())
-            .map(|&code| {
-                if code == NOBODY {
-                    return UNKNOWN;
-                }
-                let place = code as usize;
-                if known[place] == OPEN {
-                    known[place] = if match &coded.values {
-                        Values::Texts(texts) => fits(texts.text(place)),
-                        Values::Own(values) => fits(&values[place]),
-                        Values::Lists(lists) => lists[place].iter().any(|text| fits(text)),
-                        Values::Sets(_) => false,
-                    } {
-                        YES
-                    } else {
-                        NO
-                    };
-                }
-                known[place]
-            })
-            .collect())
+        test_text_non_name(view, field, test, tagged, |v, k| self.coded_as(v, k, true))
     }
 
     fn tags(&self) -> Result<&HashMap<i64, String>, ContractError> {
@@ -1048,205 +1353,14 @@ impl IndexedList<'_> {
         key: Grouping,
         tagged: bool,
     ) -> Result<Coded<'v>, ContractError> {
-        let part = view.part;
-        let places = |texts: &'v super::columns::Texts| Coded {
-            codes: (view.at.iter())
-                .map(|&at| {
-                    texts
-                        .place(at as usize)
-                        .map_or(NOBODY, |place| place as u32)
-                })
-                .collect(),
-            values: Values::Texts(texts),
-        };
-        // The tables say "unknown" where lists have no value.
-        let known = |texts: &'v super::columns::Texts| {
-            let mut coded = places(texts);
-            if let Some(unknown) = (0..texts.count()).find(|&p| texts.text(p) == "unknown") {
-                let gone = |code: &mut u32| {
-                    *code = if *code == unknown as u32 {
-                        NOBODY
-                    } else {
-                        *code
-                    }
-                };
-                coded.codes.iter_mut().for_each(gone);
-            }
-            coded
-        };
-        let patterns = |which: usize| {
-            (part.patterns_col())
-                .map(|patterns| Ok(places(&patterns[which])))
-                .unwrap_or_else(|| self.patterns_of(view, super::part::FUNCTIONS[which]))
-        };
-        Ok(match key {
-            Grouping::Attribute(AttributeKey::ContentType) => Coded {
-                codes: vec![0; view.at.len()],
-                values: Values::Own(vec![
-                    crate::catalog::content_type_name(KINDS[view.kind]).into(),
-                ]),
-            },
-            Grouping::Attribute(AttributeKey::Sender) => places(&part.sender),
-            Grouping::Attribute(AttributeKey::Extension) => places(&part.extension),
-            Grouping::Attribute(AttributeKey::Completeness) => known(&part.completeness),
-            Grouping::Attribute(AttributeKey::Availability) => known(&part.availability),
-            Grouping::SubjectPattern => patterns(0)?,
-            Grouping::SubjectStart => patterns(1)?,
-            Grouping::FilePattern => patterns(2)?,
-            // L2: Use persisted SET_NUMBER=16 column when present; fall back safely on tail/corrupt blocks.
-            Grouping::SetNumber => (part.set_number_col())
-                .map(|sn| Ok(places(sn)))
-                .unwrap_or_else(|| self.patterns_of(view, crate::grouping::set_number))?,
-            Grouping::Attribute(AttributeKey::GroupName) => {
-                let lists: Vec<Vec<String>> = (part.groups.all.iter())
-                    .map(|groups| {
-                        let names = &self.plan.names;
-                        groups
-                            .iter()
-                            .filter_map(|group| names.get(group).cloned())
-                            .collect()
-                    })
-                    .collect();
-                let codes = (view.at.iter())
-                    .map(|&at| part.groups.place(at as usize))
-                    .map(|place| {
-                        if lists[place].is_empty() {
-                            NOBODY
-                        } else {
-                            place as u32
-                        }
-                    })
-                    .collect();
-                Coded {
-                    codes,
-                    values: Values::Lists(lists),
-                }
-            }
-            Grouping::ReleaseSet => self.sets(view),
-            Grouping::SetStatus => {
-                let mut coded = self.sets(view);
-                let status = |code: &mut u32| *code = u32::from(*code == NOBODY);
-                coded.codes.iter_mut().for_each(status);
-                coded.values = Values::Own(vec!["in_set".into(), "ungrouped".into()]);
-                coded
-            }
-            Grouping::Attribute(AttributeKey::SetTag) => {
-                let sets = self.sets(view);
-                let Values::Sets(each) = &sets.values else {
-                    return Ok(sets);
-                };
-                let all = self.tags()?;
-                let lists: Vec<Vec<String>> = (each.iter())
-                    .map(|sets| {
-                        let mut tags: Vec<String> = sets
-                            .iter()
-                            .filter_map(|set| all.get(set).cloned())
-                            .collect();
-                        tags.sort();
-                        tags.dedup();
-                        tags
-                    })
-                    .collect();
-                let codes = (sets.codes.iter())
-                    .map(|&code| match lists.get(code as usize) {
-                        Some(tags) if tagged && !tags.is_empty() => code,
-                        _ => NOBODY,
-                    })
-                    .collect();
-                Coded {
-                    codes,
-                    values: Values::Lists(lists),
-                }
-            }
-            Grouping::Day | Grouping::Month => {
-                let (offset, month) = (self.plan.offset, key == Grouping::Month);
-                let mut days: HashMap<i128, u32> = HashMap::new();
-                let mut values: Vec<Cow<'v, str>> = Vec::new();
-                let codes = (view.at.iter())
-                    .map(|&at| {
-                        let Some(date) = part.date.get(at as usize) else {
-                            return NOBODY;
-                        };
-                        let day = (i128::from(date) + i128::from(offset)).div_euclid(86_400);
-                        *days.entry(day).or_insert_with(|| {
-                            let value = calendar_key(date, offset, month);
-                            let place = values.iter().position(|other| *other == value);
-                            place.unwrap_or_else(|| {
-                                values.push(value.into());
-                                values.len() - 1
-                            }) as u32
-                        })
-                    })
-                    .collect();
-                Coded {
-                    codes,
-                    values: Values::Own(values),
-                }
-            }
-            Grouping::Age | Grouping::Size => {
-                let column = if key == Grouping::Age {
-                    &part.date
-                } else {
-                    &part.bytes
-                };
-                let ranges = key.ranges(self.plan.now);
-                let fits = |n: i64, (from, until): (Option<i64>, Option<i64>)| {
-                    from.is_none_or(|from| n >= from) && until.is_none_or(|until| n <= until)
-                };
-                let codes = (view.at.iter())
-                    .map(|&at| {
-                        (column.get(at as usize))
-                            .and_then(|n| ranges.iter().position(|range| fits(n, range.1)))
-                            .map_or(NOBODY, |place| place as u32)
-                    })
-                    .collect();
-                Coded {
-                    codes,
-                    values: Values::Own(ranges.iter().map(|range| range.0.into()).collect()),
-                }
-            }
-            Grouping::Attribute(_) | Grouping::Resolution | Grouping::Duration => {
-                return Err(persistence("the index can't group by this"));
-            }
-        })
-    }
-
-    /// The sets of each file that the user may see.
-    fn sets<'v>(&self, view: &View<'v>) -> Coded<'v> {
-        let (part, plan) = (view.part, &self.plan);
-        let mut lists: Vec<Vec<i64>> = (part.sets.all.iter())
-            .map(|sets| {
-                let shown = |set: &&i64| !plan.hidden_sets.contains(set);
-                sets.iter().filter(shown).copied().collect()
-            })
-            .collect();
-        let codes = (view.at.iter())
-            .map(|&at| {
-                let place = part.sets.place(at as usize);
-                let hidden = |set: &i64| plan.hidden_members.contains(&(view.file(at), *set));
-                let place = if !plan.hidden_members.is_empty() && lists[place].iter().any(hidden) {
-                    // This file has a list of its own.
-                    let left = lists[place]
-                        .iter()
-                        .filter(|set| !hidden(set))
-                        .copied()
-                        .collect();
-                    lists.push(left);
-                    lists.len() - 1
-                } else {
-                    place
-                };
-                if lists[place].is_empty() {
-                    NOBODY
-                } else {
-                    place as u32
-                }
-            })
-            .collect();
-        Coded {
-            codes,
-            values: Values::Sets(lists),
-        }
+        coded_as_with(
+            &self.plan,
+            view,
+            key,
+            tagged,
+            || self.tags(),
+            |v, pat| self.patterns_of(v, pat),
+        )
     }
 
     /// The size of a file itself, or else by its posts.
@@ -1283,7 +1397,16 @@ impl IndexedList<'_> {
     pub fn tally(
         &self,
         keys: &[Grouping],
+        sizer: Option<&mut Sizer<'_>>,
+    ) -> Result<Option<Counted>, ContractError> {
+        self.tally_with_limit(keys, sizer, DEFAULT_TALLY_MEMORY_BYTES)
+    }
+
+    pub(super) fn tally_with_limit(
+        &self,
+        keys: &[Grouping],
         mut sizer: Option<&mut Sizer<'_>>,
+        limit: usize,
     ) -> Result<Option<Counted>, ContractError> {
         if !keys.iter().all(|&key| can_group(key)) {
             return Ok(None);
@@ -1292,66 +1415,108 @@ impl IndexedList<'_> {
         if sizer.is_some() {
             columns = columns.with(Columns::POSTED);
         }
-        let mut total = 0;
+        let mut total = 0u64;
         let mut names = crate::catalog::senders::Names::default();
-        let mut found: Vec<Groups> = keys.iter().map(|_| Groups::default()).collect();
-        self.views(columns, |view| {
-            total += view.at.len() as u64;
-            let mut sizes = Vec::with_capacity(view.at.len());
-            for &at in &view.at {
-                sizes.push(match &mut sizer {
-                    Some(sizer) => self.size(view, at, sizer)?,
-                    None => (view.part.bytes.get(at as usize), None),
-                });
-            }
+        let mut check = || check_wanted(self.db);
+        let groups = || {
+            keys.iter()
+                .map(|_| Groups {
+                    limit,
+                    ..Groups::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut found = groups();
+        let collect_dir = self
+            .index
+            .opt_flags
+            .membership_reuse
+            .load(Ordering::Relaxed)
+            && keys.len() == 1;
+        let mut dir_blocks: Option<HashMap<String, Vec<u32>>> = collect_dir.then(HashMap::new);
+        let scratch = self.index.scratch.get().cloned();
+
+        let reduce_view = |plan: &Plan,
+                           coded: Coded<'_>,
+                           key: Grouping,
+                           view: &View<'_>,
+                           sizes: &[(Option<i64>, Option<i64>)],
+                           names: &mut senders::Names,
+                           found: &mut Groups,
+                           dir_blocks: &mut Option<HashMap<String, Vec<u32>>>,
+                           check: &mut dyn FnMut() -> Result<(), ContractError>|
+         -> Result<(), ContractError> {
             let date = |row: usize| view.part.date.get(view.at[row] as usize);
-            for (&key, found) in keys.iter().zip(&mut found) {
+            {
                 let alias_key = key
                     .alias_key()
-                    .filter(|ak| self.plan.aliases.has_aliases_for(ak));
-                let coded = self.coded(view, key)?;
+                    .filter(|ak| plan.aliases.has_aliases_for(ak));
                 let newsgroups = key == Grouping::Attribute(AttributeKey::GroupName);
                 // The groups of each value in this block, found when the first file has it.
                 let mut places: Vec<Option<Vec<u32>>> = vec![None; coded.count()];
+                let mut block_keys: Vec<Option<Vec<String>>> = if dir_blocks.is_some() {
+                    vec![None; coded.count()]
+                } else {
+                    Vec::new()
+                };
                 for (row, &code) in coded.codes.iter().enumerate() {
                     let nobody;
                     let groups: &[u32] = if code == NOBODY {
+                        if let Some(map) = dir_blocks.as_mut() {
+                            let b = view.block as u32;
+                            if map.contains_key("null") || map.len() < MAX_BRANCH_DIR_BUCKETS {
+                                let entry = map.entry("null".to_owned()).or_default();
+                                if entry.last() != Some(&b) {
+                                    entry.push(b);
+                                }
+                            } else {
+                                *dir_blocks = None;
+                            }
+                        }
                         nobody = [found.place(None)];
                         &nobody
                     } else {
-                        places[code as usize].get_or_insert_with(|| match &coded.values {
+                        let slot = &mut places[code as usize];
+                        let first_time = slot.is_none();
+                        let gs = slot.get_or_insert_with(|| match &coded.values {
                             Values::Texts(texts) => {
                                 let raw = texts.text(code as usize);
                                 let text = if key == Grouping::Attribute(AttributeKey::Sender) {
                                     let base = names.observe(raw);
                                     match alias_key {
-                                        Some(ak) => self.plan.aliases.canonical(ak, base),
+                                        Some(ak) => plan.aliases.canonical(ak, base),
                                         None => base,
                                     }
                                 } else {
                                     match alias_key {
-                                        Some(ak) => self.plan.aliases.canonical(ak, raw),
+                                        Some(ak) => plan.aliases.canonical(ak, raw),
                                         None => raw,
                                     }
                                 };
+                                if let Some(bkeys) = block_keys.get_mut(code as usize) {
+                                    *bkeys = Some(vec![format!("v:{text}")]);
+                                }
                                 vec![found.place(Some(text))]
                             }
                             Values::Own(values) => {
                                 let raw = &values[code as usize];
                                 let text = match alias_key {
-                                    Some(ak) => self.plan.aliases.canonical(ak, raw),
+                                    Some(ak) => plan.aliases.canonical(ak, raw),
                                     None => raw,
                                 };
+                                if let Some(bkeys) = block_keys.get_mut(code as usize) {
+                                    *bkeys = Some(vec![format!("v:{text}")]);
+                                }
                                 vec![found.place(Some(text))]
                             }
                             Values::Lists(lists) => {
                                 let mut texts = lists[code as usize].clone();
                                 if newsgroups {
-                                    texts = self.plan.newsgroups.keep(texts);
+                                    texts = plan.newsgroups.keep(texts);
                                 }
                                 if let Some(ak) = alias_key {
                                     for t in &mut texts {
-                                        let c = self.plan.aliases.canonical(ak, t);
+                                        let c = plan.aliases.canonical(ak, t);
                                         if c != t.as_str() {
                                             *t = c.to_owned();
                                         }
@@ -1360,46 +1525,509 @@ impl IndexedList<'_> {
                                     texts.dedup();
                                 }
                                 if texts.is_empty() {
+                                    if let Some(bkeys) = block_keys.get_mut(code as usize) {
+                                        *bkeys = Some(vec!["null".to_owned()]);
+                                    }
                                     vec![found.place(None)]
                                 } else {
+                                    if let Some(bkeys) = block_keys.get_mut(code as usize) {
+                                        *bkeys =
+                                            Some(texts.iter().map(|t| format!("v:{t}")).collect());
+                                    }
                                     texts.iter().map(|text| found.place(Some(text))).collect()
                                 }
                             }
-                            Values::Sets(sets) => (sets[code as usize].iter())
-                                .map(|&set| found.place_of_set(set))
-                                .collect(),
-                        })
+                            Values::Sets(sets) => {
+                                if let Some(bkeys) = block_keys.get_mut(code as usize) {
+                                    *bkeys = Some(
+                                        sets[code as usize]
+                                            .iter()
+                                            .map(|&s| format!("set:{s}"))
+                                            .collect(),
+                                    );
+                                }
+                                (sets[code as usize].iter())
+                                    .map(|&set| found.place_of_set(set))
+                                    .collect()
+                            }
+                        });
+                        if first_time
+                            && let Some(map) = dir_blocks.as_mut()
+                            && let Some(Some(bkeys)) = block_keys.get(code as usize)
+                        {
+                            let b = view.block as u32;
+                            for bk in bkeys {
+                                if map.contains_key(bk) || map.len() < MAX_BRANCH_DIR_BUCKETS {
+                                    let entry = map.entry(bk.clone()).or_default();
+                                    if entry.last() != Some(&b) {
+                                        entry.push(b);
+                                    }
+                                } else {
+                                    *dir_blocks = None;
+                                    break;
+                                }
+                            }
+                        }
+                        gs
                     };
                     let (bytes, posted) = sizes[row];
                     for &group in groups {
                         found.add_at(group, bytes, posted, date(row));
                     }
                 }
-                found.maybe_spill(self.index.scratch.get().cloned())?;
+                found.maybe_spill(scratch.clone(), check)?;
             }
             Ok(())
-        })?;
+        };
+
+        let path = if self.plan.parent_masks.is_some() {
+            self.plan.path.last().map_or(&[][..], std::slice::from_ref)
+        } else {
+            &self.plan.path
+        };
+        let tag = Grouping::Attribute(AttributeKey::SetTag);
+        let needs_tags = keys.contains(&tag)
+            || path.iter().any(|(key, ..)| *key == tag)
+            || self
+                .plan
+                .selector
+                .as_ref()
+                .is_some_and(|e| uses(e, &|f| f == AttributeKey::SetTag))
+            || self
+                .plan
+                .rules
+                .iter()
+                .any(|r| uses(&r.test, &|f| f == AttributeKey::SetTag));
+        let uses_names = self
+            .plan
+            .selector
+            .as_ref()
+            .is_some_and(|e| uses(e, &is_name))
+            || self.plan.rules.iter().any(|r| uses(&r.test, &is_name));
+        let can_try_parallel = self
+            .index
+            .opt_flags
+            .parallel_reduction
+            .load(Ordering::Relaxed)
+            && !uses_names;
+        let mut all_masks = self.new_masks();
+        let mut remaining = None;
+        if can_try_parallel {
+            // needs() covers both the output and every path segment evaluated by workers.
+            let view_cols = path
+                .iter()
+                .fold(columns, |all, (key, ..)| all.with(needs(*key)));
+            let needs_patterns = view_cols.has(Columns::PATTERNS);
+            let needs_set_number = view_cols.has(Columns::SET_NUMBER);
+            let mut warm: Vec<WarmBlock> = Vec::new();
+            let mut cold: Vec<i64> = Vec::new();
+            let mut zone_skipped = 0u64;
+            let want_posted = sizer.is_some();
+            for block in 0..self.blocks.all.len() as i64 {
+                if block % CHECK_EVERY == 0 {
+                    check_wanted(self.db)?;
+                }
+                if let Some(presence) = &self.plan.branch_presence
+                    && !presence.may_contain(block as u32)
+                {
+                    continue;
+                }
+                let block_slice = self
+                    .plan
+                    .found
+                    .as_deref()
+                    .map(|found| slice_of(found, block));
+                if block_slice.is_some_and(<[i64]>::is_empty) {
+                    continue;
+                }
+                if let Some(Some(meta)) = self.blocks.metas.get(block as usize)
+                    && meta.can_skip(
+                        &self.blocks.all[block as usize],
+                        &self.plan.kinds,
+                        &self.plan.scope,
+                        self.plan.date,
+                        self.plan.size,
+                    )
+                {
+                    zone_skipped += 1;
+                    continue;
+                }
+                let mut block_parts = Vec::with_capacity(self.plan.kinds.len());
+                let mut is_warm = true;
+                let sign = &self.blocks.all[block as usize];
+                for &kind in &self.plan.kinds {
+                    if self
+                        .plan
+                        .parent_masks
+                        .as_ref()
+                        .is_some_and(|m| !m.contains_key(&(block, kind)))
+                    {
+                        continue;
+                    }
+                    // Known byte sizes need no POSTED projection, even in an unstored tail.
+                    let kind_cols = view_cols.without(Columns::POSTED);
+                    let kind_cols = match stores_names(kind) {
+                        true => kind_cols,
+                        false => kind_cols
+                            .without(Columns::PATTERNS)
+                            .without(Columns::SET_NUMBER),
+                    };
+                    let Some(cached) = self.index.cached_part(&self.blocks, block, kind, kind_cols)
+                    else {
+                        is_warm = false;
+                        break;
+                    };
+                    if let Some(part) = cached {
+                        if (!stores_names(kind) && (needs_patterns || needs_set_number))
+                            || (needs_patterns && part.patterns_col().is_none())
+                            || (needs_set_number && part.set_number_col().is_none())
+                            || (want_posted
+                                && (0..part.len()).any(|at| {
+                                    part.bytes.get(at).is_none()
+                                        && (!sign.is_near()
+                                            || !Columns(sign.stored).has(Columns::POSTED)
+                                            || part.posted_col().and_then(|p| p.get(at)).is_none())
+                                }))
+                        {
+                            is_warm = false;
+                            break;
+                        }
+                        block_parts.push((kind, part));
+                    }
+                }
+                if is_warm {
+                    warm.push((block, block_parts));
+                } else {
+                    cold.push(block);
+                }
+            }
+
+            if warm.len() >= PARALLEL_MIN_BLOCKS {
+                remaining = Some(cold);
+                check_wanted(self.db)?;
+                if zone_skipped > 0 {
+                    self.index
+                        .telemetry
+                        .blocks_skipped_zone_map
+                        .fetch_add(zone_skipped, Ordering::Relaxed);
+                }
+                let plan = &self.plan;
+                let preloaded_tags = if needs_tags { Some(self.tags()?) } else { None };
+                let telemetry = &self.index.telemetry;
+                let collect_masks = all_masks.is_some();
+                #[cfg(test)]
+                let parallel_blocks = &self.index.parallel_blocks;
+                let partials = reduce_parallel(self.db, &warm, |slice, cancelled| {
+                    let get_tags = || -> Result<&HashMap<i64, String>, ContractError> {
+                        preloaded_tags.ok_or_else(|| persistence("tags not preloaded"))
+                    };
+                    fn no_patterns<'v>(
+                        _v: &View<'v>,
+                        _p: super::part::NamePattern,
+                    ) -> Result<Coded<'v>, ContractError> {
+                        Err(persistence(
+                            "pattern fallback unavailable in parallel worker",
+                        ))
+                    }
+                    let mut w_total = 0u64;
+                    let mut w_names = senders::Names::default();
+                    let mut w_groups = groups();
+                    let mut check_worker = || {
+                        if cancelled.load(Ordering::Relaxed) {
+                            return Err(persistence("tally cancelled"));
+                        }
+                        Ok(())
+                    };
+                    let mut w_dir = collect_dir.then(HashMap::new);
+                    let mut w_masks: Option<BlockMaskMap> = collect_masks.then(HashMap::new);
+                    let mut w_matched = 0u64;
+                    for (block, parts) in slice {
+                        check_worker()?;
+                        #[cfg(test)]
+                        parallel_blocks.fetch_add(1, Ordering::Relaxed);
+                        let block = *block;
+                        telemetry.blocks_loaded.fetch_add(1, Ordering::Relaxed);
+                        let block_slice = plan.found.as_deref().map(|found| slice_of(found, block));
+                        for (kind, part) in parts {
+                            let kind = *kind;
+                            let test_text_pure =
+                                |v: &View<'_>, f: AttributeKey, test: &NameTest, t: bool| {
+                                    if is_name(f) {
+                                        return Err(persistence(
+                                            "name predicate unavailable in parallel worker",
+                                        ));
+                                    }
+                                    test_text_non_name(v, f, test, t, |vv, kk| {
+                                        coded_as_with(plan, vv, kk, true, get_tags, no_patterns)
+                                    })
+                                };
+                            let test_fn = |v: &View<'_>, e: &MemberExpr, t: bool| {
+                                test_with(v, e, t, test_text_pure)
+                            };
+                            let parent_mask =
+                                plan.parent_masks.as_ref().map(|m| m.get(&(block, kind)));
+                            if matches!(parent_mask, Some(None)) {
+                                continue;
+                            }
+                            let mut initial_at = match block_slice {
+                                Some(cands) => super::mask::intersect_sorted_candidates(
+                                    block * BLOCK,
+                                    part.len(),
+                                    |i| part.id(i),
+                                    cands,
+                                ),
+                                None => (0..part.len() as u32).collect(),
+                            };
+                            if let Some(Some(mask)) = parent_mask {
+                                initial_at.retain(|&at| mask.contains(part.id(at as usize) as u16));
+                            }
+                            if initial_at.is_empty() {
+                                continue;
+                            }
+                            let view = if matches!(parent_mask, Some(Some(_))) {
+                                let mut view = View {
+                                    at: initial_at,
+                                    part,
+                                    block,
+                                    kind,
+                                };
+                                if let Some(last) = plan.path.last() {
+                                    select_path_segment_with(plan, &mut view, last, |v, k| {
+                                        coded_as_with(
+                                            plan,
+                                            v,
+                                            k,
+                                            plan.tagged,
+                                            get_tags,
+                                            no_patterns,
+                                        )
+                                    })?;
+                                }
+                                view
+                            } else {
+                                select_with(
+                                    plan,
+                                    View {
+                                        at: initial_at,
+                                        part,
+                                        block,
+                                        kind,
+                                    },
+                                    |v, k| {
+                                        coded_as_with(
+                                            plan,
+                                            v,
+                                            k,
+                                            plan.tagged,
+                                            get_tags,
+                                            no_patterns,
+                                        )
+                                    },
+                                    test_fn,
+                                )?
+                            };
+                            if view.at.is_empty() {
+                                continue;
+                            }
+                            if let Some(map) = &mut w_masks {
+                                w_matched += view.at.len() as u64;
+                                if w_matched <= MAX_MASK_MATCHED_ROWS {
+                                    let offsets: Vec<u16> = view
+                                        .at
+                                        .iter()
+                                        .map(|&at| view.part.id(at as usize) as u16)
+                                        .collect();
+                                    map.insert(
+                                        (block, kind),
+                                        BlockMask::from_sorted_offsets(offsets),
+                                    );
+                                } else {
+                                    w_masks = None;
+                                }
+                            }
+                            let mut sizes = Vec::with_capacity(view.at.len());
+                            for &at in &view.at {
+                                let bytes = view.part.bytes.get(at as usize);
+                                let posted = if want_posted && bytes.is_none() {
+                                    view.part
+                                        .posted_col()
+                                        .and_then(|p| p.get(at as usize))
+                                        .filter(|&v| v >= 0)
+                                } else {
+                                    None
+                                };
+                                sizes.push((bytes, posted));
+                            }
+                            w_total += view.at.len() as u64;
+                            for (&key, group) in keys.iter().zip(&mut w_groups) {
+                                let coded = coded_as_with(
+                                    plan,
+                                    &view,
+                                    key,
+                                    plan.tagged,
+                                    get_tags,
+                                    no_patterns,
+                                )?;
+                                reduce_view(
+                                    plan,
+                                    coded,
+                                    key,
+                                    &view,
+                                    &sizes,
+                                    &mut w_names,
+                                    group,
+                                    &mut w_dir,
+                                    &mut check_worker,
+                                )?;
+                            }
+                        }
+                    }
+                    Ok((w_total, w_names, w_groups, w_dir, w_masks, w_matched))
+                })?;
+                let mut total_matched = 0u64;
+                for (w_total, w_names, w_groups, w_dir, w_masks, w_matched) in partials {
+                    check_wanted(self.db)?;
+                    total += w_total;
+                    names.merge(w_names, &mut check)?;
+                    for (dst, src) in found.iter_mut().zip(w_groups) {
+                        dst.merge(src, scratch.clone(), &mut check)?;
+                    }
+                    match (&mut dir_blocks, w_dir) {
+                        (Some(dst), Some(src)) => {
+                            for (i, (k, mut v)) in src.into_iter().enumerate() {
+                                if i > 0 && i.is_multiple_of(4096) {
+                                    check()?;
+                                }
+                                if !dst.contains_key(&k) && dst.len() >= MAX_BRANCH_DIR_BUCKETS {
+                                    dir_blocks = None;
+                                    break;
+                                }
+                                dst.entry(k).or_default().append(&mut v);
+                            }
+                        }
+                        _ => dir_blocks = None,
+                    }
+                    match (&mut all_masks, w_masks) {
+                        (Some(dst), Some(src)) => {
+                            total_matched += w_matched;
+                            if total_matched <= MAX_MASK_MATCHED_ROWS {
+                                dst.extend(src);
+                            } else {
+                                all_masks = None;
+                            }
+                        }
+                        _ => all_masks = None,
+                    }
+                }
+                list_jobs::read(total);
+            }
+        }
+
+        let matched = total;
+        let mut reduce_cold = |view: &View<'_>| {
+            let mut sizes = Vec::with_capacity(view.at.len());
+            for &at in &view.at {
+                sizes.push(match &mut sizer {
+                    Some(sizer) => self.size(view, at, sizer)?,
+                    None => (view.part.bytes.get(at as usize), None),
+                });
+            }
+            total += view.at.len() as u64;
+            for (&key, group) in keys.iter().zip(&mut found) {
+                let coded = self.coded(view, key)?;
+                reduce_view(
+                    &self.plan,
+                    coded,
+                    key,
+                    view,
+                    &sizes,
+                    &mut names,
+                    group,
+                    &mut dir_blocks,
+                    &mut check,
+                )?;
+            }
+            Ok(())
+        };
+        match remaining {
+            Some(cold) => self.scan_views(
+                columns,
+                cold.into_iter(),
+                &mut all_masks,
+                matched,
+                &mut reduce_cold,
+            )?,
+            None => self.scan_views(
+                columns,
+                0..self.blocks.all.len() as i64,
+                &mut all_masks,
+                matched,
+                &mut reduce_cold,
+            )?,
+        }
+        list_jobs::arrange();
         let mut buckets = Vec::new();
         for (&key, found) in keys.iter().zip(found) {
             let alias_key = key
                 .alias_key()
                 .filter(|ak| self.plan.aliases.has_aliases_for(ak));
-            let mut level = found.buckets(self.db, key, (self.plan.now, self.plan.offset))?;
-            if key == Grouping::Attribute(AttributeKey::Sender) {
-                for bucket in &mut level {
+            let mut level =
+                found.buckets(self.db, key, (self.plan.now, self.plan.offset), &mut check)?;
+            for (i, bucket) in level.iter_mut().enumerate() {
+                if i > 0 && i.is_multiple_of(4096) {
+                    check()?;
+                }
+                if key == Grouping::Attribute(AttributeKey::Sender) {
                     bucket.label = alias_key
                         .and_then(|ak| self.plan.aliases.label(ak, &bucket.label))
                         .map(str::to_owned)
                         .unwrap_or_else(|| names.label(&bucket.label).to_owned());
+                } else if let Some(ak) = alias_key
+                    && let Some(label) = self.plan.aliases.label(ak, &bucket.label)
+                {
+                    bucket.label = label.to_owned();
                 }
-            } else if let Some(ak) = alias_key {
-                for bucket in &mut level {
-                    if let Some(label) = self.plan.aliases.label(ak, &bucket.label) {
-                        bucket.label = label.to_owned();
-                    }
+                if (alias_key.is_some() || key == Grouping::Attribute(AttributeKey::Sender))
+                    && bucket.value.is_some()
+                {
+                    bucket.predicate = crate::catalog::grouped::alias_predicate_with(
+                        key,
+                        bucket.value.as_deref(),
+                        bucket.latest,
+                        self.plan.now,
+                        self.plan.offset,
+                        &self.plan.aliases,
+                        Some(&names),
+                    );
                 }
             }
             buckets.push(level);
+        }
+        let mut directory = None;
+        if let Some(raw_dir) = dir_blocks {
+            let mut dir = BranchDirectory::new(MAX_BRANCH_DIR_BYTES);
+            let total_blocks = self.blocks.all.len();
+            for (i, (k, blocks)) in raw_dir.into_iter().enumerate() {
+                if i > 0 && i.is_multiple_of(4096) {
+                    check_wanted(self.db)?;
+                }
+                dir.insert(k, BlockPresence::from_blocks(blocks, total_blocks));
+            }
+            directory = Some(dir);
+        }
+        check()?;
+        self.publish_masks(all_masks);
+        if let Some(dir) = directory {
+            self.index.store_branch_dir(
+                (
+                    self.plan.spec_key,
+                    level_tag(keys[0]),
+                    self.plan.catalog_revision,
+                    self.plan.policy_generation,
+                    self.plan.aliases.generation(),
+                ),
+                dir,
+            );
         }
         Ok(Some((total, buckets)))
     }
@@ -1469,8 +2097,10 @@ impl IndexedList<'_> {
         else {
             return Ok(None);
         };
+        let mut matched_total = 0;
         let mut next: BinaryHeap<(u8, i64, i64)> = BinaryHeap::new();
         self.views(Columns::FIRST, |view| {
+            matched_total += view.at.len() as u64;
             for &at in &view.at {
                 let place = place(number(view, at), view.file(at));
                 if after.is_some_and(|after| place <= after) {
@@ -1504,6 +2134,7 @@ impl IndexedList<'_> {
                 id,
             });
         Ok(Some(IdPage {
+            total: after.is_none().then_some(matched_total),
             ids: page.into_iter().map(|(_, _, id)| id).collect(),
             next: last,
         }))
@@ -1550,17 +2181,31 @@ impl IndexedList<'_> {
                     Values::Own(values) => (values.iter())
                         .map(|value| (Some(value.to_string()), None))
                         .collect(),
-                    Values::Lists(lists) => (lists.iter())
-                        .map(|list_of| {
-                            let mut texts = list_of.clone();
-                            if key == Grouping::Attribute(AttributeKey::GroupName) {
-                                texts = self.plan.newsgroups.keep(texts);
-                            }
-                            texts.sort();
-                            texts.dedup();
-                            ((!texts.is_empty()).then(|| texts.join(", ")), None)
-                        })
-                        .collect(),
+                    Values::Lists(lists) => {
+                        let alias_key = key
+                            .alias_key()
+                            .filter(|ak| self.plan.aliases.has_aliases_for(ak));
+                        lists
+                            .iter()
+                            .map(|list_of| {
+                                let mut texts = list_of.clone();
+                                if key == Grouping::Attribute(AttributeKey::GroupName) {
+                                    texts = self.plan.newsgroups.keep(texts);
+                                }
+                                if let Some(ak) = alias_key {
+                                    for t in &mut texts {
+                                        let c = self.plan.aliases.canonical(ak, t);
+                                        if c != t.as_str() {
+                                            *t = c.to_owned();
+                                        }
+                                    }
+                                }
+                                texts.sort();
+                                texts.dedup();
+                                ((!texts.is_empty()).then(|| texts.join(", ")), None)
+                            })
+                            .collect()
+                    }
                     Values::Sets(sets) => (sets.iter())
                         .map(|sets| {
                             let set = sets.first().copied();
@@ -1602,6 +2247,508 @@ impl IndexedList<'_> {
     }
 }
 
+/// Pure-memory helpers shared between sequential and parallel `IndexedList` evaluation.
+fn select_path_segment_with<'v>(
+    plan: &Plan,
+    view: &mut View<'v>,
+    (key, value, set): &(Grouping, Option<String>, Option<SetId>),
+    coded_fn: impl Fn(&View<'v>, Grouping) -> Result<Coded<'v>, ContractError>,
+) -> Result<(), ContractError> {
+    if view.at.is_empty() {
+        return Ok(());
+    }
+    let alias_key = key
+        .alias_key()
+        .filter(|ak| plan.aliases.has_aliases_for(ak));
+    let coded = coded_fn(view, *key)?;
+    let fits: Vec<bool> = match &coded.values {
+        Values::Texts(texts) if *key == Grouping::Attribute(AttributeKey::Sender) => {
+            let wanted_canon = value
+                .as_deref()
+                .map(|v| plan.aliases.canonical("sender", v));
+            let cached_keys = view.part.sender_keys();
+            (0..texts.count())
+                .map(|i| {
+                    let base = cached_keys[i].as_str();
+                    let canon = match alias_key {
+                        Some(ak) => plan.aliases.canonical(ak, base),
+                        None => base,
+                    };
+                    Some(canon) == wanted_canon
+                })
+                .collect()
+        }
+        Values::Texts(texts) => {
+            let wanted_canon = value.as_deref().map(|v| match alias_key {
+                Some(ak) => plan.aliases.canonical(ak, v),
+                None => v,
+            });
+            (0..texts.count())
+                .map(|place| {
+                    let raw = texts.text(place);
+                    let canon = match alias_key {
+                        Some(ak) => plan.aliases.canonical(ak, raw),
+                        None => raw,
+                    };
+                    Some(canon) == wanted_canon
+                })
+                .collect()
+        }
+        Values::Own(values) => {
+            let wanted_canon = value.as_deref().map(|v| match alias_key {
+                Some(ak) => plan.aliases.canonical(ak, v),
+                None => v,
+            });
+            (values.iter())
+                .map(|own| {
+                    let canon = match alias_key {
+                        Some(ak) => plan.aliases.canonical(ak, own),
+                        None => &**own,
+                    };
+                    Some(canon) == wanted_canon
+                })
+                .collect()
+        }
+        Values::Lists(lists) => {
+            let wanted_canon = value.as_deref().map(|v| match alias_key {
+                Some(ak) => plan.aliases.canonical(ak, v),
+                None => v,
+            });
+            (lists.iter())
+                .map(|list| {
+                    wanted_canon.is_some_and(|wanted| {
+                        list.iter().any(|item| match alias_key {
+                            Some(ak) => plan.aliases.canonical(ak, item) == wanted,
+                            None => item == wanted,
+                        })
+                    })
+                })
+                .collect()
+        }
+        Values::Sets(sets) => (sets.iter())
+            .map(|sets| set.is_some_and(|set| sets.contains(&set.get())))
+            .collect(),
+    };
+    let nobody = match coded.values {
+        Values::Sets(_) => set.is_none(),
+        _ => value.is_none(),
+    };
+    let mut codes = coded.codes.iter();
+    view.at.retain(|_| match codes.next() {
+        Some(&NOBODY) | None => nobody,
+        Some(&code) => fits[code as usize],
+    });
+    Ok(())
+}
+
+fn select_with<'v>(
+    plan: &Plan,
+    mut view: View<'v>,
+    coded_fn: impl Fn(&View<'v>, Grouping) -> Result<Coded<'v>, ContractError>,
+    test_fn: impl Fn(&View<'v>, &MemberExpr, bool) -> Result<Vec<u8>, ContractError>,
+) -> Result<View<'v>, ContractError> {
+    let part = view.part;
+    let inside: Vec<bool> = (part.groups.all.iter())
+        .map(|groups| {
+            plan.max_crosspost_groups
+                .is_none_or(|limit| groups.len() <= limit)
+                && groups.iter().any(|group| plan.scope.contains(group))
+        })
+        .collect();
+    view.at.retain(|&at| inside[part.groups.place(at as usize)]);
+    if plan.complete_only {
+        let known = |at: &u32| part.completeness.get(*at as usize) != Some("known_incomplete");
+        view.at.retain(known);
+    }
+    let first = view.block * BLOCK;
+    let hidden = slice_of(&plan.hidden, view.block);
+    if !hidden.is_empty() {
+        let listed = |at: &u32| hidden.binary_search(&(first + part.id(*at as usize)));
+        view.at.retain(|at| listed(at).is_err());
+    }
+    for segment in &plan.path {
+        select_path_segment_with(plan, &mut view, segment, &coded_fn)?;
+    }
+    if let Some(selector) = &plan.selector {
+        let mut results = test_fn(&view, selector, plan.tagged)?.into_iter();
+        view.at.retain(|_| results.next() == Some(YES));
+    }
+    for rule in &plan.rules {
+        if view.at.is_empty() {
+            return Ok(view);
+        }
+        let mut results = test_fn(&view, &rule.test, true)?.into_iter();
+        let mut gone = Vec::new();
+        for &at in &view.at {
+            gone.push(results.next() == Some(YES) && !rule.except.contains(&view.file(at)));
+        }
+        let mut gone = gone.into_iter();
+        view.at.retain(|_| gone.next() == Some(false));
+    }
+    Ok(view)
+}
+
+fn test_with<'v>(
+    view: &View<'v>,
+    expr: &MemberExpr,
+    tagged: bool,
+    text_fn: impl Fn(&View<'v>, AttributeKey, &NameTest, bool) -> Result<Vec<u8>, ContractError> + Copy,
+) -> Result<Vec<u8>, ContractError> {
+    let (all, start, and) = match expr {
+        MemberExpr::Leaf(leaf) => return test_leaf_with(view, leaf, tagged, text_fn),
+        MemberExpr::Not(inner) => {
+            let mut results = test_with(view, inner, tagged, text_fn)?;
+            results
+                .iter_mut()
+                .for_each(|result| *result = YES - *result);
+            return Ok(results);
+        }
+        MemberExpr::And(all) => (all, YES, true),
+        MemberExpr::Or(any) => (any, NO, false),
+    };
+    let mut results = vec![start; view.at.len()];
+    for names in [false, true] {
+        for expr in all.iter().filter(|expr| uses(expr, &is_name) == names) {
+            if results.iter().all(|&result| result == YES - start) {
+                return Ok(results);
+            }
+            for (result, one) in results
+                .iter_mut()
+                .zip(test_with(view, expr, tagged, text_fn)?)
+            {
+                *result = if and {
+                    one.min(*result)
+                } else {
+                    one.max(*result)
+                };
+            }
+        }
+    }
+    Ok(results)
+}
+
+fn test_leaf_with<'v>(
+    view: &View<'v>,
+    leaf: &FieldPredicate,
+    tagged: bool,
+    text_fn: impl Fn(&View<'v>, AttributeKey, &NameTest, bool) -> Result<Vec<u8>, ContractError>,
+) -> Result<Vec<u8>, ContractError> {
+    use FieldPredicate::*;
+    let yes = |yes: bool| if yes { YES } else { NO };
+    let same = |result: u8| Ok(vec![result; view.at.len()]);
+    let numbers = |field: AttributeKey, test: &dyn Fn(i64) -> bool| {
+        let column = match field {
+            AttributeKey::PostDateUtc => &view.part.date,
+            AttributeKey::SizeBytes => &view.part.bytes,
+            _ => return vec![UNKNOWN; view.at.len()],
+        };
+        (view.at.iter())
+            .map(|&at| column.get(at as usize).map_or(UNKNOWN, |n| yes(test(n))))
+            .collect()
+    };
+    match leaf {
+        GteI64 { field, value } => Ok(numbers(*field, &|n| n >= *value)),
+        LteI64 { field, value } => Ok(numbers(*field, &|n| n <= *value)),
+        Eq { field, .. } if field.is_numeric() => Ok(numbers(*field, &|_| false)),
+        IsNotApplicable { .. } | HasConflict { .. } => same(NO),
+        IsUnknown { field } if field.is_numeric() => {
+            let known = numbers(*field, &|_| true);
+            Ok(known
+                .into_iter()
+                .map(|known| yes(known == UNKNOWN))
+                .collect())
+        }
+        IsUnknown { field } => {
+            let any = NameTest::Equals(String::new());
+            let known = text_fn(view, *field, &any, tagged)?;
+            Ok(known
+                .into_iter()
+                .map(|known| yes(known == UNKNOWN))
+                .collect())
+        }
+        Eq { field, value } => text_fn(view, *field, &NameTest::Equals(value.clone()), tagged),
+        Contains { field, value } => {
+            text_fn(view, *field, &NameTest::Contains(value.clone()), tagged)
+        }
+        Matches { field, value } => {
+            text_fn(view, *field, &NameTest::Matches(value.clone()), tagged)
+        }
+        NoneInCollection { field, value } => {
+            let test = NameTest::Equals(value.clone());
+            let mut results = text_fn(view, *field, &test, tagged)?;
+            results
+                .iter_mut()
+                .for_each(|result| *result = YES - *result);
+            Ok(results)
+        }
+    }
+}
+
+fn test_text_non_name<'v>(
+    view: &View<'v>,
+    field: AttributeKey,
+    test: &NameTest,
+    tagged: bool,
+    coded_fn: impl Fn(&View<'v>, Grouping) -> Result<Coded<'v>, ContractError>,
+) -> Result<Vec<u8>, ContractError> {
+    if field == AttributeKey::SetTag && !tagged {
+        return Ok(vec![UNKNOWN; view.at.len()]);
+    }
+    let pattern = match test {
+        NameTest::Matches(text) => Some(Pattern::parse(text)?),
+        _ => None,
+    };
+    let sender = match test {
+        NameTest::Equals(value) if field == AttributeKey::Sender => {
+            Some(crate::catalog::senders::key(value))
+        }
+        _ => None,
+    };
+    let fits = |text: &str| match (test, &pattern) {
+        (NameTest::Equals(value), _) => match &sender {
+            Some(key) => crate::catalog::senders::key(text) == *key,
+            None => text == value,
+        },
+        (NameTest::Contains(value), _) => text.contains(value.as_str()),
+        (_, Some(pattern)) => pattern.matches(text),
+        _ => false,
+    };
+    let coded = coded_fn(view, Grouping::Attribute(field))?;
+    const OPEN: u8 = 9;
+    let mut known = vec![OPEN; coded.count()];
+    Ok((coded.codes.iter())
+        .map(|&code| {
+            if code == NOBODY {
+                return UNKNOWN;
+            }
+            let place = code as usize;
+            if known[place] == OPEN {
+                known[place] = if match &coded.values {
+                    Values::Texts(texts) => fits(texts.text(place)),
+                    Values::Own(values) => fits(&values[place]),
+                    Values::Lists(lists) => lists[place].iter().any(|text| fits(text)),
+                    Values::Sets(_) => false,
+                } {
+                    YES
+                } else {
+                    NO
+                };
+            }
+            known[place]
+        })
+        .collect())
+}
+
+fn coded_as_with<'v, 't>(
+    plan: &Plan,
+    view: &View<'v>,
+    key: Grouping,
+    tagged: bool,
+    tags_fn: impl FnOnce() -> Result<&'t HashMap<i64, String>, ContractError>,
+    patterns_fn: impl FnOnce(&View<'v>, super::part::NamePattern) -> Result<Coded<'v>, ContractError>,
+) -> Result<Coded<'v>, ContractError> {
+    let part = view.part;
+    let places = |texts: &'v super::columns::Texts| Coded {
+        codes: (view.at.iter())
+            .map(|&at| {
+                texts
+                    .place(at as usize)
+                    .map_or(NOBODY, |place| place as u32)
+            })
+            .collect(),
+        values: Values::Texts(texts),
+    };
+    let known = |texts: &'v super::columns::Texts| {
+        let mut coded = places(texts);
+        if let Some(unknown) = (0..texts.count()).find(|&p| texts.text(p) == "unknown") {
+            let gone = |code: &mut u32| {
+                *code = if *code == unknown as u32 {
+                    NOBODY
+                } else {
+                    *code
+                }
+            };
+            coded.codes.iter_mut().for_each(gone);
+        }
+        coded
+    };
+    Ok(match key {
+        Grouping::Attribute(AttributeKey::ContentType) => Coded {
+            codes: vec![0; view.at.len()],
+            values: Values::Own(vec![
+                crate::catalog::content_type_name(KINDS[view.kind]).into(),
+            ]),
+        },
+        Grouping::Attribute(AttributeKey::Sender) => places(&part.sender),
+        Grouping::Attribute(AttributeKey::Extension) => places(&part.extension),
+        Grouping::Attribute(AttributeKey::Completeness) => known(&part.completeness),
+        Grouping::Attribute(AttributeKey::Availability) => known(&part.availability),
+        Grouping::SubjectPattern => match part.patterns_col() {
+            Some(patterns) => places(&patterns[0]),
+            None => patterns_fn(view, super::part::FUNCTIONS[0])?,
+        },
+        Grouping::SubjectStart => match part.patterns_col() {
+            Some(patterns) => places(&patterns[1]),
+            None => patterns_fn(view, super::part::FUNCTIONS[1])?,
+        },
+        Grouping::FilePattern => match part.patterns_col() {
+            Some(patterns) => places(&patterns[2]),
+            None => patterns_fn(view, super::part::FUNCTIONS[2])?,
+        },
+        Grouping::SetNumber => match part.set_number_col() {
+            Some(sn) => places(sn),
+            None => patterns_fn(view, crate::grouping::set_number)?,
+        },
+        Grouping::Attribute(AttributeKey::GroupName) => {
+            let lists: Vec<Vec<String>> = (part.groups.all.iter())
+                .map(|groups| {
+                    let names = &plan.names;
+                    groups
+                        .iter()
+                        .filter_map(|group| names.get(group).cloned())
+                        .collect()
+                })
+                .collect();
+            let codes = (view.at.iter())
+                .map(|&at| part.groups.place(at as usize))
+                .map(|place| {
+                    if lists[place].is_empty() {
+                        NOBODY
+                    } else {
+                        place as u32
+                    }
+                })
+                .collect();
+            Coded {
+                codes,
+                values: Values::Lists(lists),
+            }
+        }
+        Grouping::ReleaseSet => sets_with(plan, view),
+        Grouping::SetStatus => {
+            let mut coded = sets_with(plan, view);
+            let status = |code: &mut u32| *code = u32::from(*code == NOBODY);
+            coded.codes.iter_mut().for_each(status);
+            coded.values = Values::Own(vec!["in_set".into(), "ungrouped".into()]);
+            coded
+        }
+        Grouping::Attribute(AttributeKey::SetTag) => {
+            let sets = sets_with(plan, view);
+            let Values::Sets(each) = &sets.values else {
+                return Ok(sets);
+            };
+            let all = tags_fn()?;
+            let lists: Vec<Vec<String>> = (each.iter())
+                .map(|sets| {
+                    let mut tags: Vec<String> = sets
+                        .iter()
+                        .filter_map(|set| all.get(set).cloned())
+                        .collect();
+                    tags.sort();
+                    tags.dedup();
+                    tags
+                })
+                .collect();
+            let codes = (sets.codes.iter())
+                .map(|&code| match lists.get(code as usize) {
+                    Some(tags) if tagged && !tags.is_empty() => code,
+                    _ => NOBODY,
+                })
+                .collect();
+            Coded {
+                codes,
+                values: Values::Lists(lists),
+            }
+        }
+        Grouping::Day | Grouping::Month => {
+            let (offset, month) = (plan.offset, key == Grouping::Month);
+            let mut days: HashMap<i128, u32> = HashMap::new();
+            let mut values: Vec<Cow<'v, str>> = Vec::new();
+            let codes = (view.at.iter())
+                .map(|&at| {
+                    let Some(date) = part.date.get(at as usize) else {
+                        return NOBODY;
+                    };
+                    let day = (i128::from(date) + i128::from(offset)).div_euclid(86_400);
+                    *days.entry(day).or_insert_with(|| {
+                        let value = calendar_key(date, offset, month);
+                        let place = values.iter().position(|other| *other == value);
+                        place.unwrap_or_else(|| {
+                            values.push(value.into());
+                            values.len() - 1
+                        }) as u32
+                    })
+                })
+                .collect();
+            Coded {
+                codes,
+                values: Values::Own(values),
+            }
+        }
+        Grouping::Age | Grouping::Size => {
+            let column = if key == Grouping::Age {
+                &part.date
+            } else {
+                &part.bytes
+            };
+            let ranges = key.ranges(plan.now);
+            let fits = |n: i64, (from, until): (Option<i64>, Option<i64>)| {
+                from.is_none_or(|from| n >= from) && until.is_none_or(|until| n <= until)
+            };
+            let codes = (view.at.iter())
+                .map(|&at| {
+                    (column.get(at as usize))
+                        .and_then(|n| ranges.iter().position(|range| fits(n, range.1)))
+                        .map_or(NOBODY, |place| place as u32)
+                })
+                .collect();
+            Coded {
+                codes,
+                values: Values::Own(ranges.iter().map(|range| range.0.into()).collect()),
+            }
+        }
+        Grouping::Attribute(_) | Grouping::Resolution | Grouping::Duration => {
+            return Err(persistence("the index can't group by this"));
+        }
+    })
+}
+
+fn sets_with<'v>(plan: &Plan, view: &View<'v>) -> Coded<'v> {
+    let part = view.part;
+    let mut lists: Vec<Vec<i64>> = (part.sets.all.iter())
+        .map(|sets| {
+            let shown = |set: &&i64| !plan.hidden_sets.contains(set);
+            sets.iter().filter(shown).copied().collect()
+        })
+        .collect();
+    let codes = (view.at.iter())
+        .map(|&at| {
+            let place = part.sets.place(at as usize);
+            let hidden = |set: &i64| plan.hidden_members.contains(&(view.file(at), *set));
+            let place = if !plan.hidden_members.is_empty() && lists[place].iter().any(hidden) {
+                let left = lists[place]
+                    .iter()
+                    .filter(|set| !hidden(set))
+                    .copied()
+                    .collect();
+                lists.push(left);
+                lists.len() - 1
+            } else {
+                place
+            };
+            if lists[place].is_empty() {
+                NOBODY
+            } else {
+                place as u32
+            }
+        })
+        .collect();
+    Coded {
+        codes,
+        values: Values::Sets(lists),
+    }
+}
+
 /// The part of a sorted list that is in a block.
 fn slice_of(files: &[i64], block: i64) -> &[i64] {
     let from = files.partition_point(|&file| file < block * BLOCK);
@@ -1621,6 +2768,7 @@ struct Groups {
     names: Vec<(Option<Arc<str>>, Option<i64>)>,
     tallies: Vec<Tally>,
     approx_bytes: usize,
+    limit: usize,
     spilled: Option<ExactTally>,
 }
 
@@ -1666,8 +2814,9 @@ impl Groups {
     fn maybe_spill(
         &mut self,
         scratch: Option<Arc<crate::catalog::resources::ScratchSpace>>,
+        check: &mut dyn FnMut() -> Result<(), ContractError>,
     ) -> Result<(), ContractError> {
-        let limit = DEFAULT_TALLY_MEMORY_BYTES;
+        let limit = self.limit;
         if self.approx_bytes < limit && self.spilled.is_none() {
             return Ok(());
         }
@@ -1683,7 +2832,10 @@ impl Groups {
         self.sets.clear();
         self.nobody = None;
         self.approx_bytes = 0;
-        for ((name, set), tally) in old_names.into_iter().zip(old_tallies) {
+        for (i, ((name, set), tally)) in old_names.into_iter().zip(old_tallies).enumerate() {
+            if i > 0 && i.is_multiple_of(4096) {
+                check()?;
+            }
             let key = match (set, name) {
                 (Some(id), _) => TallyKey::Set(id),
                 (None, Some(text)) => TallyKey::Text(text.to_string()),
@@ -1704,17 +2856,64 @@ impl Groups {
         Ok(())
     }
 
+    fn merge(
+        &mut self,
+        mut other: Self,
+        scratch: Option<Arc<crate::catalog::resources::ScratchSpace>>,
+        check: &mut dyn FnMut() -> Result<(), ContractError>,
+    ) -> Result<(), ContractError> {
+        if self.spilled.is_some() || other.spilled.is_some() {
+            if self.approx_bytes > 0 || self.spilled.is_none() {
+                self.approx_bytes = self.limit;
+                self.maybe_spill(scratch.clone(), check)?;
+            }
+            if other.approx_bytes > 0 || other.spilled.is_none() {
+                other.approx_bytes = other.limit;
+                other.maybe_spill(scratch.clone(), check)?;
+            }
+            let dst = self
+                .spilled
+                .get_or_insert_with(|| ExactTally::new(self.limit, scratch));
+            if let Some(src) = other.spilled.take() {
+                src.finish_each(check, |k, e| dst.merge_entry(k, e))?;
+            }
+            return Ok(());
+        }
+        for (i, ((name, set), tally)) in other.names.into_iter().zip(other.tallies).enumerate() {
+            if i > 0 && i.is_multiple_of(4096) {
+                check()?;
+            }
+            let idx = match (set, name.as_deref()) {
+                (Some(id), _) => self.place_of_set(id),
+                (None, text) => self.place(text),
+            };
+            let target = &mut self.tallies[idx as usize];
+            target.files = target.files.saturating_add(tally.files);
+            *target = Tally::from_parts(
+                target.files,
+                target.bytes_known().saturating_add(tally.bytes_known()),
+                target
+                    .bytes_estimated()
+                    .saturating_add(tally.bytes_estimated()),
+                target.unknown_count() + tally.unknown_count(),
+                target.latest_date().max(tally.latest_date()),
+            );
+        }
+        self.maybe_spill(scratch, check)
+    }
+
     fn buckets(
         mut self,
         db: &Connection,
         key: Grouping,
         clock: (i64, i32),
+        check: &mut dyn FnMut() -> Result<(), ContractError>,
     ) -> Result<Vec<Bucket>, ContractError> {
         drop(self.texts);
         if let Some(exact) = self.spilled.take() {
             let mut entries: Vec<(Option<String>, Option<i64>, Tally)> = Vec::new();
             let mut sets: Vec<i64> = Vec::new();
-            exact.finish_each(|tk, entry| {
+            exact.finish_each(check, |tk, entry| {
                 let tally = Tally::from_parts(
                     entry.files,
                     entry.bytes,
@@ -1737,16 +2936,20 @@ impl Groups {
             } else {
                 titles(db, Some(&sets))?
             };
-            return Ok(entries
+            return entries
                 .into_iter()
-                .map(|(name, set, tally)| {
+                .enumerate()
+                .map(|(i, (name, set, tally))| {
+                    if i > 0 && i.is_multiple_of(4096) {
+                        check()?;
+                    }
                     let value = match set {
                         Some(id) => set_titles.get(&id).cloned(),
                         None => name,
                     };
-                    Bucket::new(key, value, set, tally, clock)
+                    Ok(Bucket::new(key, value, set, tally, clock))
                 })
-                .collect());
+                .collect();
         }
         let sets: Vec<i64> = self.sets.into_keys().collect();
         let titles = if sets.is_empty() {
@@ -1754,14 +2957,20 @@ impl Groups {
         } else {
             titles(db, Some(&sets))?
         };
-        Ok((self.names.into_iter().zip(self.tallies))
-            .map(|((name, set), tally)| {
+        self.names
+            .into_iter()
+            .zip(self.tallies)
+            .enumerate()
+            .map(|(i, ((name, set), tally))| {
+                if i > 0 && i.is_multiple_of(4096) {
+                    check()?;
+                }
                 let value = match set {
                     Some(set) => titles.get(&set).cloned(),
                     None => name.map(|name| name.to_string()),
                 };
-                Bucket::new(key, value, set, tally, clock)
+                Ok(Bucket::new(key, value, set, tally, clock))
             })
-            .collect())
+            .collect()
     }
 }

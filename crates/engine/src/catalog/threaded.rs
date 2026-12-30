@@ -88,10 +88,11 @@ impl ThreadDownload {
                     mode: PopulationMode::GroupedBrowse,
                 };
                 let ids: Vec<_> = files.iter().map(|id| id.get()).collect();
-                let (mut pop, source) = spec.among(&ids)?;
+                let aliases = super::aliases::AliasMap::load(db)?;
+                let (mut pop, source) = spec.among_with_aliases(db, &ids)?;
                 let groups = keys
                     .contains(&ThreadGroupKey::GroupName)
-                    .then(|| pop.newsgroups.read(db))
+                    .then(|| pop.newsgroups.read(db, &aliases))
                     .transpose()?;
                 let columns: String = keys
                     .iter()
@@ -133,7 +134,11 @@ impl ThreadDownload {
                         let label = match key {
                             ThreadGroupKey::Sender => sender_names[i].as_mut().map(|n| {
                                 let k = n.observe(&value).to_owned();
-                                n.label(&k).to_owned()
+                                let canon = aliases.canonical("sender", &k);
+                                aliases
+                                    .label("sender", canon)
+                                    .unwrap_or_else(|| n.label(canon))
+                                    .to_owned()
                             }),
                             ThreadGroupKey::ReleaseSet => {
                                 let sets: Vec<(i64, String)> =
@@ -759,6 +764,7 @@ fn leaf_page(
     around: Option<&BranchLook>,
 ) -> Result<ThreadNodesResponse, ContractError> {
     let limit = req.limit();
+    let first = cursor.is_none();
     let (after, shown) = cursor.map_or((None, 0), |c| (c.after, c.rows));
     let skip = if after.is_some() { 0 } else { shown };
     let seen = match around.as_ref().and_then(|look| look.1.as_ref()) {
@@ -806,16 +812,18 @@ fn leaf_page(
         .collect();
     files.sort_by_key(|f| rank.get(&f.file_id.get()).copied());
     let rows = shown.saturating_add(files.len() as u64);
+    let total = page.total.filter(|_| first);
+    let exact = total.is_some() || page.next.is_none();
     Ok(ThreadNodesResponse {
         next_cursor: page.next.map(|p| Cursor::format(meta, &p, rows)),
         meta: meta.clone(),
-        total_distinct: rows,
+        total_distinct: total.unwrap_or(rows),
         kind: "files".into(),
         branches: vec![],
         files,
         pending: false,
         sizes_pending: false,
-        total_is_exact: true,
+        total_is_exact: exact,
     })
 }
 
@@ -927,17 +935,31 @@ impl SqliteCatalog {
                 );
                 let index = Arc::clone(&self.file_index);
                 let (owned, request) = (spec.clone(), req.clone());
-                let patience = if size
+                let small_branch = size
                     .as_ref()
                     .is_none_or(|s| s.files <= super::browse::SMALL)
-                {
+                    || (index.is_ready()
+                        && index.has_narrow_branch(
+                            &spec,
+                            meta.policy_generation,
+                            meta.catalog_revision,
+                            alias_gen,
+                        ));
+                let is_pinned = Asker::current()
+                    .and_then(|a| a.listing().map(|l| l.pinned))
+                    .unwrap_or(false);
+                let patience = if small_branch {
                     wait.small.min(std::time::Duration::from_millis(100))
                 } else {
                     wait.large
                 };
                 let found = self.aggregates.get_checked(
                     key,
-                    Rank::List,
+                    if is_pinned && small_branch {
+                        Rank::Small
+                    } else {
+                        Rank::List
+                    },
                     meta.clone(),
                     alias_gen,
                     patience,
@@ -1013,7 +1035,10 @@ impl SqliteCatalog {
                 answer
             };
             // An exhausted first page already gives the exact count, even for one file.
-            if !bounded && answer.next_cursor.is_some() {
+            if !bounded
+                && answer.next_cursor.is_some()
+                && !(req.cursor.is_none() && answer.total_is_exact)
+            {
                 let wait = if req.cursor.is_some() {
                     AggregateWait::NONE
                 } else if listed {
@@ -1090,7 +1115,14 @@ impl SqliteCatalog {
             // The list that the last page came from is gone, because the catalog has grown. The
             // next page then comes from the new one. A branch that moved up can come twice.
             None => {
-                let (rank, wait) = if size.files <= super::browse::SMALL {
+                let (rank, wait) = if size.files <= super::browse::SMALL
+                    || (self.file_index.is_ready()
+                        && self.file_index.has_narrow_branch(
+                            &spec,
+                            meta.policy_generation,
+                            meta.catalog_revision,
+                            alias_gen,
+                        )) {
                     (Rank::Small, wait.small)
                 } else {
                     (Rank::List, wait.large)

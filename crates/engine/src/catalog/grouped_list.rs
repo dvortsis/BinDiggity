@@ -110,8 +110,10 @@ pub struct GroupedPage {
 struct Group {
     /// The group of the first level that this one is in.
     parent: u32,
-    /// Absent for unknown values and for `single`.
+    /// Canonical key (absent for unknown values and for `single`); holds set title for `ReleaseSet`.
     value: Option<Box<str>>,
+    /// Display label override (explicit alias label or preferred sender display name).
+    label: Option<Box<str>>,
     set: Option<i64>,
     single: bool,
     files: u64,
@@ -191,7 +193,11 @@ impl Held for GroupedList {
             + self.sizes.held_bytes()
             + self.sections.capacity() * size_of::<Section>()
             + groups
-                .map(|g| size_of::<Group>() + g.value.as_ref().map_or(0, |v| v.len()))
+                .map(|g| {
+                    size_of::<Group>()
+                        + g.value.as_ref().map_or(0, |v| v.len())
+                        + g.label.as_ref().map_or(0, |l| l.len())
+                })
                 .sum::<usize>()
     }
 }
@@ -274,6 +280,7 @@ impl Level {
                     let idx = groups.len() as u32;
                     groups.push(Group {
                         parent,
+                        value: Some(Box::from(v)),
                         set: None,
                         ..Group::default()
                     });
@@ -290,22 +297,22 @@ impl Level {
                 groups.len() as u32 - 1
             }),
         };
-        // Explicit alias display label wins over inferred variant labels.
+        // Keep `group.value` as the canonical key; store display overrides in `group.label`.
         if let (Some(ak), Some(canon)) = (alias_key, value)
             && let Some(explicit) = self.aliases.label(ak, canon)
         {
-            groups[index as usize].value = Some(explicit.into());
+            groups[index as usize].label = Some(explicit.into());
         } else if let Some((key, label)) = sender {
             // Choose only among names seen under this parent.
             let canon = match alias_key {
                 Some(ak) => self.aliases.canonical(ak, key),
                 None => key.as_str(),
             };
-            let value = &mut groups[index as usize].value;
-            match (value.as_deref(), label.as_deref()) {
-                (None, name) => *value = Some(name.unwrap_or(canon).into()),
+            let display = &mut groups[index as usize].label;
+            match (display.as_deref(), label.as_deref()) {
+                (None, Some(name)) => *display = Some(name.into()),
                 (Some(old), Some(name)) if old == key || old == canon || name < old => {
-                    *value = Some(name.into())
+                    *display = Some(name.into())
                 }
                 _ => {}
             }
@@ -396,13 +403,19 @@ impl Level {
                 BucketOrder::Bytes => turned(a.size.total().cmp(&b.size.total())),
                 BucketOrder::Latest => (a.latest.is_none().cmp(&b.latest.is_none()))
                     .then_with(|| turned(a.latest.cmp(&b.latest))),
-                BucketOrder::Label => (a.value.is_none().cmp(&b.value.is_none())).then_with(|| {
-                    turned(if ranged {
-                        rank(a).cmp(&rank(b))
-                    } else {
-                        a.value.cmp(&b.value)
+                BucketOrder::Label => {
+                    fn text(g: &Group) -> Option<&str> {
+                        g.label.as_deref().or(g.value.as_deref())
+                    }
+                    let (at, bt) = (text(a), text(b));
+                    (at.is_none().cmp(&bt.is_none())).then_with(|| {
+                        turned(if ranged {
+                            rank(a).cmp(&rank(b))
+                        } else {
+                            at.cmp(&bt)
+                        })
                     })
-                }),
+                }
             })
             .then_with(|| a.value.is_none().cmp(&b.value.is_none()))
             .then_with(|| a.value.cmp(&b.value))
@@ -414,10 +427,19 @@ impl Level {
 fn joined(
     list: &str,
     newsgroups: Option<&NamedNewsgroups>,
+    aliases: Option<(&super::aliases::AliasMap, &str)>,
 ) -> Result<Option<String>, ContractError> {
     let mut values: Vec<String> = serde_json::from_str(list).map_err(persistence)?;
     if let Some(newsgroups) = newsgroups {
         values = newsgroups.keep(values);
+    }
+    if let Some((aliases, ak)) = aliases {
+        for v in &mut values {
+            let c = aliases.canonical(ak, v);
+            if c != v.as_str() {
+                *v = c.to_owned();
+            }
+        }
     }
     values.sort();
     values.dedup();
@@ -572,10 +594,10 @@ fn build(
         "{} SELECT counted_as_read(f.file_id),f.known_bytes,f.post_date_utc,{order_column}{keys} FROM {source} f {order_by}",
         pop.sql
     );
-    let newsgroups = (levels.iter().any(|l| l.key == ThreadGroupKey::GroupName))
-        .then(|| pop.newsgroups.read(db))
-        .transpose()?;
     let aliases = Arc::new(super::aliases::AliasMap::load(db)?);
+    let newsgroups = (levels.iter().any(|l| l.key == ThreadGroupKey::GroupName))
+        .then(|| pop.newsgroups.read(db, &aliases))
+        .transpose()?;
     let mut found: Vec<Level> = levels
         .iter()
         .map(|l| Level::new(l.key, Arc::clone(&aliases)))
@@ -627,7 +649,14 @@ fn build(
                 }
                 key if is_list(key) => {
                     let only = (newsgroups.as_ref()).filter(|_| key == ThreadGroupKey::GroupName);
-                    let value = value.map(|list| joined(list, only)).transpose()?.flatten();
+                    let alias = Grouping::from(key)
+                        .alias_key()
+                        .filter(|ak| aliases.has_aliases_for(ak))
+                        .map(|ak| (aliases.as_ref(), ak));
+                    let value = value
+                        .map(|list| joined(list, only, alias))
+                        .transpose()?
+                        .flatten();
                     level.put(parent, value.as_deref(), None, (size, posted))
                 }
                 _ => level.put(parent, value, None, (size, posted)),
@@ -982,7 +1011,7 @@ impl SqliteCatalog {
             None if look => {
                 let look = self.first_look(&key, |db| {
                     let (files, complete) = spec.newest(db)?;
-                    let files = spec.among(&files)?;
+                    let files = spec.among_with_aliases(db, &files)?;
                     let sizer = Sizer::brief(db, &self.posted_sizes);
                     let list = build(db, files, &options.levels, &req.ast.sort_keys, sizer)?;
                     Ok(Look {
@@ -1085,6 +1114,7 @@ impl SqliteCatalog {
             .filter(|(_, closed)| closed.is_none())
             .map(|(id, _)| *id)
             .collect();
+        let aliases = super::aliases::AliasMap::load(&tx)?;
         let kept = spec.keep(&tx, &wanted)?;
         let mut ids = Vec::with_capacity(wanted.len());
         let mut headings: Vec<GroupHeading> = Vec::new();
@@ -1099,6 +1129,7 @@ impl SqliteCatalog {
                 headings.push(heading(
                     options,
                     &spec,
+                    &aliases,
                     list.path(section, level),
                     level,
                     group,
@@ -1433,6 +1464,7 @@ fn check_size(ids: &[i64]) -> Result<(), ContractError> {
 fn heading(
     options: &GroupedOptions,
     spec: &PopulationSpec,
+    aliases: &super::aliases::AliasMap,
     path: Vec<String>,
     level: usize,
     group: &Group,
@@ -1441,6 +1473,7 @@ fn heading(
     let key = options.levels[level].key;
     let grouping = Grouping::from(key);
     let value = group.value.as_deref();
+    let display = group.label.as_deref().or(value);
     // Several newsgroups or tags in one value are no single category.
     let several = is_list(key) && value.is_some_and(|v| v.contains(", "));
     GroupHeading {
@@ -1451,7 +1484,9 @@ fn heading(
         label: if group.single {
             "Only one file each".into()
         } else {
-            value.unwrap_or_else(|| grouping.unknown_label()).to_owned()
+            display
+                .unwrap_or_else(|| grouping.unknown_label())
+                .to_owned()
         },
         single: group.single,
         file_count: group.files,
@@ -1460,7 +1495,16 @@ fn heading(
         unknown_size_count: group.size.unknown,
         latest_post_date_utc: group.latest,
         predicate: (!group.single && !several)
-            .then(|| grouping.predicate(value, group.latest, spec.now, spec.offset))
+            .then(|| {
+                super::grouped::alias_predicate(
+                    grouping,
+                    value,
+                    group.latest,
+                    spec.now,
+                    spec.offset,
+                    aliases,
+                )
+            })
             .flatten(),
         at,
         closed,
@@ -1474,7 +1518,7 @@ impl PopulationSpec {
         if ids.is_empty() {
             return Ok(HashSet::new());
         }
-        let (pop, source) = self.among(ids)?;
+        let (pop, source) = self.among_with_aliases(db, ids)?;
         db.prepare(&format!("{} SELECT f.file_id FROM {source} f", pop.sql))
             .and_then(|mut q| {
                 q.query_map(params_from_iter(&pop.args), |r| r.get(0))?

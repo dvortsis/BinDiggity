@@ -294,7 +294,7 @@ impl FacetQueryRequest {
             let (matching, results) = match index {
                 Some(index) => scan.tally(db, index, &keys, sized)?,
                 None => {
-                    let (mut pop, source) = scan.among(&scan.newest(db)?.0)?;
+                    let (mut pop, source) = scan.among_with_aliases(db, &scan.newest(db)?.0)?;
                     pop.tally(db, &source, &keys, sized)?
                 }
             };

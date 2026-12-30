@@ -2286,8 +2286,7 @@ where
             let worker = tokio::task::spawn_blocking(move || {
                 let mut writer = Writer::new(&db, epoch_id);
                 while let Some(op) = rx.blocking_recv() {
-                    let _priority =
-                        crate::storage::io_priority::BackgroundIoGuard::enter_from_settings();
+                    let _priority = crate::storage::io_priority::BackgroundIoGuard::enter_below_normal_from_settings();
                     op(&mut writer);
                 }
             });

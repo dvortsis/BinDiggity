@@ -1085,7 +1085,8 @@ fn sender_names_and_alias_totals_stay_with_their_parent() {
         .iter()
         .zip(["zed <alice@example.com>", "alice <alice@example.com>"])
     {
-        assert_eq!(group.value.as_deref(), Some(label));
+        assert_eq!(group.value.as_deref(), Some("alice@example.com"));
+        assert_eq!(group.label.as_deref(), Some(label));
         assert_eq!(
             (group.files, group.size.total(), group.latest),
             (2, 20, Some(9))

@@ -812,7 +812,7 @@ fn set_numbers_match_sql_and_drill_down_without_new_columns() {
     ] {
         spec.path = path;
         let db = cat.checkout_reader().unwrap();
-        let (mut pop, source) = spec.build(crate::query::Drive::Scope).unwrap();
+        let (mut pop, source) = spec.build(&db, crate::query::Drive::Scope).unwrap();
         let table = pop
             .tally(&db, &source, &[Grouping::SetNumber], None)
             .unwrap();
@@ -894,7 +894,7 @@ fn sender_branches_and_filters_agree_across_existing_spellings() {
     };
     let check = |spec: &PopulationSpec, expected| {
         let db = cat.checkout_reader().unwrap();
-        let (mut pop, source) = spec.build(crate::query::Drive::Scope).unwrap();
+        let (mut pop, source) = spec.build(&db, crate::query::Drive::Scope).unwrap();
         let table = pop.tally(&db, &source, &[sender], None).unwrap();
         let index = spec.indexed(&db, &cat.file_index, false).unwrap().unwrap();
         let indexed = index.tally(&[sender], None).unwrap().unwrap();
@@ -974,6 +974,373 @@ fn sender_branches_and_filters_agree_across_existing_spellings() {
         .find(|b| b.value.as_deref() == Some("alice@example.com"))
         .unwrap();
     assert_eq!(alice_bucket.count, 7);
+    fx.cleanup();
+}
+
+fn group_population(scope: QueryScope) -> PopulationSpec {
+    PopulationSpec {
+        scope,
+        content_type: Some(ContentType::Photos),
+        selector: None,
+        hide_known_incomplete: false,
+        search_phrase: None,
+        max_crosspost_groups: None,
+        rules: vec![],
+        now: 0,
+        offset: 0,
+        mode: PopulationMode::GroupedBrowse,
+        path: vec![],
+    }
+}
+
+#[test]
+fn combined_group_scope_includes_both_members_and_the_crosspost_once() {
+    use crate::catalog::{
+        CategoryDeleteRequest,
+        threaded::{ThreadGroupKey, ThreadPathSegment},
+    };
+    let (fx, groups, _) = catalog(20);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        &format!(
+            "UPDATE files SET content_type='photos';
+         DELETE FROM file_groups;
+         INSERT INTO file_groups(group_id,kind,file_id,post_date_utc) VALUES
+            ({a},0,1,1),({b},0,2,2),({a},0,3,3),({b},0,3,3);",
+            a = groups[0].get(),
+            b = groups[1].get(),
+        ),
+    );
+    let a = "alt.test.one";
+    cat.combine_groups(
+        "group_name",
+        &[a.into(), "alt.test.two".into()],
+        Some(a),
+        None,
+    )
+    .unwrap();
+    store_all(cat);
+    let spec = PopulationSpec {
+        path: vec![(
+            Grouping::Attribute(AttributeKey::GroupName),
+            Some(a.into()),
+            None,
+        )],
+        ..group_population(QueryScope::FollowedGroups)
+    };
+    let db = cat.checkout_reader().unwrap();
+    for (pop, source) in [
+        spec.build(&db, crate::query::Drive::Scope).unwrap(),
+        spec.cheapest(&db).unwrap(),
+    ] {
+        assert_eq!(pop.count(&db, &source).unwrap(), 3);
+    }
+    let index = spec.indexed(&db, &cat.file_index, false).unwrap().unwrap();
+    assert_eq!(index.up_to(3).unwrap().unwrap(), [1, 2, 3]);
+    drop(db);
+
+    let request = CategoryDeleteRequest {
+        scope: spec.scope,
+        content_type: spec.content_type,
+        predicates: vec![],
+        delete_local_copies: None,
+        include_protected: None,
+        confirmed: Some(true),
+        within: vec![ThreadPathSegment {
+            key: ThreadGroupKey::GroupName,
+            value: Some(a.into()),
+            set_id: None,
+        }],
+        search_phrase: None,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        block_predicates: vec![],
+    };
+    let plan = cat.plan_category_delete(&request).unwrap();
+    assert_eq!((plan.matching_files, plan.eligible_files), (3, 3));
+    assert_eq!(
+        cat.category_files(&request, FileId(20)).unwrap().file_ids,
+        [FileId(1), FileId(2), FileId(3)]
+    );
+    fx.cleanup();
+}
+
+fn sql_branch_ids(db: &Connection, spec: &PopulationSpec) -> Vec<i64> {
+    let (pop, source) = spec.cheapest(db).unwrap();
+    let sql = format!("{} SELECT file_id FROM {source} ORDER BY file_id", pop.sql);
+    db.prepare(&sql)
+        .unwrap()
+        .query_map(params_from_iter(&pop.args), |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn sender_branch_tokens_are_not_decoded_twice() {
+    let (fx, _, _) = catalog(32);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET content_type=CASE WHEN file_id IN (1,17,18,19) THEN 'photos' ELSE 'videos' END,
+           known_bytes=file_id, normalized_sender=CASE file_id
+             WHEN 1 THEN 'a&amp;#38;'
+             WHEN 17 THEN 'a&#38;'
+             WHEN 18 THEN '(a&amp;[b]) (a&amp;[b])'
+             ELSE 'a& (b)' END;",
+    );
+    store_all(cat);
+    let key = Grouping::Attribute(AttributeKey::Sender);
+    let parent = group_population(QueryScope::FollowedGroups);
+    let db = cat.checkout_reader().unwrap();
+    let (mut pop, source) = parent.cheapest(&db).unwrap();
+    let (total, levels) = pop.tally(&db, &source, &[key], None).unwrap();
+    assert_eq!((total, levels[0].len()), (4, 4));
+    for reuse in [false, true] {
+        cat.file_index
+            .opt_flags
+            .membership_reuse
+            .store(reuse, Ordering::Relaxed);
+        let list = parent
+            .indexed(&db, &cat.file_index, false)
+            .unwrap()
+            .unwrap();
+        let (count, indexed) = list.tally(&[key], None).unwrap().unwrap();
+        assert_eq!(count, total);
+        assert_eq!(shown(indexed[0].clone()), shown(levels[0].clone()));
+        for (token, raw, id) in [
+            ("a&#38;", "a&amp;#38;", 1),
+            ("a&", "a&#38;", 17),
+            ("\"a&[b]\"", "(a&amp;[b]) (a&amp;[b])", 18),
+            ("a& (b)", "a& (b)", 19),
+        ] {
+            let bucket = levels[0]
+                .iter()
+                .find(|b| b.value.as_deref() == Some(token))
+                .unwrap();
+            let idx_bucket = indexed[0]
+                .iter()
+                .find(|b| b.value.as_deref() == Some(token))
+                .unwrap();
+            assert_eq!((bucket.files, bucket.bytes), (1, id as u64));
+            let branch = PopulationSpec {
+                path: vec![(key, bucket.value.clone(), None)],
+                ..parent.clone()
+            };
+            assert_eq!(
+                cat.file_index.narrow_in_snapshot(&db, &branch).unwrap(),
+                reuse
+            );
+            let filter = PopulationSpec {
+                selector: Some(eq(AttributeKey::Sender, raw)),
+                ..parent.clone()
+            };
+            let pred = PopulationSpec {
+                selector: bucket.predicate.clone(),
+                ..parent.clone()
+            };
+            let idx_pred = PopulationSpec {
+                selector: idx_bucket.predicate.clone(),
+                ..parent.clone()
+            };
+            for spec in [branch, filter, pred, idx_pred] {
+                assert_eq!(sql_branch_ids(&db, &spec), [id]);
+                let expanded = spec.indexed(&db, &cat.file_index, false).unwrap().unwrap();
+                assert_eq!(expanded.up_to(1).unwrap().unwrap(), [id]);
+            }
+        }
+    }
+    drop(db);
+
+    // P1-6: Combining distinct canonical sender tokens preserves both members without re-decoding.
+    let (group, _) = cat
+        .combine_groups(
+            "sender",
+            &["a&#38;".into(), "a&".into()],
+            Some("a&#38;"),
+            Some("Both"),
+        )
+        .unwrap();
+    assert_eq!(group.canonical_key, "a&#38;");
+    assert_eq!(group.members, vec!["a&".to_owned(), "a&#38;".to_owned()]);
+    let db = cat.checkout_reader().unwrap();
+    let (mut pop, source) = parent.cheapest(&db).unwrap();
+    let (total, levels) = pop.tally(&db, &source, &[key], None).unwrap();
+    assert_eq!((total, levels[0].len()), (4, 3));
+    let combined_bucket = levels[0]
+        .iter()
+        .find(|b| b.value.as_deref() == Some("a&#38;"))
+        .unwrap();
+    assert_eq!(combined_bucket.value.as_deref(), Some("a&#38;"));
+    assert_eq!(combined_bucket.files, 2);
+    let combined_branch = PopulationSpec {
+        path: vec![(key, combined_bucket.value.clone(), None)],
+        ..parent.clone()
+    };
+    let combined_pred = PopulationSpec {
+        selector: combined_bucket.predicate.clone(),
+        ..parent.clone()
+    };
+    for spec in [combined_branch, combined_pred] {
+        assert_eq!(sql_branch_ids(&db, &spec), [1, 17]);
+        let expanded = spec.indexed(&db, &cat.file_index, false).unwrap().unwrap();
+        assert_eq!(expanded.up_to(2).unwrap().unwrap(), [1, 17]);
+    }
+    let idx = parent
+        .indexed(&db, &cat.file_index, false)
+        .unwrap()
+        .unwrap();
+    let (idx_total, idx_levels) = idx.tally(&[key], None).unwrap().unwrap();
+    assert_eq!(idx_total, total);
+    assert_eq!(shown(idx_levels[0].clone()), shown(levels[0].clone()));
+    drop(db);
+
+    let (removed, _) = cat.uncombine_group("sender", None, Some("a&#38;")).unwrap();
+    assert_eq!(removed, 1);
+    assert!(cat.alias_map().unwrap().is_empty());
+
+    // Unobserved nested RFC 2047 alias member must not match an unrelated `bob` sender.
+    sql(
+        cat,
+        "UPDATE files SET content_type='photos', known_bytes=20, normalized_sender='bob' WHERE file_id=20;",
+    );
+    store_all(cat);
+    cat.combine_groups(
+        "sender",
+        &[
+            "a&#38;".into(),
+            "=?utf-8?q?=3D=3Futf-8=3Fq=3Fbob=3F=3D?=".into(),
+        ],
+        Some("a&#38;"),
+        Some("Nested"),
+    )
+    .unwrap();
+    let db = cat.checkout_reader().unwrap();
+    let (mut pop, source) = parent.cheapest(&db).unwrap();
+    let (_, sql_levels) = pop.tally(&db, &source, &[key], None).unwrap();
+    let idx = parent
+        .indexed(&db, &cat.file_index, false)
+        .unwrap()
+        .unwrap();
+    let (_, idx_levels) = idx.tally(&[key], None).unwrap().unwrap();
+    for levels in [&sql_levels[0], &idx_levels[0]] {
+        let nested_bucket = levels
+            .iter()
+            .find(|b| b.value.as_deref() == Some("a&#38;"))
+            .unwrap();
+        let pred_spec = PopulationSpec {
+            selector: Some(nested_bucket.predicate.clone().expect("verified predicate")),
+            ..parent.clone()
+        };
+        assert_eq!(sql_branch_ids(&db, &pred_spec), [1]);
+        let expanded = pred_spec
+            .indexed(&db, &cat.file_index, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(expanded.up_to(5).unwrap().unwrap(), [1]);
+    }
+    drop(db);
+    fx.cleanup();
+}
+
+#[test]
+fn combined_group_child_keeps_crosspost_outside_parent_scope_with_membership_reuse() {
+    use crate::catalog::{
+        CategoryDeleteRequest,
+        threaded::{ThreadGroupKey, ThreadPathSegment},
+    };
+    let (fx, groups, _) = catalog(20);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        &format!(
+            "UPDATE files SET content_type='photos', known_bytes=file_id*10;
+         INSERT INTO newsgroups(group_id,group_name,followed) VALUES(50,'alt.test.unrelated',0);
+         DELETE FROM file_groups;
+         INSERT INTO file_groups(group_id,kind,file_id,post_date_utc) VALUES
+            ({b},0,1,1),({c},0,1,1),({a},0,17,17),({c},0,17,17),(50,0,17,17),({c},0,18,18);",
+            a = groups[0].get(),
+            b = groups[1].get(),
+            c = groups[2].get(),
+        ),
+    );
+    let b = "alt.test.two";
+    cat.combine_groups(
+        "group_name",
+        &[b.into(), "alt.test.three".into()],
+        Some(b),
+        None,
+    )
+    .unwrap();
+    store_all(cat);
+    let key = Grouping::Attribute(AttributeKey::GroupName);
+    let parent = group_population(QueryScope::VirtualGroups(groups[..2].to_vec()));
+    let child = PopulationSpec {
+        path: vec![(key, Some(b.into()), None)],
+        ..parent.clone()
+    };
+    let request = CategoryDeleteRequest {
+        scope: parent.scope.clone(),
+        content_type: parent.content_type,
+        predicates: vec![],
+        delete_local_copies: None,
+        include_protected: None,
+        confirmed: Some(true),
+        within: vec![ThreadPathSegment {
+            key: ThreadGroupKey::GroupName,
+            value: Some(b.into()),
+            set_id: None,
+        }],
+        search_phrase: None,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        block_predicates: vec![],
+    };
+    let db = cat.checkout_reader().unwrap();
+    let (mut pop, source) = parent.cheapest(&db).unwrap();
+    let (count, levels) = pop.tally(&db, &source, &[key], None).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(sql_branch_ids(&db, &child), [1, 17]);
+    for reuse in [false, true] {
+        cat.file_index
+            .opt_flags
+            .membership_reuse
+            .store(reuse, Ordering::Relaxed);
+        let list = parent
+            .indexed(&db, &cat.file_index, false)
+            .unwrap()
+            .unwrap();
+        let (total, buckets) = list.tally(&[key], None).unwrap().unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(buckets[0].len(), 2);
+        assert_eq!(shown(buckets[0].clone()), shown(levels[0].clone()));
+        for (name, files, bytes) in [("alt.test.one", 1, 170), (b, 2, 180)] {
+            let bucket = buckets[0]
+                .iter()
+                .find(|v| v.value.as_deref() == Some(name))
+                .unwrap();
+            assert_eq!((bucket.files, bucket.bytes), (files, bytes));
+        }
+        assert_eq!(
+            cat.file_index.narrow_in_snapshot(&db, &child).unwrap(),
+            reuse
+        );
+        let plan = cat.plan_category_delete(&request).unwrap();
+        assert_eq!((plan.matching_files, plan.eligible_files), (2, 2));
+        assert_eq!(
+            cat.category_files(&request, FileId(20)).unwrap().file_ids,
+            [FileId(1), FileId(17)]
+        );
+        let expanded = child.indexed(&db, &cat.file_index, false).unwrap().unwrap();
+        assert_eq!(
+            expanded.up_to(2).unwrap().unwrap(),
+            [1, 17],
+            "reuse={reuse}"
+        );
+        assert_eq!(expanded.tally(&[], None).unwrap().unwrap().0, 2);
+    }
+    drop(db);
     fx.cleanup();
 }
 
@@ -1250,7 +1617,7 @@ fn numeric_zone_maps_skip_impossible_ranges_but_keep_dirty_blocks() {
         };
         cat.file_index.telemetry.reset();
         let db = cat.checkout_reader().unwrap();
-        let (mut pop, source) = spec.build(crate::query::Drive::Scope).unwrap();
+        let (mut pop, source) = spec.build(&db, crate::query::Drive::Scope).unwrap();
         let (expected, _) = pop.tally(&db, &source, &[], None).unwrap();
         let index = spec.indexed(&db, &cat.file_index, false).unwrap().unwrap();
         let (total, _) = index.tally(&[], None).unwrap().unwrap();
@@ -1381,5 +1748,1303 @@ fn zone_maps_skip_out_of_scope_clean_blocks_and_keep_dirty_blocks_eligible() {
         "dirty block 0 must never be pruned by stale zone map"
     );
     drop(reader);
+    fx.cleanup();
+}
+
+#[test]
+fn unbackfilled_senders_table_keeps_all_merged_poster_files() {
+    use crate::catalog::{
+        AggregateWait,
+        browse::FileBrowseRequest,
+        facets::{FacetDimension, FacetQueryRequest},
+        threaded::{
+            ThreadGroupKey, ThreadLevelSpec, ThreadNodesRequest, ThreadPathSegment, ThreadSortBy,
+        },
+    };
+    let (fx, _, _) = catalog(20);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        r#"UPDATE files SET content_type='photos', known_bytes=file_id*10, post_date_utc=1700000000+file_id,
+           normalized_sender=CASE file_id
+             WHEN 1 THEN 'Alice <alice@example.com>'
+             WHEN 2 THEN 'alice@example.com (Alice)'
+             WHEN 3 THEN '"Alice" <ALICE@EXAMPLE.COM>'
+             WHEN 4 THEN '&#x22;Alice&#x22; &#x3c;alice@example.com&#x3e;'
+             WHEN 5 THEN 'Alice&nbsp;<alice@example.com>'
+             WHEN 6 THEN 'alice@example.com'
+             WHEN 7 THEN 'Bob <bob@example.com>'
+             ELSE 'Carol <carol@example.com>' END;
+           UPDATE articles SET sender_id=NULL;
+           DELETE FROM senders;"#,
+    );
+    store_all(cat);
+
+    // 1. variants_for discovers every spelling from idx_files_browse_sender even with empty `senders`.
+    let variants = cat
+        .with_reader(|db| {
+            crate::catalog::senders::variants_for(
+                db,
+                &["alice@example.com"],
+                Some(ContentType::Photos),
+            )
+        })
+        .unwrap();
+    for expected in [
+        "Alice <alice@example.com>",
+        "alice@example.com (Alice)",
+        "\"Alice\" <ALICE@EXAMPLE.COM>",
+        "&#x22;Alice&#x22; &#x3c;alice@example.com&#x3e;",
+        "Alice&nbsp;<alice@example.com>",
+        "alice@example.com",
+    ] {
+        assert!(
+            variants.iter().any(|v| v == expected),
+            "missing variant {expected:?} in {variants:?}"
+        );
+    }
+
+    // 2. Autocomplete discovers un-backfilled senders.
+    assert_eq!(
+        cat.senders_containing("alice", Some(ContentType::Photos), 50)
+            .unwrap(),
+        ["alice <alice@example.com>"]
+    );
+
+    // 3. Threaded top-level & drill-down return all 6 files.
+    let req = ThreadNodesRequest {
+        scope: QueryScope::FollowedGroups,
+        content_type: Some(ContentType::Photos),
+        member_selector: None,
+        search_phrase: None,
+        max_crosspost_groups: None,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 1_700_000_100,
+        timezone_offset_secs: 0,
+        levels: vec![ThreadLevelSpec {
+            key: ThreadGroupKey::Sender,
+            sort_by: ThreadSortBy::Count,
+            direction: SortDirection::Desc,
+        }],
+        path: vec![],
+        within: vec![],
+        leaf_sort_keys: vec![],
+        cursor: None,
+        page_size: Some(50),
+    };
+    let top = cat
+        .browse_thread_nodes(&req, AggregateWait::default())
+        .unwrap();
+    let alice_branch = top
+        .branches
+        .iter()
+        .find(|b| b.value.as_deref() == Some("alice@example.com"))
+        .unwrap();
+    assert_eq!(alice_branch.file_count, 6);
+
+    let mut drill = req.clone();
+    drill.path.push(ThreadPathSegment {
+        key: ThreadGroupKey::Sender,
+        value: Some("alice@example.com".into()),
+        set_id: None,
+    });
+    let drilled = cat
+        .browse_thread_nodes(&drill, AggregateWait::default())
+        .unwrap();
+    let mut ids: Vec<_> = drilled.files.iter().map(|f| f.file_id.get()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2, 3, 4, 5, 6]);
+
+    // 4. browse_files with Eq and Matches.
+    let base_ast = QueryAst {
+        semantic_version: 1,
+        content_type: ContentType::Photos,
+        projection: Projection::Files,
+        scope: QueryScope::FollowedGroups,
+        set_gate: None,
+        member_selector: Some(eq(AttributeKey::Sender, "alice@example.com")),
+        hierarchy_keys: vec![],
+        sort_keys: vec![],
+        include_singletons_in_sets: true,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        page_size: 50,
+    };
+    let eq_page = cat
+        .browse_files(
+            FileBrowseRequest {
+                ast: &base_ast,
+                search_phrase: None,
+                max_crosspost_groups: None,
+                branch: None,
+                cursor: None,
+            },
+            AggregateWait::default(),
+        )
+        .unwrap();
+    assert_eq!(eq_page.items.len(), 6);
+
+    let match_ast = QueryAst {
+        member_selector: Some(matches(AttributeKey::Sender, "*&#x22;*")),
+        ..base_ast
+    };
+    let match_page = cat
+        .browse_files(
+            FileBrowseRequest {
+                ast: &match_ast,
+                search_phrase: None,
+                max_crosspost_groups: None,
+                branch: None,
+                cursor: None,
+            },
+            AggregateWait::default(),
+        )
+        .unwrap();
+    assert_eq!(match_page.items.len(), 1);
+    assert_eq!(match_page.items[0].file_id.get(), 4);
+
+    // 5. Facets show all 6 files for Alice.
+    let facets = cat
+        .browse_facets(
+            &FacetQueryRequest {
+                scope: QueryScope::FollowedGroups,
+                content_type: Some(ContentType::Photos),
+                member_selector: None,
+                search_phrase: None,
+                max_crosspost_groups: None,
+                hide_known_incomplete: false,
+                evaluated_at_utc_secs: 0,
+                timezone_offset_secs: 0,
+                dimensions: vec![FacetDimension::Sender],
+                limit: None,
+                offset: 0,
+                sort_by: None,
+                ascending: false,
+                containing: None,
+                within: vec![],
+                without_sizes: true,
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+    let alice_facet = facets.facets[0]
+        .buckets
+        .iter()
+        .find(|b| b.value.as_deref() == Some("alice@example.com"))
+        .unwrap();
+    assert_eq!(alice_facet.file_count, 6);
+    fx.cleanup();
+}
+
+#[test]
+fn combined_sender_aliases_survive_all_paths_and_force_walk() {
+    use crate::catalog::{
+        AggregateWait,
+        browse::{FORCE_WALK, FileBrowseRequest},
+        grouped_list::GroupedOptions,
+        threaded::{
+            ThreadDownload, ThreadGroupKey, ThreadLevelSpec, ThreadNodesRequest, ThreadPathSegment,
+            ThreadSortBy,
+        },
+    };
+    let (fx, _, _) = catalog(20);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        r#"UPDATE files SET content_type='photos', known_bytes=file_id*10, post_date_utc=1700000000+file_id,
+           normalized_sender=CASE file_id
+             WHEN 1 THEN 'Alice <alice@example.com>'
+             WHEN 2 THEN 'alice@example.com (Alice)'
+             WHEN 3 THEN '&#x22;Alice&#x22; &#x3c;alice@example.com&#x3e;'
+             WHEN 4 THEN 'Bob <bob@example.com>'
+             WHEN 5 THEN 'bob@example.com (Bob)'
+             WHEN 6 THEN '"Bob" <BOB@EXAMPLE.COM>'
+             ELSE 'Carol <carol@example.com>' END;
+           UPDATE articles SET sender_id=NULL;
+           DELETE FROM senders;"#,
+    );
+    cat.combine_groups(
+        "sender",
+        &["alice@example.com".into(), "bob@example.com".into()],
+        Some("alice@example.com"),
+        Some("Merged Poster"),
+    )
+    .unwrap();
+    store_all(cat);
+
+    let req = ThreadNodesRequest {
+        scope: QueryScope::FollowedGroups,
+        content_type: Some(ContentType::Photos),
+        member_selector: None,
+        search_phrase: None,
+        max_crosspost_groups: None,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 1_700_000_100,
+        timezone_offset_secs: 0,
+        levels: vec![ThreadLevelSpec {
+            key: ThreadGroupKey::Sender,
+            sort_by: ThreadSortBy::Count,
+            direction: SortDirection::Desc,
+        }],
+        path: vec![],
+        within: vec![],
+        leaf_sort_keys: vec![],
+        cursor: None,
+        page_size: Some(50),
+    };
+    let expected_pred = MemberExpr::Or(vec![
+        eq(AttributeKey::Sender, "alice@example.com"),
+        eq(AttributeKey::Sender, "bob@example.com"),
+    ]);
+
+    // 1. Threaded top-level returns canonical value, display label, full count, and Or predicate.
+    let top = cat
+        .browse_thread_nodes(&req, AggregateWait::default())
+        .unwrap();
+    let merged = top
+        .branches
+        .iter()
+        .find(|b| b.value.as_deref() == Some("alice@example.com"))
+        .unwrap();
+    assert_eq!(merged.label, "Merged Poster");
+    assert_eq!(merged.file_count, 6);
+    assert_eq!(merged.predicate.as_ref(), Some(&expected_pred));
+
+    // 2. Branch drill-down returns all 6 files under both normal path and FORCE_WALK.
+    let mut drill = req.clone();
+    drill.path.push(ThreadPathSegment {
+        key: ThreadGroupKey::Sender,
+        value: Some("alice@example.com".into()),
+        set_id: None,
+    });
+    for force in [false, true] {
+        FORCE_WALK.set(force);
+        let drilled = cat.browse_thread_nodes(&drill, AggregateWait::default());
+        FORCE_WALK.set(false);
+        let drilled = drilled.unwrap();
+        let mut ids: Vec<_> = drilled.files.iter().map(|f| f.file_id.get()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6], "force_walk={force}");
+    }
+
+    // 3. browse_files with branch predicate returns all 6 files; raw Bob stays literal (3 files).
+    let base_ast = QueryAst {
+        semantic_version: 1,
+        content_type: ContentType::Photos,
+        projection: Projection::Files,
+        scope: QueryScope::FollowedGroups,
+        set_gate: None,
+        member_selector: Some(expected_pred.clone()),
+        hierarchy_keys: vec![],
+        sort_keys: vec![],
+        include_singletons_in_sets: true,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        page_size: 50,
+    };
+    fn browse_req(ast: &QueryAst) -> FileBrowseRequest<'_> {
+        FileBrowseRequest {
+            ast,
+            search_phrase: None,
+            max_crosspost_groups: None,
+            branch: None,
+            cursor: None,
+        }
+    }
+    assert_eq!(
+        cat.browse_files(browse_req(&base_ast), AggregateWait::default())
+            .unwrap()
+            .items
+            .len(),
+        6
+    );
+    let raw_bob_ast = QueryAst {
+        member_selector: Some(eq(AttributeKey::Sender, "bob@example.com")),
+        ..base_ast.clone()
+    };
+    assert_eq!(
+        cat.browse_files(browse_req(&raw_bob_ast), AggregateWait::default())
+            .unwrap()
+            .items
+            .len(),
+        3
+    );
+
+    // 4. Grouped view keeps canonical value, explicit label, Or predicate, and full count.
+    let plain_ast = QueryAst {
+        member_selector: None,
+        ..base_ast
+    };
+    let grouped_opts = GroupedOptions {
+        levels: vec![ThreadLevelSpec {
+            key: ThreadGroupKey::Sender,
+            sort_by: ThreadSortBy::Count,
+            direction: SortDirection::Desc,
+        }],
+        within: vec![],
+        evaluated_at_utc_secs: 1_700_000_100,
+        timezone_offset_secs: 0,
+        closed: false,
+        toggled: Default::default(),
+        max_crosspost_groups: None,
+    };
+    let grouped_page = cat
+        .browse_grouped(browse_req(&plain_ast), &grouped_opts)
+        .unwrap();
+    let heading = grouped_page
+        .headings
+        .iter()
+        .find(|h| h.value.as_deref() == Some("alice@example.com"))
+        .unwrap();
+    assert_eq!(heading.label, "Merged Poster");
+    assert_eq!(heading.file_count, 6);
+    assert_eq!(heading.predicate.as_ref(), Some(&expected_pred));
+
+    // 5. grouped view, grouped_files, and selection manifest with `within` return all 6 files.
+    let within_opts = GroupedOptions {
+        levels: vec![],
+        within: vec![ThreadPathSegment {
+            key: ThreadGroupKey::Sender,
+            value: Some("alice@example.com".into()),
+            set_id: None,
+        }],
+        ..grouped_opts
+    };
+    assert_eq!(
+        cat.browse_grouped(browse_req(&plain_ast), &within_opts)
+            .unwrap()
+            .items
+            .len(),
+        6
+    );
+    let gfiles = cat
+        .grouped_files(browse_req(&plain_ast), &within_opts, &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(gfiles.len(), 6);
+    let manifest = cat
+        .build_selection_manifest_from_query(
+            "download",
+            browse_req(&plain_ast),
+            Some(&within_opts),
+            &[],
+            None,
+            None,
+            None,
+            || false,
+            |_, _| {},
+        )
+        .unwrap();
+    assert_eq!(manifest.total_files, 6);
+
+    // 6. ThreadDownload::folders puts both Alice and Bob under "Merged Poster".
+    let dl: ThreadDownload = serde_json::from_value(serde_json::json!({
+        "scope": {"scope": "followed_groups"},
+        "evaluated_at_utc_secs": 0,
+        "timezone_offset_secs": 0,
+        "levels": ["content_type", "sender"],
+        "starts": [{"files": ["1", "2", "3", "4", "5", "6"], "at": 0, "label": "photos"}]
+    }))
+    .unwrap();
+    let folders = dl
+        .folders(
+            cat,
+            &[
+                FileId(1),
+                FileId(2),
+                FileId(3),
+                FileId(4),
+                FileId(5),
+                FileId(6),
+            ],
+        )
+        .unwrap();
+    assert!(
+        folders.iter().all(|p| p == &["photos", "Merged Poster"]),
+        "unexpected folders: {folders:?}"
+    );
+    fx.cleanup();
+}
+
+#[test]
+fn zone_map_backfill_populates_existing_blocks_without_clearing_changes() {
+    let (fx, groups, _) = catalog(40);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        &format!(
+            "DELETE FROM file_groups;
+             INSERT INTO file_groups(group_id, kind, file_id, post_date_utc)
+             SELECT CASE WHEN file_id <= 16 THEN {g2} ELSE {g1} END,
+                    CASE WHEN file_id <= 16 THEN 1 ELSE 0 END,
+                    file_id, file_id
+             FROM files;
+             UPDATE files SET content_type = CASE WHEN file_id <= 16 THEN 'videos' ELSE 'photos' END;",
+            g1 = groups[0].get(),
+            g2 = groups[1].get(),
+        ),
+    );
+    store_all(cat);
+    // Simulate an existing pre-0026 catalog: empty file_index_block_meta + one dirty row in block 1.
+    sql(
+        cat,
+        "DELETE FROM file_index_block_meta;
+         UPDATE files SET display_filename = 'dirty.jpg' WHERE file_id = 17;",
+    );
+    assert_eq!(count(cat, "SELECT count(*) FROM file_index_block_meta"), 0);
+    assert_eq!(
+        count(
+            cat,
+            "SELECT count(*) FROM file_index_changes WHERE file_id = 17"
+        ),
+        1
+    );
+    store_all(cat);
+    assert!(count(cat, "SELECT count(*) FROM file_index_block_meta") >= 2);
+    assert_eq!(
+        count(
+            cat,
+            "SELECT count(*) FROM file_index_changes WHERE file_id = 17"
+        ),
+        1,
+        "zone-map backfill must never clear file_index_changes"
+    );
+    cat.file_index.telemetry.reset();
+    let spec = PopulationSpec {
+        scope: QueryScope::Group(groups[0]),
+        content_type: Some(ContentType::Photos),
+        selector: None,
+        hide_known_incomplete: false,
+        search_phrase: None,
+        max_crosspost_groups: None,
+        rules: vec![],
+        now: 0,
+        offset: 0,
+        mode: PopulationMode::GroupedBrowse,
+        path: vec![],
+    };
+    let reader = cat.checkout_reader().unwrap();
+    let list = spec
+        .indexed(&reader, &cat.file_index, false)
+        .unwrap()
+        .unwrap();
+    let (total, _) = list
+        .tally(&[Grouping::Attribute(AttributeKey::Extension)], None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(total, 24);
+    assert!(
+        cat.file_index
+            .telemetry
+            .blocks_skipped_zone_map
+            .load(Ordering::Relaxed)
+            >= 1
+    );
+    drop(reader);
+    fx.cleanup();
+}
+
+#[test]
+fn sender_dictionary_caches_updates_incrementally_and_rebuilds() {
+    use crate::catalog::IngestRecord;
+    let (fx, _, epochs) = catalog(20);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET normalized_sender = CASE
+            WHEN file_id = 1 THEN 'Alice <alice@example.com>'
+            WHEN file_id = 2 THEN 'alice@example.com (Alice)'
+            ELSE 'Bob <bob@example.com>' END;
+         UPDATE articles SET sender_id = NULL;
+         DELETE FROM senders;",
+    );
+    let v1 = cat
+        .with_reader(|db| {
+            cat.sender_dict
+                .variants_for(db, &["alice@example.com"], Some(ContentType::Photos))
+        })
+        .unwrap();
+    assert_eq!(cat.sender_dict.rebuild_count(), 1);
+    assert!(v1.iter().any(|s| s == "Alice <alice@example.com>"));
+    assert!(v1.iter().any(|s| s == "alice@example.com (Alice)"));
+
+    // Second lookup hits memory with zero rebuilds.
+    let v2 = cat
+        .with_reader(|db| {
+            cat.sender_dict
+                .variants_for(db, &["alice@example.com"], Some(ContentType::Photos))
+        })
+        .unwrap();
+    assert_eq!(v1, v2);
+    assert_eq!(cat.sender_dict.rebuild_count(), 1);
+
+    // Incremental ingest adds a new sender without triggering a full rebuild.
+    cat.ingest_batch(&[IngestRecord {
+        message_id: Some("<dana-dict@example.invalid>".into()),
+        subject: "dana.jpg (1/1)".into(),
+        sender: Some("Dana <dana@example.com>".into()),
+        post_date_utc: Some(1_700_000_500),
+        declared_bytes: Some(100),
+        epoch_id: epochs[0],
+        article_number: 99_999,
+        observed_at_utc: 1_700_000_500,
+        file_id: FileId(100),
+        filename: Some("dana.jpg".into()),
+        content_type: ContentType::Photos,
+        known_bytes: Some(100),
+        part_number: 1,
+        range_start: 0,
+        range_end: 99,
+    }])
+    .unwrap();
+    let dana = cat
+        .with_reader(|db| {
+            cat.sender_dict
+                .variants_for(db, &["dana@example.com"], Some(ContentType::Photos))
+        })
+        .unwrap();
+    assert!(dana.iter().any(|s| s == "dana <dana@example.com>"));
+    assert_eq!(
+        cat.sender_dict.rebuild_count(),
+        1,
+        "incremental ingest should update SenderDictionary in place"
+    );
+
+    // Explicit clear forces a clean rebuild.
+    cat.sender_dict.clear();
+    let rebuilt = cat
+        .with_reader(|db| {
+            cat.sender_dict
+                .variants_for(db, &["alice@example.com"], Some(ContentType::Photos))
+        })
+        .unwrap();
+    assert_eq!(rebuilt, v1);
+    assert_eq!(cat.sender_dict.rebuild_count(), 2);
+    fx.cleanup();
+}
+
+#[test]
+fn branch_directory_and_parent_masks_skip_blocks_and_invalidate() {
+    let (fx, _, _) = catalog(100);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET content_type='photos', known_bytes=10, extension='jpg',
+           normalized_sender=CASE
+             WHEN file_id <= 10 THEN 'Alice <alice@example.com>'
+             WHEN file_id = 17 THEN 'Alice2 <alice2@example.com>'
+             ELSE 'Bob <bob@example.com>' END;
+         UPDATE articles SET sender_id=NULL;
+         DELETE FROM senders;
+         UPDATE catalog_meta SET catalog_revision=catalog_revision+1;",
+    );
+    cat.combine_groups(
+        "sender",
+        &["alice@example.com".into(), "alice2@example.com".into()],
+        Some("alice@example.com"),
+        Some("Team Alice"),
+    )
+    .unwrap();
+    store_all(cat);
+
+    let sender = Grouping::Attribute(AttributeKey::Sender);
+    let ext = Grouping::Attribute(AttributeKey::Extension);
+    let parent_spec = PopulationSpec {
+        scope: QueryScope::FollowedGroups,
+        content_type: Some(ContentType::Photos),
+        selector: None,
+        hide_known_incomplete: false,
+        search_phrase: None,
+        max_crosspost_groups: None,
+        rules: vec![],
+        now: 0,
+        offset: 0,
+        mode: PopulationMode::GroupedBrowse,
+        path: vec![],
+    };
+    let reader = cat.checkout_reader().unwrap();
+    let parent = parent_spec
+        .indexed(&reader, &cat.file_index, false)
+        .unwrap()
+        .unwrap();
+    let (ptotal, _) = parent.tally(&[sender], None).unwrap().unwrap();
+    assert_eq!(ptotal, 100);
+    drop(reader);
+
+    // Child expand skips blocks 2..=6 (only blocks 0 and 1 hold Alice / Alice2).
+    let child_spec = PopulationSpec {
+        path: vec![(sender, Some("alice@example.com".into()), None)],
+        ..parent_spec.clone()
+    };
+    cat.file_index.telemetry.reset();
+    let reader = cat.checkout_reader().unwrap();
+    let child = child_spec
+        .indexed(&reader, &cat.file_index, false)
+        .unwrap()
+        .unwrap();
+    let (ctotal, _) = child.tally(&[ext], None).unwrap().unwrap();
+    assert_eq!(ctotal, 11);
+    let loaded = cat
+        .file_index
+        .telemetry
+        .blocks_loaded
+        .load(Ordering::Relaxed);
+    assert!(
+        loaded <= 2,
+        "expected BranchDirectory to skip non-matching blocks, loaded {loaded}"
+    );
+    drop(reader);
+
+    // Uncombining bumps alias_generation and invalidates cached BranchDirectory.
+    cat.uncombine_group("sender", Some("alice2@example.com"), None)
+        .unwrap();
+    let reader = cat.checkout_reader().unwrap();
+    let child = child_spec
+        .indexed(&reader, &cat.file_index, false)
+        .unwrap()
+        .unwrap();
+    let (ctotal, _) = child.tally(&[ext], None).unwrap().unwrap();
+    assert_eq!(ctotal, 10);
+    drop(reader);
+
+    // Hiding a file bumps policy_generation and invalidates cached results.
+    sql(
+        cat,
+        "INSERT INTO policy_rules(axis, target_kind, target_id, enabled) VALUES ('hide', 'logical_file', 1, 1);
+         UPDATE catalog_meta SET policy_generation = policy_generation + 1;",
+    );
+    let reader = cat.checkout_reader().unwrap();
+    let child = child_spec
+        .indexed(&reader, &cat.file_index, false)
+        .unwrap()
+        .unwrap();
+    let (ctotal, _) = child.tally(&[ext], None).unwrap().unwrap();
+    assert_eq!(ctotal, 9);
+    drop(reader);
+    fx.cleanup();
+}
+
+#[test]
+fn file_index_lru_evicts_oldest_and_caches_new_block() {
+    let (fx, _, _) = catalog(64);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET content_type='photos', known_bytes=10,
+           normalized_sender='poster@example.com';
+         UPDATE articles SET sender_id=NULL;
+         DELETE FROM senders;
+         UPDATE catalog_meta SET catalog_revision=catalog_revision+1;",
+    );
+    store_all(cat);
+    let reader = cat.checkout_reader().unwrap();
+    let blocks = Blocks::read(&reader).unwrap();
+    let make_held = |block: i64| -> Held {
+        let sign = blocks.all[block as usize].clone();
+        let part = stored_part(&reader, block, 0, &sign, Columns::FIRST).unwrap();
+        let mut parts: [Option<Arc<Part>>; KINDS.len()] = Default::default();
+        parts[0] = Some(Arc::new(part));
+        Held {
+            sign,
+            changed: Arc::default(),
+            parts,
+            used: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            charged: 0,
+        }
+    };
+    let h0 = make_held(0);
+    let h1 = make_held(1);
+    let h2 = make_held(2);
+    let b0 = h0.bytes();
+    let b1 = h1.bytes();
+    let b2 = h2.bytes();
+    let limit = (b0 + b1).max(b0 + b2);
+    assert!(
+        limit < b0 + b1 + b2,
+        "limit must force eviction of one block"
+    );
+    h0.used.store(20, Ordering::Relaxed);
+    h1.used.store(10, Ordering::Relaxed);
+    h2.used.store(30, Ordering::Relaxed);
+
+    cat.file_index.forget();
+    cat.file_index.keep_with_limit(0, h0, limit);
+    cat.file_index.keep_with_limit(1, h1, limit);
+    cat.file_index.keep_with_limit(2, h2, limit);
+
+    let cache = cat.file_index.cache();
+    assert!(cache.blocks.contains_key(&2), "new block must be cached");
+    assert!(
+        !cache.blocks.contains_key(&1),
+        "oldest block must be evicted"
+    );
+    assert!(
+        cache.blocks.contains_key(&0),
+        "more recent block should remain"
+    );
+    drop(cache);
+    drop(reader);
+    fx.cleanup();
+}
+
+fn tally_spec(kind: ContentType, path: Path) -> PopulationSpec {
+    PopulationSpec {
+        scope: QueryScope::FollowedGroups,
+        content_type: Some(kind),
+        selector: None,
+        hide_known_incomplete: false,
+        search_phrase: None,
+        max_crosspost_groups: None,
+        rules: vec![],
+        now: 0,
+        offset: 0,
+        mode: PopulationMode::GroupedBrowse,
+        path,
+    }
+}
+
+fn warm_tally(
+    cat: &SqliteCatalog,
+    spec: &PopulationSpec,
+    key: Grouping,
+    sized: bool,
+    parallel: bool,
+) -> (u64, Vec<String>) {
+    cat.opt_flags
+        .parallel_reduction
+        .store(parallel, Ordering::Relaxed);
+    let reader = cat.checkout_reader().unwrap();
+    let list = spec
+        .indexed(&reader, &cat.file_index, false)
+        .unwrap()
+        .unwrap();
+    let mut sizer = sized.then(|| Sizer::patient(&reader, &cat.posted_sizes).unwrap());
+    let (total, mut levels) = list.tally(&[key], sizer.as_mut()).unwrap().unwrap();
+    (total, shown(levels.pop().unwrap()))
+}
+
+#[test]
+fn warm_tally_resolves_parent_tags_and_unidentified_name_columns() {
+    let (fx, _, _) = catalog(100);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET content_type='unidentified',
+                normalized_subject='trip set_04', display_filename='trip_04_002.jpg';
+              INSERT INTO sets(set_id,title,content_type,set_tag,created_revision)
+                VALUES(1,'One','photos','blue',1);
+              INSERT INTO set_members(set_id,file_id,ordinal,origin)
+                SELECT 1,file_id,file_id,'inferred' FROM files WHERE file_id%2=0;",
+    );
+    store_all(cat);
+    let ext = Grouping::Attribute(AttributeKey::Extension);
+    let tag = Grouping::Attribute(AttributeKey::SetTag);
+    let pattern =
+        crate::grouping::subject_pattern(Some("trip set_04"), Some("trip_04_002.jpg")).unwrap();
+    for (parent, value, expected) in [
+        (tag, "blue", 50),
+        (Grouping::SubjectPattern, pattern.as_str(), 100),
+        (Grouping::SetNumber, "Set 4", 100),
+    ] {
+        let spec = tally_spec(
+            ContentType::Unidentified,
+            vec![(parent, Some(value.into()), None)],
+        );
+        let sequential = warm_tally(cat, &spec, ext, false, false);
+        assert_eq!(sequential.0, expected, "{parent:?}");
+        cat.file_index.parallel_blocks.store(0, Ordering::Relaxed);
+        assert_eq!(
+            warm_tally(cat, &spec, ext, false, true),
+            sequential,
+            "{parent:?}"
+        );
+        assert_eq!(
+            cat.file_index.parallel_blocks.load(Ordering::Relaxed),
+            if parent == tag { 7 } else { 0 }
+        );
+    }
+    fx.cleanup();
+}
+
+#[test]
+fn sized_parallel_tally_counts_warm_and_cold_unstored_tail_once() {
+    let (fx, _, _) = catalog(100);
+    let cat = &fx.catalog;
+    sql(cat, "UPDATE files SET content_type=CASE WHEN file_id BETWEEN 32 AND 47 THEN 'videos' ELSE 'photos' END,
+                extension='jpg', known_bytes=file_id*10,
+                normalized_sender=CASE WHEN file_id >= 96 THEN 'tail@example.com' ELSE 'base@example.com' END;");
+    store_all(cat);
+    let ext = Grouping::Attribute(AttributeKey::Extension);
+    let sender = Grouping::Attribute(AttributeKey::Sender);
+    // An extension path would preselect candidates and bypass zone-map pruning.
+    let spec = tally_spec(
+        ContentType::Photos,
+        vec![(Grouping::SetStatus, Some("ungrouped".into()), None)],
+    );
+    for known in [true, false] {
+        if !known {
+            sql(
+                cat,
+                "UPDATE files SET known_bytes=NULL WHERE file_id=100;
+                UPDATE catalog_meta SET catalog_revision=catalog_revision+1;",
+            );
+        }
+        cat.file_index.forget();
+        let blocks = Blocks::read(&cat.checkout_reader().unwrap()).unwrap();
+        assert_eq!(blocks.all.len(), 7);
+        assert!(blocks.all[..6].iter().all(Sign::is_stored));
+        assert!(!blocks.all[6].is_stored());
+        let sequential = warm_tally(cat, &spec, sender, true, false);
+        assert_eq!(sequential.0, 84);
+        *cat.file_index.membership.lock().unwrap() = list::Membership::default();
+        cat.file_index.parallel_blocks.store(0, Ordering::Relaxed);
+        cat.file_index.telemetry.reset();
+        assert_eq!(warm_tally(cat, &spec, sender, true, true), sequential);
+        assert_eq!(
+            cat.file_index.parallel_blocks.load(Ordering::Relaxed),
+            if known { 6 } else { 5 }
+        );
+        assert_eq!(
+            cat.file_index
+                .telemetry
+                .blocks_loaded
+                .load(Ordering::Relaxed),
+            6
+        );
+        assert_eq!(
+            cat.file_index
+                .telemetry
+                .blocks_skipped_zone_map
+                .load(Ordering::Relaxed),
+            1
+        );
+        let mut child = spec.clone();
+        child
+            .path
+            .push((sender, Some("tail@example.com".into()), None));
+        cat.file_index.telemetry.reset();
+        assert_eq!(warm_tally(cat, &child, ext, false, false).0, 5);
+        assert_eq!(
+            cat.file_index
+                .telemetry
+                .blocks_loaded
+                .load(Ordering::Relaxed),
+            1
+        );
+    }
+    fx.cleanup();
+}
+
+#[test]
+fn cancelled_parallel_tally_publishes_no_membership() {
+    use crate::catalog::asker::Asker;
+    let (fx, _, _) = catalog(100);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET content_type='photos', extension='jpg';",
+    );
+    store_all(cat);
+    let ext = Grouping::Attribute(AttributeKey::Extension);
+    let spec = tally_spec(ContentType::Photos, vec![(ext, Some("jpg".into()), None)]);
+    let sender = Grouping::Attribute(AttributeKey::Sender);
+    assert_eq!(warm_tally(cat, &spec, sender, false, false).0, 100);
+    assert!(!cat.file_index.membership.lock().unwrap().is_empty());
+    *cat.file_index.membership.lock().unwrap() = list::Membership::default();
+    cat.opt_flags
+        .parallel_reduction
+        .store(true, Ordering::Relaxed);
+    let asker = Asker::default();
+    let mut reader = cat.open_dedicated_read_connection().unwrap();
+    let index = cat.file_index.clone();
+    let request = asker.clone();
+    reader
+        .progress_handler(
+            1000,
+            Some(move || {
+                if index.parallel_blocks.load(Ordering::Relaxed) > 0 {
+                    request.leave();
+                }
+                request.has_left()
+            }),
+        )
+        .unwrap();
+    let list = spec
+        .indexed(&reader, &cat.file_index, false)
+        .unwrap()
+        .unwrap();
+    let start = Instant::now();
+    assert!(list.tally(&[sender], None).is_err());
+    assert!(asker.has_left());
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(cat.file_index.membership.lock().unwrap().is_empty());
+    drop(reader);
+    fx.cleanup();
+}
+
+#[test]
+fn cancelled_spill_merge_releases_runs_and_publishes_no_membership() {
+    let (fx, _, _) = catalog(100);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET content_type='photos', extension='jpg',
+              normalized_sender='sender-' || file_id;",
+    );
+    store_all(cat);
+    let ext = Grouping::Attribute(AttributeKey::Extension);
+    let spec = tally_spec(ContentType::Photos, vec![(ext, Some("jpg".into()), None)]);
+    let sender = Grouping::Attribute(AttributeKey::Sender);
+    cat.opt_flags
+        .membership_reuse
+        .store(true, Ordering::Relaxed);
+    assert_eq!(warm_tally(cat, &spec, sender, false, false).0, 100);
+    *cat.file_index.membership.lock().unwrap() = list::Membership::default();
+
+    // All blocks are warm and fit in one scan interval. The next progress check
+    // with live scratch reservations is in the sorted-run merge.
+    let mut reader = cat.open_dedicated_read_connection().unwrap();
+    let scratch = cat.scratch.clone();
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let signal = interrupted.clone();
+    reader
+        .progress_handler(
+            1000,
+            Some(move || {
+                if scratch.reserved_bytes() > 0 {
+                    signal.store(true, Ordering::Relaxed);
+                    return true;
+                }
+                false
+            }),
+        )
+        .unwrap();
+    let list = spec
+        .indexed(&reader, &cat.file_index, false)
+        .unwrap()
+        .unwrap();
+    let start = Instant::now();
+    let err = list.tally_with_limit(&[sender], None, 1024).unwrap_err();
+    assert!(interrupted.load(Ordering::Relaxed), "{err}");
+    assert!(err.to_string().contains("interrupt"), "{err}");
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(cat.scratch.reserved_bytes(), 0);
+    assert!(cat.file_index.membership.lock().unwrap().is_empty());
+    drop(reader);
+    fx.cleanup();
+}
+
+#[test]
+fn clean_cache_admissions_only_measure_the_incoming_parts() {
+    let index = FileIndex::default();
+    for id in 0..128 {
+        let mut held = Held::default();
+        held.parts[0] = Some(Arc::new(Part::new(id * BLOCK, &[], Columns::FIRST)));
+        index.keep_with_limit(id, held, usize::MAX);
+    }
+    let cache = index.cache();
+    assert_eq!(cache.blocks.len(), 128);
+    for held in cache.blocks.values() {
+        assert_eq!(
+            held.parts[0]
+                .as_ref()
+                .unwrap()
+                .recounts
+                .load(Ordering::Relaxed),
+            1
+        );
+    }
+}
+
+#[test]
+fn lazy_sender_and_predicate_growth_is_charged_before_eviction() {
+    let index = FileIndex::default();
+    let block = |id: i64| {
+        let row = FileRow {
+            id: id * BLOCK,
+            sender: Some("Alice <alice@example.com>".into()),
+            subject: Some("trip".into()),
+            ..FileRow::default()
+        };
+        let mut held = Held::default();
+        held.parts[0] = Some(Arc::new(Part::new(id * BLOCK, &[&row], Columns::FIRST)));
+        held.used.store(id as u64, Ordering::Relaxed);
+        held
+    };
+    let (old, recent, incoming) = (block(0), block(1), block(2));
+    let limit = old.bytes() + recent.bytes() + incoming.bytes();
+    index.keep_with_limit(0, old, limit);
+    index.keep_with_limit(1, recent, limit);
+    let part = index.cache().blocks[&1].parts[0].clone().unwrap();
+    let initial = part.held_bytes();
+    part.sender_keys();
+    let with_keys = part.held_bytes();
+    assert!(with_keys > initial);
+    let names = part::Names {
+        subject: Texts::new([Some("trip")].into_iter()),
+        filename: Texts::new([None].into_iter()),
+    };
+    part.test(&names, true, &part::NameTest::Contains("trip".into()))
+        .unwrap();
+    assert!(part.held_bytes() > with_keys);
+    index.keep_with_limit(2, incoming, limit);
+    let cache = index.cache();
+    assert!(!cache.blocks.contains_key(&0));
+    assert!(cache.blocks.contains_key(&1) && cache.blocks.contains_key(&2));
+    assert_eq!(
+        cache.bytes,
+        cache.blocks.values().map(Held::bytes).sum::<usize>()
+    );
+    assert!(cache.bytes <= limit);
+}
+
+#[test]
+fn dirty_rebuild_recovers_truncated_first_with_posted_sizes() {
+    let (fx, _, _) = catalog(48);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET content_type='photos', known_bytes=NULL, extension='jpg';",
+    );
+    store_all(cat);
+    sql(
+        cat,
+        &format!(
+            "UPDATE file_index SET data=substr(data,1,8) WHERE part={};
+         UPDATE files SET extension='png' WHERE file_id BETWEEN 1 AND {};",
+            part_key(0, 0, Columns::FIRST),
+            MANY_CHANGES + 1
+        ),
+    );
+    let before = Blocks::read(&cat.checkout_reader().unwrap()).unwrap();
+    let sign = &before.all[0];
+    assert!(sign.changes.len() > MANY_CHANGES);
+    assert!(Columns(sign.stored).has(Columns::POSTED));
+    store_all(cat);
+    let db = cat.checkout_reader().unwrap();
+    let after = Blocks::read(&db).unwrap();
+    let rebuilt = &after.all[0];
+    assert_eq!(rebuilt.version, sign.version + 1);
+    assert!(rebuilt.changes.is_empty());
+    let part = stored_part(&db, 0, 0, rebuilt, Columns::FIRST.with(Columns::POSTED)).unwrap();
+    assert_eq!(part.len(), BLOCK as usize - 1);
+    assert_eq!(part.extension.get(0), Some("png"));
+    for at in 0..part.len() {
+        let size = crate::catalog::posted_size::look_up(&db, part.id(at), "").unwrap();
+        assert_eq!(part.posted_col().unwrap().get(at), Some(size.unwrap_or(-1)));
+    }
+    drop(db);
+    fx.cleanup();
+}
+
+#[test]
+fn metadata_backfill_rebuilds_truncated_and_missing_populated_first() {
+    let (fx, _, _) = catalog(48);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET content_type='photos', extension='jpg';",
+    );
+    store_all(cat);
+    let before = Blocks::read(&cat.checkout_reader().unwrap()).unwrap();
+    sql(
+        cat,
+        &format!(
+            "DELETE FROM file_index_block_meta WHERE block IN (0,1);
+        UPDATE file_index SET data=substr(data,1,8) WHERE part={};
+        DELETE FROM file_index WHERE part={};
+        UPDATE files SET extension='png' WHERE file_id=1;",
+            part_key(0, 0, Columns::FIRST),
+            part_key(1, 0, Columns::FIRST)
+        ),
+    );
+    assert_eq!(
+        count(
+            cat,
+            "SELECT count(*) FROM file_index_changes WHERE file_id=1"
+        ),
+        1
+    );
+    store_all(cat);
+    let reader = cat.checkout_reader().unwrap();
+    let after = Blocks::read(&reader).unwrap();
+    for block in [0, 1] {
+        let sign = &after.all[block];
+        assert_eq!(sign.version, before.all[block].version + 1);
+        assert!(sign.changes.is_empty());
+        let meta = after.metas[block].as_ref().unwrap();
+        assert_eq!(meta.base_version, sign.version);
+        assert_ne!(meta.kinds_mask & 1, 0);
+        let part = stored_part(
+            &reader,
+            block as i64,
+            0,
+            sign,
+            Columns::FIRST.with(Columns::POSTED),
+        )
+        .unwrap();
+        assert_eq!(part.len(), if block == 0 { 15 } else { 16 });
+        if block == 0 {
+            assert_eq!(part.extension.get(0), Some("png"));
+        }
+    }
+    drop(reader);
+    let spec = tally_spec(ContentType::Photos, vec![]);
+    assert_eq!(
+        warm_tally(
+            cat,
+            &spec,
+            Grouping::Attribute(AttributeKey::Extension),
+            true,
+            false
+        )
+        .0,
+        48
+    );
+    fx.cleanup();
+}
+
+#[test]
+fn parallel_reduction_matches_sequential_with_aliases_and_rules() {
+    let (fx, _, _) = catalog(100);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET content_type='photos', known_bytes=file_id*10, post_date_utc=1700000000+file_id,
+           normalized_sender=CASE file_id % 4
+             WHEN 0 THEN 'Alice <alice@example.com>'
+             WHEN 1 THEN 'alice@example.com (Alice)'
+             WHEN 2 THEN 'Bob <bob@example.com>'
+             ELSE 'Carol <carol@example.com>' END;
+         UPDATE articles SET sender_id=NULL;
+         DELETE FROM senders;
+         UPDATE catalog_meta SET catalog_revision=catalog_revision+1;",
+    );
+    cat.combine_groups(
+        "sender",
+        &["alice@example.com".into(), "bob@example.com".into()],
+        Some("alice@example.com"),
+        Some("Alice+Bob"),
+    )
+    .unwrap();
+    sql(
+        cat,
+        "INSERT INTO policy_rules(axis, target_kind, target_id, enabled) VALUES ('hide', 'logical_file', 4, 1);
+         UPDATE catalog_meta SET policy_generation = policy_generation + 1;",
+    );
+    store_all(cat);
+
+    let spec = PopulationSpec {
+        scope: QueryScope::FollowedGroups,
+        content_type: Some(ContentType::Photos),
+        selector: None,
+        hide_known_incomplete: false,
+        search_phrase: None,
+        max_crosspost_groups: None,
+        rules: vec![],
+        now: 0,
+        offset: 0,
+        mode: PopulationMode::GroupedBrowse,
+        path: vec![],
+    };
+    let sender = Grouping::Attribute(AttributeKey::Sender);
+    let snapshot = |buckets: Vec<Bucket>| {
+        let mut rows: Vec<_> = buckets
+            .into_iter()
+            .map(|b| (b.value, b.label, b.files, b.bytes, b.latest, b.predicate))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    };
+
+    // Sequential run warms cache.
+    cat.opt_flags
+        .parallel_reduction
+        .store(false, Ordering::Relaxed);
+    let reader = cat.checkout_reader().unwrap();
+    let seq_list = spec
+        .indexed(&reader, &cat.file_index, false)
+        .unwrap()
+        .unwrap();
+    let (seq_total, mut seq_buckets) = seq_list.tally(&[sender], None).unwrap().unwrap();
+    let seq = snapshot(seq_buckets.pop().unwrap());
+    drop(reader);
+
+    // Parallel run over warm blocks must match identically.
+    cat.opt_flags
+        .parallel_reduction
+        .store(true, Ordering::Relaxed);
+    let reader = cat.checkout_reader().unwrap();
+    let par_list = spec
+        .indexed(&reader, &cat.file_index, false)
+        .unwrap()
+        .unwrap();
+    let (par_total, mut par_buckets) = par_list.tally(&[sender], None).unwrap().unwrap();
+    let par = snapshot(par_buckets.pop().unwrap());
+    drop(reader);
+
+    assert_eq!(par_total, seq_total);
+    assert_eq!(par, seq);
+    fx.cleanup();
+}
+
+#[test]
+fn leaf_expansion_single_scan_reports_exact_total() {
+    use crate::catalog::{
+        AggregateWait,
+        threaded::{ThreadGroupKey, ThreadLevelSpec, ThreadNodesRequest, ThreadSortBy},
+    };
+    let (fx, _, _) = catalog(20);
+    let cat = &fx.catalog;
+    sql(
+        cat,
+        "UPDATE files SET content_type='photos', known_bytes=10,
+           normalized_sender='poster@example.com';
+         UPDATE articles SET sender_id=NULL;
+         DELETE FROM senders;
+         UPDATE catalog_meta SET catalog_revision=catalog_revision+1;",
+    );
+    store_all(cat);
+    let req = ThreadNodesRequest {
+        scope: QueryScope::FollowedGroups,
+        content_type: Some(ContentType::Photos),
+        member_selector: None,
+        search_phrase: None,
+        max_crosspost_groups: None,
+        hide_known_incomplete: false,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        levels: vec![ThreadLevelSpec {
+            key: ThreadGroupKey::Sender,
+            sort_by: ThreadSortBy::Count,
+            direction: SortDirection::Desc,
+        }],
+        path: vec![],
+        within: vec![],
+        leaf_sort_keys: vec![],
+        cursor: None,
+        page_size: Some(2),
+    };
+    let top = cat
+        .browse_thread_nodes(&req, AggregateWait::default())
+        .unwrap();
+    let first_branch = &top.branches[0];
+    let leaf_req = ThreadNodesRequest {
+        path: vec![crate::catalog::threaded::ThreadPathSegment {
+            key: ThreadGroupKey::Sender,
+            value: first_branch.value.clone(),
+            set_id: None,
+        }],
+        ..req
+    };
+    let page = cat
+        .browse_thread_nodes(&leaf_req, AggregateWait::default())
+        .unwrap();
+    assert_eq!(page.files.len(), 2);
+    assert!(page.next_cursor.is_some());
+    assert!(page.total_is_exact);
+    assert_eq!(page.total_distinct, first_branch.file_count);
     fx.cleanup();
 }

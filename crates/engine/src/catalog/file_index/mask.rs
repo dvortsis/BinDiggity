@@ -5,7 +5,6 @@
 //! Part row indices, which can shift across insertions/deletions/reclassifications).
 //! every directory/mask carries explicit coverage/completeness semantics and fails
 //! open (missing or evicted = scan normally).
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 
@@ -40,13 +39,6 @@ impl BlockMask {
         match self {
             Self::Sparse(v) => v.capacity() * size_of::<u16>(),
             Self::Dense(_) => MASK_WORDS * size_of::<u64>(),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        match self {
-            Self::Sparse(v) => v.is_empty(),
-            Self::Dense(bits) => bits.iter().all(|&w| w == 0),
         }
     }
 

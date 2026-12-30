@@ -170,6 +170,35 @@ describe("what a file has in common with others", () => {
     expect(headingFacts(heading("subject_pattern", "walk"), file("1", { normalized_subject: null }))).toEqual([null]);
     expect(headingFacts(heading("file_pattern", "walk"), one)).toEqual([null]);
   });
+  it("uses sender names for display and canonical identities for copying and filtering", async () => {
+    const combinedPredicate: MemberExpr = { node: "or", value: [
+      { node: "leaf", value: { op: "eq", field: "sender", value: "alice@example.com" } },
+      { node: "leaf", value: { op: "eq", field: "sender", value: "bob@example.com" } },
+    ] };
+    const combinedHeading = { path: ["=alice@example.com"], at: 0, file_count: 6, key: "sender" as const,
+      value: "alice@example.com", set_id: null, label: "Merged Poster", single: false,
+      total_known_bytes: 0, estimated_bytes: 0, unknown_size_count: 0, latest_post_date_utc: null,
+      predicate: combinedPredicate, closed: false, continued: false };
+    const copied = vi.fn();
+    vi.stubGlobal("navigator", { clipboard: { writeText: copied } });
+    const headings = [{ ...combinedHeading, label: "Alice", predicate: combinedPredicate.value[0] }, combinedHeading];
+    await render(<>{headings.map(heading => <button key={heading.label} onContextMenu={event =>
+      openMenu(event, groupCopies(heading.key, heading.value, heading.label), heading.label)}>{heading.label}</button>)}<ContextMenuHost /></>);
+    for (const [index, heading] of headings.entries()) {
+      expect(headingFacts(heading)).toEqual([{
+        kind: "sender", label: `Sender “${heading.label}”`, phrase: `from “${heading.label}”`,
+        copy: heading.value, expr: heading.predicate,
+      }]);
+      const button = host.querySelectorAll("button")[index];
+      rightClick(button);
+      expect(labels()).toEqual(["Copy sender’s name", "Copy sender with address"]);
+      await choose("Copy sender’s name");
+      rightClick(button);
+      await choose("Copy sender with address");
+      expect(copied.mock.calls).toEqual([[heading.label], [heading.value]]);
+      copied.mockClear();
+    }
+  });
   it("replaces a filter that cannot hold together with the new one", () => {
     const sender = (value: string): MemberExpr => ({ node: "leaf", value: { op: "eq", field: "sender", value } });
     const words = (value: string): MemberExpr => ({ node: "leaf", value: { op: "contains", field: "subject", value } });
