@@ -498,6 +498,12 @@ impl JobRunner {
         Ok(ordered.then(|| self.transition()))
     }
 
+    fn clear_terminal_transfer(&self, outcome: JobState) {
+        if let Some(s) = self.state.upgrade() {
+            crate::automation::clear_immediate_downloads(&s, outcome);
+        }
+    }
+
     pub(crate) fn cancel_job(&self, job_id: JobId) -> Result<bool, ContractError> {
         let _guard = self.transition_of(job_id)?;
         let store = JobStore(&self.catalog);
@@ -511,6 +517,7 @@ impl JobRunner {
             {
                 self.discard_partial(&job);
             }
+            self.clear_terminal_transfer(JobState::Cancelled);
         }
         Ok(changed)
     }
@@ -686,6 +693,9 @@ impl JobRunner {
             waits.forget(id);
         }
         drop(waits);
+        if !jobs.is_empty() {
+            self.clear_terminal_transfer(JobState::Cancelled);
+        }
         for &id in jobs {
             self.signal_cancel(id);
             self.events
@@ -942,6 +952,7 @@ impl JobRunner {
     async fn run_job(self: Arc<Self>, job: DurableJob) {
         let id = job.job_id;
         let _active = ActiveJob(&self, id);
+        let transfer = matches!(job.kind, JobKind::FileDownload | JobKind::FileRetrieve);
         let runner = Arc::clone(&self);
         let is_network_job = job.kind != JobKind::GroupingRefresh;
         let (provider, repair) = (self.crawl_provider(&job), is_repair(&job));
@@ -991,6 +1002,9 @@ impl JobRunner {
             pause = (pause * 2).min(Duration::from_secs(30));
         };
         if let Some(state) = state {
+            if transfer {
+                self.clear_terminal_transfer(state);
+            }
             if state != JobState::Running {
                 self.waits().forget(id);
             }
@@ -1526,6 +1540,9 @@ impl JobRunner {
             self.waits().forget(id);
         }
         if let Some(current) = store.get(id)? {
+            if matches!(current.kind, JobKind::FileDownload | JobKind::FileRetrieve) {
+                self.clear_terminal_transfer(current.state);
+            }
             self.events
                 .publish("job_updated", json!({"job_id":id,"state":current.state}));
         }

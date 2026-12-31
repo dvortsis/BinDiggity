@@ -19,6 +19,8 @@ static BACKGROUND: AtomicBool = AtomicBool::new(true);
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UsenetQolSettings {
+    #[serde(default)]
+    pub queue_auto_clear: QueueAutoClearSettings,
     pub propagation_delay: PropagationDelaySettings,
     pub provider_routing: ProviderRoutingSettings,
     pub disk_and_io: DiskAndIoSettings,
@@ -26,6 +28,40 @@ pub struct UsenetQolSettings {
     pub par2_deobfuscation: Par2DeobfuscationSettings,
     pub volume_gap_detection: VolumeGapSettings,
     pub clutter_hygiene: ClutterHygieneSettings,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QueueAutoClearRule {
+    pub mode: AutoClearMode,
+    pub after_minutes: u32,
+    pub include_failed: bool,
+}
+
+impl Default for QueueAutoClearRule {
+    fn default() -> Self {
+        Self {
+            mode: AutoClearMode::Never,
+            after_minutes: 60,
+            include_failed: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QueueAutoClearSettings {
+    pub downloads: QueueAutoClearRule,
+    pub jobs: QueueAutoClearRule,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoClearMode {
+    Never,
+    OnRestart,
+    Immediately,
+    AfterDuration,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +222,18 @@ pub fn validate_and_normalize(
     let c = &s.clutter_hygiene;
     for (name, value, min, max) in [
         (
+            "queue_auto_clear.downloads.after_minutes",
+            u64::from(s.queue_auto_clear.downloads.after_minutes),
+            1,
+            43_200,
+        ),
+        (
+            "queue_auto_clear.jobs.after_minutes",
+            u64::from(s.queue_auto_clear.jobs.after_minutes),
+            1,
+            43_200,
+        ),
+        (
             "min_post_age_minutes",
             u64::from(p.min_post_age_minutes),
             0,
@@ -309,6 +357,22 @@ pub fn background_io_priority_enabled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn queue_auto_clear_bounds_and_defaults() {
+        let mut s: UsenetQolSettings =
+            serde_json::from_str(r#"{"queue_auto_clear":{"jobs":{"mode":"after_duration"}}}"#)
+                .unwrap();
+        assert_eq!(s.queue_auto_clear.downloads.mode, AutoClearMode::Never);
+        assert_eq!(s.queue_auto_clear.jobs.after_minutes, 60);
+        assert!(!s.queue_auto_clear.jobs.include_failed);
+        s.queue_auto_clear.jobs.after_minutes = 43_201;
+        assert!(validate_and_normalize(s.clone()).is_err());
+        s.queue_auto_clear.jobs.after_minutes = 43_200;
+        assert!(validate_and_normalize(s.clone()).is_ok());
+        s.queue_auto_clear.downloads.after_minutes = 0;
+        assert!(validate_and_normalize(s).is_err());
+    }
+
     #[test]
     fn defaults_and_normalized_json_round_trip() {
         let mut s: UsenetQolSettings =

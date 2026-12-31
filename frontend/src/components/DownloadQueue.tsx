@@ -1,3 +1,4 @@
+import { QueueAutoClear } from "./UsenetSettings";
 import { useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
 import { isHandedOver, type ApiClient } from "../api";
 import type { DecimalId, DurableJobDto, JobState, NzbDocument, QueueAction, QueuePlace } from "../contracts";
@@ -370,6 +371,7 @@ export function DownloadQueue({ client, jobs, error, stale, figures = NO_FIGURES
     { label: `Clear all ${count} from the list`, icon: ListIcon, run: clearing(everything) }, "separator",
     { label: `Delete all ${count}…`, icon: TrashIcon, danger: true, run: () => commands.remove(everything) }];
   return <>
+    <QueueAutoClear queue="downloads" />
     <QueueStatus client={client} sections={sections} figures={figures} status={status} clearEntries={everything.length ? listEntries : null} />
     <section className="panel" aria-label="Downloads in the queue">
       <div className="queue-filters">

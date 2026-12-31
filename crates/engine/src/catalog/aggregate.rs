@@ -185,6 +185,9 @@ struct State {
     jobs: Vec<Job>,
     /// The latest one first.
     ended: Vec<Job>,
+    scans: HashMap<u64, Vec<Arc<Asker>>>,
+    suppressed_cancelled: HashMap<String, Instant>,
+    immediate_clear: Option<bool>,
     last_job: u64,
     switch: Switch,
     /// Jobs that end sooner are not listed.
@@ -205,6 +208,9 @@ impl Default for State {
             looks: Vec::new(),
             jobs: Vec::new(),
             ended: Vec::new(),
+            scans: HashMap::new(),
+            suppressed_cancelled: HashMap::new(),
+            immediate_clear: None,
             last_job: 0,
             switch: Switch::default(),
             listed_after: WORTH_SHOWING,
@@ -296,6 +302,17 @@ impl State {
 
     /// Makes the work with this key a job of the user. Returns its number.
     fn add_job(&mut self, key: Key, listing: Listing) -> Option<u64> {
+        // A page can be reading while a summary of the same list starts.
+        if let Some(job) = self.jobs.iter_mut().find(|job| {
+            job.listing.identity == listing.identity
+                && self.scans.contains_key(&job.id)
+                && job.key == key
+        }) {
+            let running = self.running.get_mut(&key)?;
+            running.job = Some(job.id);
+            running.progress = job.progress.clone();
+            return Some(job.id);
+        }
         let running = self.running.get_mut(&key)?;
         self.last_job += 1;
         let id = self.last_job;
@@ -332,6 +349,12 @@ impl State {
             return false;
         };
         let mut job = self.jobs.remove(at);
+        for asker in self.scans.remove(&id).into_iter().flatten() {
+            if state == Some(JobState::Cancelled) {
+                asker.note_cancelled();
+            }
+            asker.leave();
+        }
         if let Some(running) = self.running.get(&job.key)
             && running.job == Some(id)
         {
@@ -344,7 +367,47 @@ impl State {
         true
     }
 
+    fn suppressed(&mut self, listing: &Listing, asker: &Asker) -> bool {
+        if listing.opens {
+            self.suppressed_cancelled.remove(&listing.identity);
+            return false;
+        }
+        if !self.suppressed_cancelled.contains_key(&listing.identity) {
+            return false;
+        }
+        asker.note_cancelled();
+        if let Some(job) = self
+            .ended
+            .iter()
+            .find(|j| j.listing.identity == listing.identity)
+        {
+            asker.note_job(job.id);
+        }
+        true
+    }
+
     fn keep_ended(&mut self, job: Job) {
+        if job.state == JobState::Cancelled {
+            self.suppressed_cancelled
+                .insert(job.listing.identity.clone(), Instant::now());
+            if self.suppressed_cancelled.len() > 512
+                && let Some(oldest) = self
+                    .suppressed_cancelled
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(name, _)| name.clone())
+            {
+                self.suppressed_cancelled.remove(&oldest);
+            }
+        }
+        self.ended
+            .retain(|old| old.listing.identity != job.listing.identity);
+        if self
+            .immediate_clear
+            .is_some_and(|failed| failed || job.state != JobState::Failed)
+        {
+            return;
+        }
         self.ended.insert(0, job);
         self.ended.truncate(KEPT);
     }
@@ -471,6 +534,41 @@ impl Shared {
     }
 }
 
+struct Scan<'a> {
+    shared: &'a Shared,
+    id: u64,
+    asker: Arc<Asker>,
+    failed: bool,
+}
+
+impl Drop for Scan<'_> {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        let Some(scans) = state.scans.get_mut(&self.id) else {
+            return;
+        };
+        scans.retain(|a| !Arc::ptr_eq(a, &self.asker));
+        if !scans.is_empty() {
+            return;
+        }
+        state.scans.remove(&self.id);
+        if state.running.values().any(|r| r.job == Some(self.id)) {
+            return;
+        }
+        if let Some(at) = state.jobs.iter().position(|j| j.id == self.id) {
+            let mut job = state.jobs.remove(at);
+            if !self.asker.has_left() && job.is_older_than(state.listed_after) {
+                job.become_state(if self.failed || job.state == JobState::Failed {
+                    JobState::Failed
+                } else {
+                    JobState::Done
+                });
+                state.keep_ended(job);
+            }
+        }
+    }
+}
+
 pub(super) struct Aggregates {
     shared: Arc<Shared>,
     dir: PathBuf,
@@ -505,6 +603,67 @@ impl Aggregates {
         }
     }
 
+    pub fn set_immediate_clear(&self, include_failed: Option<bool>) {
+        self.shared.lock().immediate_clear = include_failed;
+    }
+
+    pub fn auto_clear_ended(&self, include_failed: bool, older_than_utc: Option<i64>) -> usize {
+        let mut state = self.shared.lock();
+        let before = state.ended.len();
+        state.ended.retain(|job| {
+            (!include_failed && job.state == JobState::Failed)
+                || older_than_utc
+                    .is_some_and(|cutoff| job.ended_at_utc.is_none_or(|end| end > cutoff))
+        });
+        before - state.ended.len()
+    }
+
+    /// Track synchronous readers without occupying a background scheduler slot.
+    pub fn track_scan<T>(
+        &self,
+        key: Key,
+        read: impl FnOnce() -> Result<T, ContractError>,
+    ) -> Result<T, ContractError> {
+        let Some(asker) =
+            Asker::current().filter(|a| a.listing().is_some_and(|l| l.about["view"] == "files"))
+        else {
+            return read();
+        };
+        let asker = Arc::new(asker);
+        let listing = asker.listing().unwrap();
+        let mut state = self.shared.lock();
+        if state.suppressed(listing, &asker) {
+            return Err(persistence("list cancelled"));
+        }
+        let (id, progress) = if let Some(job) = state
+            .jobs
+            .iter()
+            .find(|j| j.listing.identity == listing.identity)
+        {
+            (job.id, job.progress.clone())
+        } else {
+            state.last_job += 1;
+            let id = state.last_job;
+            let mut job = Job::new(id, key, listing.clone(), Arc::default());
+            job.become_state(JobState::Running);
+            let progress = job.progress.clone();
+            state.jobs.push(job);
+            (id, progress)
+        };
+        state.scans.entry(id).or_default().push(asker.clone());
+        drop(state);
+        let mut guard = Scan {
+            shared: &self.shared,
+            id,
+            asker,
+            failed: true,
+        };
+        let result = progress.during(read);
+        Asker::check(Some(&guard.asker))?;
+        guard.failed = result.is_err();
+        result
+    }
+
     /// The jobs that have not ended in their order, and then the ended ones.
     pub fn jobs(&self) -> Vec<ListJob> {
         let state = self.shared.lock();
@@ -512,7 +671,12 @@ impl Aggregates {
             .jobs
             .iter()
             .filter(|job| job.is_older_than(state.listed_after)))
-        .chain(&state.ended)
+        .chain(state.ended.iter().filter(|old| {
+            !state.jobs.iter().any(|active| {
+                active.listing.identity == old.listing.identity
+                    && active.is_older_than(state.listed_after)
+            })
+        }))
         .map(Job::view)
         .collect()
     }
@@ -713,6 +877,20 @@ impl Aggregates {
         state.clock += 1;
         let clock = state.clock;
         let edited = state.edited;
+        let asker = Asker::current();
+        Asker::check(asker.as_ref())?;
+        // Check before cache hits and stale refreshes so only a reopen can resume a list.
+        let listing = asker.as_ref().and_then(Asker::listing).filter(|listing| {
+            rank == Rank::List
+                || (matches!(rank, Rank::Beside | Rank::Small) && listing.about["view"] == "files")
+                || (rank == Rank::Beside && listing.counts)
+                || (rank == Rank::Small && listing.pinned)
+        });
+        if let (Some(listing), Some(asker)) = (listing, asker.as_ref())
+            && state.suppressed(listing, asker)
+        {
+            return Ok(None);
+        }
         let mut stale = None;
         if let Some(entry) = state.entries.get_mut(&key) {
             entry.used = clock;
@@ -739,25 +917,8 @@ impl Aggregates {
                 stale = Some(found);
             }
         }
-        let asker = Asker::current();
-        // Pinned small lists keep their job identity on polls. Refreshes have no job.
-        let listing = (asker.as_ref().and_then(Asker::listing)).filter(|listing| {
-            stale.is_none()
-                && (rank == Rank::List
-                    || (rank == Rank::Beside && listing.counts)
-                    || (rank == Rank::Small && listing.pinned))
-        });
-        let cancelled = |job: &Job| job.key == key && job.state == JobState::Cancelled;
-        if let Some(listing) = listing
-            && let Some(at) = state.ended.iter().position(cancelled)
-        {
-            if !listing.opens {
-                // A page that still shows a part of the list does not bring the job back.
-                note(asker.as_ref(), state.ended[at].id);
-                return Ok(None);
-            }
-            state.ended.remove(at);
-        }
+        // Refreshes have no job.
+        let listing = listing.filter(|_| stale.is_none());
         let rank = match rank {
             // These fill a page of their own, like any other list.
             Rank::Beside if listing.is_some() => Rank::List,
@@ -1011,7 +1172,9 @@ fn run<T: Held + Send + Sync + 'static>(
     let job = running.and_then(|r| state.jobs.iter().position(|job| Some(job.id) == r.job));
     if let Some(at) = job {
         let mut job = state.jobs.remove(at);
+        let scanning = state.scans.contains_key(&job.id);
         match &result {
+            Ok(Ok(_)) if scanning => job.become_state(JobState::Running),
             Ok(Ok(_)) => job.become_state(JobState::Done),
             failed => {
                 job.become_state(JobState::Failed);
@@ -1023,7 +1186,11 @@ fn run<T: Held + Send + Sync + 'static>(
         }
         // Most lists are there in a moment, and nobody has to hear of those.
         // Pinned user-initiated branch jobs always remain visible in Jobs (bounded by KEPT).
-        if (job.is_older_than(state.listed_after) || job.listing.pinned) && !cancel.is_final() {
+        if scanning {
+            state.jobs.insert(at, job);
+        } else if (job.is_older_than(state.listed_after) || job.listing.pinned)
+            && !cancel.is_final()
+        {
             state.keep_ended(job);
         }
     }
@@ -1128,6 +1295,106 @@ mod tests {
         };
         state.add_job(key, listing).unwrap();
         key
+    }
+
+    #[test]
+    fn flat_scans_share_summaries_and_cancel_even_after_history_clears() {
+        let (fx, _, _) = crate::catalog::browse_tests::catalog(8);
+        let cat = &fx.catalog;
+        let agg = &cat.aggregates;
+        let mut state = State::default();
+        enqueue(&mut state, 1, Rank::List, false);
+        let mut listing = state.jobs.remove(0).listing;
+        listing.about = serde_json::json!({"view":"files"});
+        let ask = |opens| {
+            Asker::default().asking_for(Listing {
+                opens,
+                ..listing.clone()
+            })
+        };
+        agg.show_jobs_after(Duration::from_secs(60));
+        Asker::during(Some(ask(true)), || {
+            agg.track_scan([0; 32], || {
+                assert!(agg.jobs().is_empty());
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert!(agg.jobs().is_empty());
+        agg.show_jobs_after(Duration::ZERO);
+        let meta = publication(&cat.checkout_reader().unwrap()).unwrap();
+        for (n, rank) in [(1, Rank::Beside), (2, Rank::Small)] {
+            let key = [n; 32];
+            let asker = ask(true);
+            Asker::during(Some(asker.clone()), || {
+                agg.track_scan(key, || {
+                    super::super::list_jobs::read(7);
+                    let jobs = agg.jobs();
+                    assert_eq!(jobs.len(), 1);
+                    assert_eq!(jobs[0].done, 7);
+                    let result =
+                        agg.get(key, rank, meta.clone(), Duration::from_secs(10), |_| {
+                            Ok(vec![1_i64])
+                        })?;
+                    assert!(result.is_some());
+                    assert_eq!(asker.job().unwrap().to_string(), jobs[0].id);
+                    assert_eq!(agg.jobs().len(), 1);
+                    Ok(())
+                })
+            })
+            .unwrap();
+            assert_eq!(agg.auto_clear_ended(false, Some(0)), 0);
+            assert_eq!(agg.auto_clear_ended(false, None), 1);
+        }
+        for immediate in [None, Some(false)] {
+            agg.set_immediate_clear(immediate);
+            let asker = ask(true);
+            let result = Asker::during(Some(asker.clone()), || {
+                agg.track_scan([3; 32], || {
+                    let db = cat.checkout_reader()?;
+                    assert!(agg.cancel_job(agg.jobs()[0].id.parse().unwrap()));
+                    let sql = "WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL
+                               SELECT x+1 FROM n WHERE x<1000000) SELECT max(x) FROM n";
+                    let err = db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_err();
+                    assert_eq!(
+                        err.sqlite_error_code(),
+                        Some(rusqlite::ErrorCode::OperationInterrupted)
+                    );
+                    Ok(())
+                })
+            });
+            assert!(result.is_err() && asker.has_left());
+            assert_eq!(
+                agg.auto_clear_ended(false, None),
+                usize::from(immediate.is_none())
+            );
+            assert!(asker.was_cancelled());
+            *agg.shared
+                .lock()
+                .suppressed_cancelled
+                .get_mut(&listing.identity)
+                .unwrap() -= Duration::from_secs(3600);
+            let poll = ask(false);
+            assert!(
+                Asker::during(Some(poll.clone()), || agg.track_scan([3; 32], || Ok(()))).is_err()
+            );
+            assert!(poll.was_cancelled());
+            let summary = ask(false);
+            assert!(
+                Asker::during(Some(summary.clone()), || agg.get(
+                    [3; 32],
+                    Rank::Small,
+                    meta.clone(),
+                    Duration::ZERO,
+                    |_| Ok(Vec::<i64>::new())
+                ))
+                .unwrap()
+                .is_none()
+            );
+            assert!(summary.was_cancelled());
+            assert_eq!(agg.runs(), 2);
+            Asker::during(Some(ask(true)), || agg.track_scan([3; 32], || Ok(()))).unwrap();
+        }
     }
 
     #[test]

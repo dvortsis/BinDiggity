@@ -1071,10 +1071,10 @@ fn a_list_that_takes_long_shows_its_newest_files_first() {
 fn sender_names_and_alias_totals_stay_with_their_parent() {
     let mut level = Level::new(ThreadGroupKey::Sender, Arc::default());
     for (parent, raw) in [
-        (0, "alice@example.com"),
-        (1, "Alice <ALICE@EXAMPLE.COM>"),
         (0, "alice@example.com (Zed)"),
-        (1, "<alice@example.com>"),
+        (1, "Alice <ALICE@EXAMPLE.COM>"),
+        (0, "\"Zed\" <ALICE@EXAMPLE.COM>"),
+        (1, "alice@example.com [Alice]"),
     ] {
         level.put(parent, Some(raw), None, (Size::of(Some(10), None), Some(9)));
     }
@@ -1085,7 +1085,7 @@ fn sender_names_and_alias_totals_stay_with_their_parent() {
         .iter()
         .zip(["zed <alice@example.com>", "alice <alice@example.com>"])
     {
-        assert_eq!(group.value.as_deref(), Some("alice@example.com"));
+        assert_eq!(group.value.as_deref(), Some(label));
         assert_eq!(group.label.as_deref(), Some(label));
         assert_eq!(
             (group.files, group.size.total(), group.latest),
@@ -1486,7 +1486,7 @@ fn migration_0026_backup_and_restore_preserves_aliases_and_schema_version() {
             "Alice <alice@example.com>".into(),
             "Bob <bob@example.com>".into(),
         ],
-        Some("alice@example.com"),
+        Some("alice <alice@example.com>"),
         Some("Team AB"),
     )
     .unwrap();

@@ -110,6 +110,10 @@ const inWords = (parts: readonly string[]) => parts.map((part, at) => at ? "then
 export function jobTitle({ about }: Pick<ListJobDto, "about">): string {
   const type = about.content_type ? TYPE_NAMES[about.content_type] : "All file types";
   const levels = inWords((about.levels ?? []).map(level => keyLabel(level.key)));
+  if (about.view === "files") {
+    if (about.phrase) return type + ", searching for “" + about.phrase + "”";
+    if (about.filtered) return type + ", matching files";
+  }
   switch (about.view) {
     case "sets": return `${type} in sets`;
     case "grouped": return `${type}, grouped by ${levels}`;
@@ -180,18 +184,18 @@ export const useJobOnPage = (list: string, id: DecimalId | undefined) => useJobs
  * What the job of the list on this page does: how far it is, or what it waits for. `onAgain` opens the list again after its
  * job was cancelled.
  */
-export function ListJobNote({ id, onAgain }: { id: DecimalId | undefined; onAgain: () => void }) {
+export function ListJobNote({ id, onAgain, cancelled }: { id: DecimalId | undefined; cancelled?: boolean; onAgain: () => void }) {
   const jobs = useJobList(), job = useListJob(id);
   const { run, cancel, onShowAll } = useListJobs();
   const op = useOperation();
-  if (!job || job.state === "done" || job.state === "failed") return null;
   const all = onShowAll && <button type="button" className="quiet-btn" onClick={onShowAll}><QueueIcon size={16} />All jobs</button>;
-  const note = (icon: ReactNode, text: ReactNode, actions: ReactNode) => <section className="list-job-note" aria-label="This list" data-state={job.state}>
+  const note = (icon: ReactNode, text: ReactNode, actions: ReactNode) => <section className="list-job-note" aria-label="This list" data-state={cancelled ? "cancelled" : job?.state}>
     <span className="job-kind-icon" aria-hidden="true">{icon}</span><div className="job-progress">{text}</div>
     <div className="job-actions">{actions}{all}</div>{op.error && <p role="alert">{op.error}</p>}</section>;
-  const branch = jobBranch(job);
-  if (job.state === "cancelled") return note(<BanIcon size={18} />, <><strong role="status">{branch ? `“${branch}” was cancelled` : "This list was cancelled"}</strong><span>Only its newest files are here.</span></>,
+  const branch = job && jobBranch(job);
+  if (cancelled || job?.state === "cancelled") return note(<BanIcon size={18} />, <><strong role="status">{branch ? `“${branch}” was cancelled` : "This list was cancelled"}</strong><span>Only its newest files are here.</span></>,
     <button type="button" className="primary-btn" onClick={onAgain}><RefreshIcon size={16} />Start again</button>);
+  if (!job || job.state === "done" || job.state === "failed") return null;
   const stop = <button type="button" disabled={op.busy} onClick={() => void op.run(() => cancel(job.id))}><CloseIcon size={16} />Cancel</button>;
   if (job.state === "running") return note(<ClockIcon size={18} />, <>{branch && <strong>{branch}</strong>}<JobProgress job={job} label={branch ? `Progress of ${branch}` : "Progress of this list"} /></>, stop);
   const ahead = jobs?.jobs.filter(isActive) ?? [], first = ahead.find(other => other.state === "running" && other.id !== job.id), place = ahead.indexOf(job);

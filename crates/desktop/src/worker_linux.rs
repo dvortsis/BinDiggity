@@ -76,6 +76,7 @@ impl Launcher {
         let args = self_test.then(|| "--self-test".to_owned());
         let (process, input, output) = self.start(args.into_iter().collect(), Stdio::piped())?;
         Ok(Worker {
+            ready: false,
             input: Box::new(input.expect("piped stdin")),
             output: Box::new(output),
             process,

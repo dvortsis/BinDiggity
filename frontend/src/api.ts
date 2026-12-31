@@ -10,6 +10,7 @@ import type {
   DraftTestResponse,
   GroupCreatePayload,
   ArchiveEntriesDto,
+  QueueAutoClearRule,
   UsenetQolSettings,
   VolumeGapReport,
   AutomationSwitchDto,
@@ -217,6 +218,18 @@ interface CatalogQuery {
   max_crosspost_groups?: number;
 }
 
+export interface ThumbnailStreamFrame {
+  file_id: DecimalId;
+  edge: number;
+  ok: boolean;
+  content_type?: string;
+  duration_ms?: number;
+  body_len: number;
+  code?: string;
+  error?: string;
+  body: Uint8Array<ArrayBuffer>;
+}
+
 export class ApiClient {
   private csrfToken: string;
 
@@ -390,13 +403,14 @@ export class ApiClient {
   }
 
   /** Counts for a page that came back with `pending` set. The server waits up to two seconds for them. */
-  queryCatalogSummary(payload: CatalogQuery & { opens?: boolean }, signal?: AbortSignal): Promise<QuerySummary> {
+  queryCatalogSummary(payload: CatalogQuery & { opens?: boolean; collapse_archives?: boolean }, signal?: AbortSignal): Promise<QuerySummary> {
     return this.requestList("/api/v1/query/summary", {
       ast: payload.ast,
       search_phrase: payload.search_phrase || null,
       branch: payload.branch ?? null,
       max_crosspost_groups: payload.max_crosspost_groups,
       opens: payload.opens,
+      ...(payload.collapse_archives ? { collapse_archives: true } : {}),
     }, signal);
   }
 
@@ -672,6 +686,64 @@ export class ApiClient {
     const response = await fetch(this.mediaUrl(fileId), { credentials: "same-origin", headers: { Range: "bytes=0-0" } });
     if (!response.ok) throw await responseError(response);
     await response.body?.cancel();
+  }
+
+  async streamThumbnails(items: readonly { file_id: DecimalId; edge: number }[],
+    onFrame: (frame: ThumbnailStreamFrame) => void, signal?: AbortSignal): Promise<void> {
+    const response = await fetch("/api/v1/media/thumbnails/stream", {
+      method: "POST", credentials: "same-origin", cache: "no-store", signal,
+      headers: { "Content-Type": "application/json", ...(this.csrfToken && { "X-CSRF-Token": this.csrfToken }) },
+      body: JSON.stringify({ items }),
+    });
+    if (!response.ok) throw await responseError(response);
+    if (!response.body) throw new Error("Missing thumbnail stream");
+    const reader = response.body.getReader();
+    let chunk: Uint8Array = new Uint8Array(), offset = 0;
+    async function read(size: number, allowEnd = false) {
+      const bytes = new Uint8Array(size);
+      for (let at = 0; at < size;) {
+        signal?.throwIfAborted();
+        if (offset === chunk.length) {
+          const result = await reader.read();
+          signal?.throwIfAborted();
+          if (result.done) {
+            if (allowEnd && !at) return null;
+            throw new Error("Truncated thumbnail frame");
+          }
+          chunk = result.value;
+          offset = 0;
+        }
+        const n = Math.min(size - at, chunk.length - offset);
+        bytes.set(chunk.subarray(offset, offset + n), at);
+        offset += n;
+        at += n;
+      }
+      return bytes;
+    }
+    const abort = () => { void reader.cancel().catch(() => {}); };
+    signal?.addEventListener("abort", abort);
+    try {
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      const remaining = new Set(items.map(item => item.file_id + ":" + item.edge));
+      for (;;) {
+        const prefix = await read(4, true);
+        if (!prefix) break;
+        const length = new DataView(prefix.buffer).getUint32(0);
+        if (!length || length > 65536) throw new Error("Invalid thumbnail header length");
+        const header = JSON.parse(decoder.decode((await read(length))!));
+        if (typeof header?.file_id !== "string" || !Number.isInteger(header.edge) || typeof header.ok !== "boolean"
+          || !remaining.delete(header.file_id + ":" + header.edge)
+          || !Number.isSafeInteger(header.body_len) || header.body_len < 0 || header.body_len > 16 * 1024 * 1024)
+          throw new Error("Invalid thumbnail frame");
+        const body = (await read(header.body_len))!;
+        signal?.throwIfAborted();
+        onFrame({ ...header, body });
+      }
+    } finally {
+      signal?.removeEventListener("abort", abort);
+      abort();
+      reader.releaseLock();
+    }
   }
 
   thumbnailUrl(fileId: DecimalId, edge: 256 | 512 = 256, includeDuration?: boolean): string {
@@ -1177,6 +1249,10 @@ export class ApiClient {
 
   updateUsenetQolSettings(settings: UsenetQolSettings): Promise<UsenetQolSettings> {
     return this.request("PUT", "/api/v1/settings/usenet-qol", settings);
+  }
+
+  updateQueueAutoClear(queue: "downloads" | "jobs", rule: QueueAutoClearRule): Promise<UsenetQolSettings> {
+    return this.request("PUT", `/api/v1/qol/queue-auto-clear/${encodeURIComponent(queue)}`, rule);
   }
 
   getProfileSettings(): Promise<ProfileSettingsDto> {

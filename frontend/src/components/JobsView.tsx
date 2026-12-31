@@ -1,3 +1,4 @@
+import { QueueAutoClear } from "./UsenetSettings";
 import { useEffect, type ReactNode } from "react";
 import { errorText, type ApiClient } from "../api";
 import type { DecimalId, ListJobDto, WorkDto } from "../contracts";
@@ -78,6 +79,7 @@ export function JobsView({ work, client, onOpen, onOpenFile, onSettings, onStatu
   const active = now?.jobs.filter(isActive) ?? [], ended = now?.jobs.filter(job => !isActive(job)) ?? [];
   const { works, stop, dismiss } = work;
   return <div className="settings-stack jobs-page">
+    <QueueAutoClear queue="jobs" />
     <section className="panel" aria-label="Lists">
       <div className="setting-rows"><WhenAnotherStartsSetting /></div>
       {op.error && <p role="alert">{op.error} {!now && <button type="button" onClick={() => void run(refresh)}>Retry</button>}</p>}

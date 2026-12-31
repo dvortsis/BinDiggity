@@ -219,6 +219,15 @@ pub(crate) async fn fetch_file_start(
         .map_err(|err| err.class)
 }
 
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if !self.0.is_finished() {
+            self.0.abort();
+        }
+    }
+}
+
 async fn fetch_as<T: Send + 'static>(
     pools: &[Pool],
     message_id: &str,
@@ -228,11 +237,11 @@ async fn fetch_as<T: Send + 'static>(
     for pool in &reachable_first(pools) {
         for _ in 0..ATTEMPTS_PER_POOL {
             let (result, body) = match pool.acquire().await {
-                // On its own task, because an article that is given up halfway takes the
-                // connection with it, and a new one takes longer than the rest of the article.
+                // Client marks an unfinished pipeline dirty. Only fully drained sessions
+                // go back to the idle pool when this task releases its slot.
                 Ok(mut client) => {
                     let id = message_id.to_owned();
-                    let read = tokio::spawn(async move {
+                    let mut read = AbortOnDrop(tokio::spawn(async move {
                         let mut body = None;
                         let result = client
                             .bodies(&[&id], MAX_ARTICLE_BYTES, |_, outcome| {
@@ -241,8 +250,9 @@ async fn fetch_as<T: Send + 'static>(
                             })
                             .await;
                         (result, body)
-                    });
-                    read.await
+                    }));
+                    (&mut read.0)
+                        .await
                         .map_err(|e| SegmentError::new(FailureClass::InternalPersistence, e))?
                 }
                 Err(err) => (Err(err), None),
@@ -520,4 +530,88 @@ mod tests {
         assert!(!no_file(b"begin 644 saturn.jpg\r\n"));
         assert!(!no_file("/9j/4AAQSkZJRgABAQEASABIAAD".repeat(3).as_bytes()));
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cancelled_read_releases_its_slot_and_discards_partial_session() {
+    use bindiggity_nntp_sim::{SimConfig, SimServer};
+    use std::time::Duration;
+    use tokio::{
+        io::AsyncReadExt,
+        net::{TcpListener, TcpStream},
+        sync::oneshot,
+        time::timeout,
+    };
+    let sim = SimServer::start(SimConfig::default()).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let addr = sim.addr;
+    let (stall, paused) = oneshot::channel();
+    let (seen, body) = oneshot::channel();
+    // Let the real TLS client initialize, then withhold the article response.
+    let proxy = tokio::spawn(async move {
+        let (mut down, _) = listener.accept().await.unwrap();
+        let mut up = TcpStream::connect(addr).await.unwrap();
+        tokio::select! {
+            biased;
+            _=paused=>{},
+            _=tokio::io::copy_bidirectional(&mut down,&mut up)=>panic!("session closed before BODY"),
+        }
+        let mut buf = [0; 4096];
+        assert!(down.read(&mut buf).await.unwrap() > 0);
+        seen.send(()).unwrap();
+        let (mut next, _) = listener.accept().await.unwrap();
+        let mut upstream = TcpStream::connect(addr).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut next, &mut upstream).await;
+    });
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls_pki_types::CertificateDer::from(sim.cert_der.clone()))
+        .unwrap();
+    let pool = Pool::new(
+        crate::nntp::Endpoint {
+            id: bindiggity_contracts::ProviderEndpointId(1),
+            host: "127.0.0.1".into(),
+            port,
+            server_name: "localhost".into(),
+            roots,
+            credentials: None,
+            compress: false,
+        },
+        std::num::NonZeroUsize::MIN,
+    )
+    .unwrap();
+    drop(pool.acquire().await.unwrap());
+    stall.send(()).unwrap();
+    let pools = [pool.clone()];
+    let mut read = Box::pin(fetch_segment(&pools, "<stall@example.test>"));
+    tokio::select! {
+        _=&mut read=>panic!("stalled read returned"),
+        result=timeout(Duration::from_secs(3),body)=>result.unwrap().unwrap(),
+    }
+    assert_eq!(pool.load().active, 1);
+    drop(read);
+    timeout(Duration::from_secs(2), async {
+        while pool.load().active != 0 {
+            tokio::task::yield_now().await;
+        }
+        let mut fresh = pool.acquire().await.unwrap();
+        let mut missing = false;
+        fresh
+            .bodies(
+                &["<missing@example.test>"],
+                MAX_ARTICLE_BYTES,
+                |_, result| {
+                    missing = matches!(result, Err(NntpError::Status(430)));
+                    std::future::ready(())
+                },
+            )
+            .await
+            .unwrap();
+        assert!(missing);
+    })
+    .await
+    .unwrap();
+    proxy.abort();
 }

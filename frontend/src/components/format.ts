@@ -185,6 +185,21 @@ function peelSenderWrappers(raw: string): string {
 
 /** The readable part of a posted sender, such as "Name" in `Name <name@example.com>` or `name@example.com (Name)`. */
 export function senderName(sender: string): string {
+  const name = parseSender(sender).replace(/\s+/gu, " ").trim();
+  // Preserve ambiguous mailboxes, literal entities and malformed encoded words.
+  if (/@|=\?|^&\S+;$/.test(name)) return name;
+  const edge = /[\s"'\x60()[\]{}<>«»“”‘’*~|_-]/u;
+  let first = 0, last = name.length;
+  while (first < last && edge.test(name[first])) first++;
+  while (last > first && edge.test(name[last - 1])) {
+    const tail = name.slice(first, last);
+    if (/(?:\(.*\)|\[.*\]|\{.*\}|<.*>|«.*»|“.*”|".*")$/.test(tail)) break;
+    last--;
+  }
+  return name.slice(first, last) || name;
+}
+
+function parseSender(sender: string): string {
   const cleaned = cleanSenderText(sender);
   if (!cleaned.includes("@")) return decodeSenderWords(cleaned);
   const s = peelSenderWrappers(cleaned);

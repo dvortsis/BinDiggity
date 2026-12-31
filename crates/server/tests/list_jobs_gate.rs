@@ -412,7 +412,7 @@ async fn aliases_from_query_stale_409_and_collapse_archives_over_http() {
             json!({
                 "group_key": "sender",
                 "members": ["Alice <alice@example.com>", "Bob <bob@example.com>"],
-                "canonical_key": "alice@example.com",
+                "canonical_key": "alice <alice@example.com>",
                 "display_label": "Alice & Bob"
             }),
         )
@@ -494,7 +494,7 @@ async fn aliases_from_query_stale_409_and_collapse_archives_over_http() {
     let removed = ok(client
         .post(
             "/api/v1/group-aliases/uncombine",
-            json!({"group_key": "sender", "canonical_key": "alice@example.com"}),
+            json!({"group_key": "sender", "canonical_key": "alice <alice@example.com>"}),
         )
         .await)
     .await;

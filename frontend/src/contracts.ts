@@ -230,6 +230,7 @@ export interface HierarchyGroup {
 
 /** Counts can lag behind the page they came with. An absent field means exact and complete. */
 export interface CountState {
+  cancelled?: boolean;
   /** False while the count is an upper bound or belongs to an earlier catalog revision. */
   total_is_exact?: boolean;
   /** The server is still counting. Groups, if there are any, are those of the newest files only. */
@@ -495,7 +496,7 @@ export interface GroupAliasesResponse {
 /** The answer to a request that takes long. The row above the footer shows how it goes on. */
 export interface HandedOver { work: WorkDto }
 
-export type ListView = "sets" | "sorted" | "grouped" | "threaded" | "counts";
+export type ListView = "files" | "sets" | "sorted" | "grouped" | "threaded" | "counts";
 export type ListJobState = "waiting" | "running" | "paused" | "done" | "cancelled" | "failed";
 /** A long list that the server makes, also while another page is open. */
 export interface ListJobDto {
@@ -529,7 +530,7 @@ export type WhenAnotherStarts = "finish" | "queue" | "cancel";
 /** The jobs in the order in which they run, followed by those that have ended, the latest first. */
 export interface ListJobsDto { jobs: ListJobDto[]; when_another_starts: WhenAnotherStarts }
 /** What opens the list of a job again. */
-export type ListRequest = { max_crosspost_groups?: number; ast: QueryAst; search_phrase: string | null; branch: MemberExpr | null; levels?: ThreadLevelSpec[]; within?: ThreadPathSegment[] };
+export type ListRequest = { collapse_archives?: boolean; max_crosspost_groups?: number; ast: QueryAst; search_phrase: string | null; branch: MemberExpr | null; levels?: ThreadLevelSpec[]; within?: ThreadPathSegment[] };
 
 export interface CategoryPolicyResponse {
   rule_ids: DecimalId[];
@@ -1231,7 +1232,19 @@ export interface EffectiveLimitsDto {
 
 export type ResourceProfile = "balanced" | "browsing" | "crawl" | "download" | "background" | "custom";
 
+export type AutoClearMode = "never" | "on_restart" | "immediately" | "after_duration";
+export interface QueueAutoClearRule {
+  mode: AutoClearMode;
+  after_minutes: number;
+  include_failed: boolean;
+}
+export interface QueueAutoClearSettings {
+  downloads: QueueAutoClearRule;
+  jobs: QueueAutoClearRule;
+}
+
 export interface UsenetQolSettings {
+  queue_auto_clear?: QueueAutoClearSettings;
   propagation_delay: {
     enabled: boolean;
     min_post_age_minutes: number;

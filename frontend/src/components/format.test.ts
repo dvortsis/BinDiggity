@@ -3,6 +3,12 @@ import { senderName } from "./format";
 
 describe("senderName", () => {
   it.each([
+    ["C++ <shared@example.com>", "C++"], ["C <shared@example.com>", "C"],
+    ["*** <shared@example.com>", "***"], ["shared@example.com", "shared@example.com"],
+    ["[Hello] <hello@email.com>", "Hello"], ["**Hello** <hello@email.com>", "Hello"],
+    ['"Hello" <HELLO@EMAIL.COM>', "Hello"],
+    ['"Hello"', "Hello"], ["[Hello]", "Hello"], ["**Hello**", "Hello"], ["  Hello  ", "Hello"],
+    ["O'Brien", "O'Brien"], ["A-B", "A-B"], ["**A-B   O'Brien** <a@b>", "A-B O'Brien"],
     ["hello@email.com (hello)", "hello"],
     ["hello@email.com <hello>", "hello"],
     ["hello@email.com  (hello)", "hello"],

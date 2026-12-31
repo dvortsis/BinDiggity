@@ -624,7 +624,7 @@ impl<'a> JobStore<'a> {
             validate_job_target(&tx, kind, &payload)?;
         }
         // A failed download goes on from its finished parts. A cancelled one gave them up.
-        let changed=tx.execute("UPDATE durable_jobs SET state='queued', attempts=0, failure_class=NULL,
+        let changed=tx.execute("UPDATE durable_jobs SET state='queued', cleared=0, attempts=0, failure_class=NULL,
             last_error=NULL, progress_done=iif(kind='file_download' AND state='failed',progress_done,0), updated_at_utc=unixepoch()
             WHERE job_id=? AND NOT EXISTS (
                 SELECT 1 FROM durable_jobs active WHERE active.dedupe_key=durable_jobs.dedupe_key AND active.state IN ('queued','running','paused'))",
@@ -816,6 +816,30 @@ impl<'a> JobStore<'a> {
             .map_err(persistence)
     }
 
+    /// Hide terminal transfers without changing their outcome, files or IDs.
+    pub fn auto_clear_downloads(
+        &self,
+        states: &[JobState],
+        older_than_utc: Option<i64>,
+    ) -> Result<usize, ContractError> {
+        let selected = |state: JobState| states.contains(&state).then_some(state.as_str());
+        self.0
+            .lock()?
+            .conn
+            .execute(
+                "UPDATE durable_jobs SET cleared=1 WHERE cleared=0
+             AND kind IN ('file_download','file_retrieve') AND state IN (?1,?2,?3)
+             AND (?4 IS NULL OR updated_at_utc <= ?4)",
+                params![
+                    selected(JobState::Succeeded),
+                    selected(JobState::Cancelled),
+                    selected(JobState::Failed),
+                    older_than_utc
+                ],
+            )
+            .map_err(persistence)
+    }
+
     /// All jobs except those that the user took off the list.
     pub fn list(&self) -> Result<Vec<DurableJob>, ContractError> {
         self.list_where("cleared=0")
@@ -844,6 +868,81 @@ impl<'a> JobStore<'a> {
         }
         Ok(out)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn auto_clear_downloads_only_hides_requested_terminal_transfers() {
+    use JobState::*;
+    let dir = crate::catalog::test_support::unique_temp_dir("clear_downloads");
+    let catalog = SqliteCatalog::open(&dir).unwrap();
+    let store = JobStore(&catalog);
+    crate::catalog::test_support::seed_epoch(&catalog);
+    catalog
+        .ingest_batch(&crate::catalog::generate_synthetic_corpus(1, 1))
+        .unwrap();
+    for (kind, state) in [
+        (JobKind::HeaderCrawl, Succeeded),
+        (JobKind::FileDownload, Queued),
+        (JobKind::FileDownload, Paused),
+        (JobKind::FileRetrieve, Running),
+        (JobKind::FileRetrieve, Cancelled),
+        (JobKind::FileDownload, Succeeded),
+        (JobKind::FileDownload, Failed),
+    ] {
+        let id = store.enqueue(kind, r#"{"file_id":1}"#, None, 1).unwrap();
+        catalog
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE durable_jobs SET state=?1, updated_at_utc=10 WHERE job_id=?2",
+                params![state.as_str(), id.get()],
+            )
+            .unwrap();
+    }
+    let states = [Queued, Running, Paused, Succeeded, Cancelled];
+    assert_eq!(store.auto_clear_downloads(&states, Some(9)).unwrap(), 0);
+    assert_eq!(store.auto_clear_downloads(&states, Some(10)).unwrap(), 2);
+    assert_eq!(store.auto_clear_downloads(&[Failed], None).unwrap(), 1);
+    assert_eq!(store.list().unwrap().len(), 4);
+    drop(catalog);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn auto_clear_downloads_retry_restores_visibility_before_and_after_claim() {
+    let dir = crate::catalog::test_support::unique_temp_dir("clear_retry");
+    let catalog = SqliteCatalog::open(&dir).unwrap();
+    let store = JobStore(&catalog);
+    crate::catalog::test_support::seed_epoch(&catalog);
+    catalog
+        .ingest_batch(&crate::catalog::generate_synthetic_corpus(1, 1))
+        .unwrap();
+    let id = store
+        .enqueue(JobKind::FileDownload, r#"{"file_id":1}"#, None, 1)
+        .unwrap();
+    assert!(store.cancel(id).unwrap());
+    assert_eq!(
+        store
+            .auto_clear_downloads(&[JobState::Cancelled], None)
+            .unwrap(),
+        1
+    );
+    assert!(store.list_downloads().unwrap().is_empty());
+    assert!(store.retry(id).unwrap());
+    for state in [JobState::Queued, JobState::Running] {
+        if state == JobState::Running {
+            assert_eq!(store.claim_next().unwrap().unwrap().job_id, id);
+        }
+        for jobs in [store.list().unwrap(), store.list_downloads().unwrap()] {
+            assert_eq!(jobs.len(), 1);
+            assert_eq!((jobs[0].job_id, jobs[0].state), (id, state));
+        }
+    }
+    drop(catalog);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@ thread_local! {
 #[derive(Clone, Debug, Default)]
 pub struct Asker {
     left: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
     wants: Wants,
     /// The list that is asked for, if it may go on as a job.
     listing: Option<Arc<Listing>>,
@@ -88,6 +89,15 @@ impl Asker {
     /// Nobody waits any more. What is read for this asker stops with an error.
     pub fn leave(&self) {
         self.left.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_cancelled(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    /// A cancelled listing can outlive its visible job history.
+    pub fn was_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
     }
 
     pub fn has_left(&self) -> bool {

@@ -97,8 +97,8 @@ it("shows a group on its own page, goes on to the next one, and comes back to th
   // The title names the sender, so the cards and the filters do not.
   expect(document.querySelector(".card-origin")).toBeNull();
   expect(document.querySelector("[aria-label^='Sender']")).toBeNull();
-  // The left bar goes on to say what the whole list holds.
-  expect(railCounts()).toEqual(countsBefore);
+  // The left bar reflects the filtered counts for the opened part.
+  expect(railCounts()).toEqual(["2", "0", "0", "0"]);
   expect(document.querySelector(".filter-chips")).toBeNull();
   expect(document.querySelector(".bulk-bar")).toBeNull();
   expect(document.activeElement).toBe(document.querySelector("h1"));

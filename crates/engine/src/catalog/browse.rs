@@ -702,8 +702,11 @@ fn some_ids(
     let found: Vec<i64> = db
         .prepare_cached(sql)
         .and_then(|mut q| {
-            q.query_map(params_from_iter(&args), |r| r.get(0))?
-                .collect()
+            q.query_map(params_from_iter(&args), |r| {
+                super::list_jobs::read(1);
+                r.get(0)
+            })?
+            .collect()
         })
         .map_err(persistence)?;
     Ok((found.len() as u64 <= most).then_some(found))
@@ -1480,6 +1483,7 @@ impl PopulationSpec {
         let result = within(db, SORT_BUDGET, || {
             let mut stmt = db.prepare(&sql)?;
             stmt.query_map(params_from_iter(&pop.args), |r| {
+                super::list_jobs::read(1);
                 Ok(Position {
                     id: r.get(0)?,
                     keys: (1..=sort.len())
@@ -1661,25 +1665,40 @@ impl SqliteCatalog {
             Some(Cursor { after: Some(p), .. }) => (Some(p), 0),
             _ => (None, shown),
         };
-        let page = spec.page(
-            &tx,
-            &self.file_index,
-            &size,
-            &req.ast.sort_keys,
-            after,
-            skip,
-            limit,
-        )?;
-        let items = file_rows(&tx, &page.ids)?;
-        let rows = shown + items.len() as u64;
-        let next_cursor = page.next.map(|p| Cursor::format(&meta, &p, rows));
-        let summary = self.summary(&tx, spec, &size, &meta, &req.ast.hierarchy_keys, wait)?;
-        Ok(FileBrowsePage {
-            meta,
-            items,
-            next_cursor,
-            summary,
-        })
+        let scan_key = super::Asker::current()
+            .filter(|a| a.listing().is_some_and(|l| l.about["view"] == "files"))
+            .map(|_| {
+                spec.key(
+                    "files",
+                    &format!("{:?}", req.ast.hierarchy_keys),
+                    meta.policy_generation,
+                )
+            });
+        let read = || {
+            let page = spec.page(
+                &tx,
+                &self.file_index,
+                &size,
+                &req.ast.sort_keys,
+                after,
+                skip,
+                limit,
+            )?;
+            let items = file_rows(&tx, &page.ids)?;
+            let rows = shown + items.len() as u64;
+            let next_cursor = page.next.map(|p| Cursor::format(&meta, &p, rows));
+            let summary = self.summary(&tx, spec, &size, &meta, &req.ast.hierarchy_keys, wait)?;
+            Ok(FileBrowsePage {
+                meta,
+                items,
+                next_cursor,
+                summary,
+            })
+        };
+        match scan_key {
+            Some(key) => self.aggregates.track_scan(key, read),
+            None => read(),
+        }
     }
 
     /// Which of these files the query matches, whatever the size of its scope.

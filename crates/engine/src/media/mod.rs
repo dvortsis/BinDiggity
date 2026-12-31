@@ -8,7 +8,7 @@ use crate::catalog::SqliteCatalog;
 use crate::nntp::{NetworkGovernor, Pool};
 pub use crate::retrieval::reader::MediaReader;
 use crate::retrieval::reader::{ArticleCache, PROBES};
-use crate::retrieval::{MAX_IN_MEMORY_RETRIEVE_BYTES, fetch_verified_file};
+use crate::retrieval::{MAX_IN_MEMORY_RETRIEVE_BYTES, reconstruct};
 use crate::storage::PrivateRootManager;
 use bindiggity_contracts::{ContractError, FileId, ProviderEndpointId};
 use probe::MediaFacts;
@@ -243,6 +243,12 @@ impl FailedThumbnails {
     const MAX: usize = 4096;
 
     fn note(&self, file_id: FileId, err: &ContractError, now: Instant) {
+        if !is_lasting_failure(err)
+            || err.to_string().to_ascii_lowercase().contains("timeout")
+            || err.to_string().to_ascii_lowercase().contains("timed out")
+        {
+            return;
+        }
         let mut failed = self.0.lock().unwrap();
         if failed.len() >= Self::MAX {
             failed.retain(|_, (at, _)| now.duration_since(*at) < Self::KEEP);
@@ -280,7 +286,6 @@ fn is_lasting_failure(err: &ContractError) -> bool {
             "SourceAbsent",
             "IntegrityOrSecurity",
             "MAX_IN_MEMORY",
-            "reconstructed",
             "download it to open it",
         ]
         .iter()
@@ -328,7 +333,40 @@ impl Sources {
     }
 }
 
+const COLD_THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(15);
+type PermissionKey = (i64, i64, FileId);
+#[derive(Default)]
+struct Permissions(VecDeque<(PermissionKey, bool)>);
+impl Permissions {
+    fn lookup(&mut self, key: PermissionKey) -> Option<bool> {
+        let pos = self.0.iter().position(|(k, _)| *k == key)?;
+        let entry = self.0.remove(pos)?;
+        self.0.push_front(entry);
+        Some(entry.1)
+    }
+    fn insert(&mut self, key: PermissionKey, value: bool) {
+        if self.lookup(key).is_none() {
+            self.0.push_front((key, value));
+            self.0.truncate(4096);
+        }
+    }
+}
+
+struct Metadata {
+    evidence: u64,
+    encoded: u64,
+    video: bool,
+    date: Option<i64>,
+    name: Option<String>,
+    segments: Vec<crate::catalog::FileSegmentRef>,
+    copies: Vec<crate::catalog::LocalCopyRow>,
+    offline: bool,
+    schedule: Option<crate::jobs::schedule::WorkSchedule>,
+}
+
 pub struct MediaCoordinator {
+    coordinator: std::sync::Weak<Self>,
+    permissions: Arc<Mutex<Permissions>>,
     catalog: Arc<SqliteCatalog>,
     governor: Arc<NetworkGovernor>,
     sources: Mutex<Sources>,
@@ -382,7 +420,9 @@ impl MediaCoordinator {
         payload_budget_bytes: u64,
         thumbnail_budget_bytes: u64,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
+            coordinator: weak.clone(),
+            permissions: Default::default(),
             notes: Notes::new(&catalog),
             catalog,
             governor: Arc::default(),
@@ -406,6 +446,7 @@ impl MediaCoordinator {
             root.clone(),
             THUMBNAIL_DISK_BUDGET,
         )));
+        sources.thumbnails.as_ref().unwrap().start_scan();
         sources.root = Some(root);
         sources.pools = pools;
         sources.route();
@@ -605,36 +646,66 @@ impl MediaCoordinator {
         if requested {
             self.prefetch.note_use(file_id);
         }
-        let (reply, led) = self.retrieve_once(file_id, purpose).await;
+        let (reply, led) = self.retrieve_once(file_id, purpose, None).await;
         if reply.is_err() && !led && requested {
             // The load that this call joined may have been dropped, or limited to fewer providers.
-            return self.retrieve_once(file_id, purpose).await.0;
+            return self.retrieve_once(file_id, purpose, None).await.0;
         }
         reply
     }
 
-    async fn retrieve_once(&self, file_id: FileId, purpose: Purpose) -> (Reply, bool) {
-        if let Err(err) = self.check_access(file_id) {
-            return (Err(err), true);
-        }
+    async fn fresh_access(&self, id: FileId) -> Result<(), ContractError> {
+        let catalog = self.catalog.clone();
+        blocking(move || check_access(&catalog, id)).await
+    }
+
+    async fn retrieve_once(
+        &self,
+        file_id: FileId,
+        purpose: Purpose,
+        snapshot: Option<Metadata>,
+    ) -> (Reply, bool) {
         let (reply, led) = cached(&self.payloads, file_id, None, async {
-            let root = self.storage_root();
+            let metadata = match snapshot {
+                Some(m) => m,
+                None => {
+                    let catalog = self.catalog.clone();
+                    let permissions = self.permissions.clone();
+                    blocking(move || metadata(&catalog, &permissions, file_id)).await?
+                }
+            };
+            let Metadata {
+                copies,
+                offline,
+                schedule,
+                segments,
+                date,
+                name,
+                ..
+            } = metadata;
             let pools = match purpose {
                 Purpose::Requested => self.pools(),
-                Purpose::Optional | Purpose::Prefetch { .. } => self.background_pools(),
+                Purpose::Optional | Purpose::Prefetch { .. } => {
+                    let now = jiff::Timestamp::now().as_second();
+                    self.optional_pools()
+                        .into_iter()
+                        .filter(|p| {
+                            schedule
+                                .as_ref()
+                                .is_some_and(|s| !s.provider_paused(p.endpoint_id(), now))
+                        })
+                        .collect()
+                }
             };
-            let local = if let Some(root) = root {
-                let catalog = self.catalog.clone();
-                tokio::task::spawn_blocking(move || read_local(&catalog, &root, file_id))
-                    .await
-                    .map_err(|e| ContractError::Persistence(e.to_string()))??
+            let local = if let Some(root) = self.storage_root() {
+                blocking(move || read_local(copies, &root)).await?
             } else {
                 None
             };
             let (bytes, verified) = match local {
                 Some(bytes) => (bytes, None),
                 None => {
-                    if crate::jobs::coordinator::Coordinator(&self.catalog).is_offline()? {
+                    if offline {
                         return Err(ContractError::Persistence(
                             "offline mode enabled; network retrieval disabled".into(),
                         ));
@@ -648,16 +719,25 @@ impl MediaCoordinator {
                         return Err(ContractError::Persistence(reason.into()));
                     }
                     // Someone looks at everything but what is fetched in advance.
-                    let pools: Vec<_> = pools
+                    let mut pools: Vec<_> = pools
                         .iter()
                         .map(|pool| match purpose {
                             Purpose::Prefetch { .. } => pool.as_ref().clone(),
                             Purpose::Requested | Purpose::Optional => pool.for_viewer(),
                         })
                         .collect();
-                    let refs: Vec<_> = pools.iter().collect();
+                    if pools.len() > 1 && pools.iter().any(|p| p.max_retention_days().is_some()) {
+                        crate::nntp::filter_post_age(
+                            &mut pools,
+                            date,
+                            jiff::Timestamp::now().as_second(),
+                        );
+                    }
                     let started = Instant::now();
-                    let payload = fetch_verified_file(&self.catalog, &refs, file_id).await?;
+                    let payload = reconstruct(pools, file_id, segments, name).await?;
+                    let catalog = self.catalog.clone();
+                    let digest = payload.blake3_hex.clone();
+                    blocking(move || catalog.check_digest(file_id, &digest)).await?;
                     let bytes = payload.bytes;
                     if purpose == Purpose::Requested {
                         let wait = started.elapsed().as_millis() as u64 * MIB
@@ -677,16 +757,17 @@ impl MediaCoordinator {
                     "larger than the space reserved for it".into(),
                 ));
             }
-            self.check_access(file_id)?;
+            self.fresh_access(file_id).await?;
             let facts = probe::probe_media(&mut std::io::Cursor::new(&bytes));
             self.notes.add(file_id, Note { verified, facts });
             Ok(Arc::new(bytes))
         })
         .await;
-        (
-            reply.and_then(|bytes| self.check_access(file_id).map(|()| bytes)),
-            led,
-        )
+        let reply = match reply {
+            Ok(bytes) => self.fresh_access(file_id).await.map(|()| bytes),
+            Err(err) => Err(err),
+        };
+        (reply, led)
     }
 
     /// Stores what a verified file's own header says. Metadata is a by-product, so a failure
@@ -825,16 +906,41 @@ impl MediaCoordinator {
         &self.catalog
     }
 
+    async fn thumbnail_access(&self, id: FileId) -> Result<(), ContractError> {
+        let (catalog, metrics) = (self.catalog.clone(), self.metrics.clone());
+        blocking(move || metrics.check_access(&catalog, id)).await
+    }
+
     pub async fn get_or_create_thumbnail(&self, file_id: FileId, edge: u32) -> Reply {
+        self.get_or_create_thumbnail_until(file_id, edge, Instant::now() + COLD_THUMBNAIL_TIMEOUT)
+            .await
+    }
+
+    pub async fn get_or_create_thumbnail_until(
+        &self,
+        file_id: FileId,
+        edge: u32,
+        deadline: Instant,
+    ) -> Reply {
+        tokio::time::timeout_at(
+            deadline.into(),
+            self.thumbnail_request(file_id, edge, deadline),
+        )
+        .await
+        .unwrap_or_else(|_| Err(thumbnail_timeout_error()))
+    }
+
+    async fn thumbnail_request(&self, file_id: FileId, edge: u32, deadline: Instant) -> Reply {
         let _total = self.metrics.total_us.start();
         if !(16..=512).contains(&edge) {
             return Err(ContractError::InvalidQuery("invalid thumbnail edge".into()));
         }
         let decoder = self.sources.lock().unwrap().decoder.clone();
-        match self.metrics.check_access(&self.catalog, file_id) {
-            // An unknown file can only be served once a decoder is available.
-            Err(ContractError::InvalidQuery(_)) if decoder.is_none() => {}
-            access => access?,
+        if decoder.is_none() {
+            match self.thumbnail_access(file_id).await {
+                Err(ContractError::InvalidQuery(_)) => {}
+                access => access?,
+            }
         }
         let decoder = decoder.ok_or_else(|| {
             ContractError::MandatorySandboxUnavailable(
@@ -846,14 +952,16 @@ impl MediaCoordinator {
             (file_id, edge),
             Some(&self.metrics),
             async {
-                let thumb = self.load_thumbnail(decoder, file_id, edge).await?;
-                self.metrics.check_access(&self.catalog, file_id)?;
+                let thumb = self
+                    .load_thumbnail(decoder, file_id, edge, deadline)
+                    .await?;
+                self.thumbnail_access(file_id).await?;
                 Ok(Arc::new(thumb))
             },
         )
         .await
         .0?;
-        self.metrics.check_access(&self.catalog, file_id)?;
+        self.thumbnail_access(file_id).await?;
         Ok(result)
     }
 
@@ -864,7 +972,6 @@ impl MediaCoordinator {
         edge: u32,
     ) -> Result<Option<Bytes>, ContractError> {
         let _total = self.metrics.total_us.start();
-        self.metrics.check_access(&self.catalog, file_id)?;
         let held = {
             let _lookup = self.metrics.cache_lookup_us.start();
             self.thumbnails.lock().unwrap().hit((file_id, edge))
@@ -874,10 +981,12 @@ impl MediaCoordinator {
         }
         let stored = match (held, self.thumb_store()) {
             (None, Some(store)) => {
+                let permissions = self.permissions.clone();
                 let catalog = self.catalog.clone();
                 let metrics = self.metrics.clone();
                 blocking(move || {
-                    let (evidence, _) = source_evidence(&catalog, file_id)?;
+                    metrics.policy_checks.fetch_add(1, Ordering::Relaxed);
+                    let evidence = metadata(&catalog, &permissions, file_id)?.evidence;
                     let _read = metrics.disk_read_us.start();
                     let bytes = store.get(file_id, edge, evidence);
                     if bytes.is_some() {
@@ -887,9 +996,12 @@ impl MediaCoordinator {
                 })
                 .await?
             }
-            (held, _) => held,
+            (held, _) => {
+                self.thumbnail_access(file_id).await?;
+                held
+            }
         };
-        self.metrics.check_access(&self.catalog, file_id)?;
+        self.thumbnail_access(file_id).await?;
         Ok(stored)
     }
 
@@ -899,52 +1011,71 @@ impl MediaCoordinator {
         decoder: Arc<dyn ThumbnailDecoder>,
         file_id: FileId,
         edge: u32,
+        deadline: Instant,
     ) -> Result<Vec<u8>, ContractError> {
         let store = self.thumb_store();
+        let clear_gen = store.as_ref().map(|s| s.clear_generation());
         enum Source {
             Exact(Vec<u8>),
             Larger(Vec<u8>),
-            Original { video: bool },
+            Original,
         }
-        let (evidence, encoded, source) = {
+        let (snapshot, source) = {
+            let permissions = self.permissions.clone();
             let catalog = self.catalog.clone();
             let store = store.clone();
             let metrics = self.metrics.clone();
             blocking(move || {
-                // source_evidence returns owned values, releasing its reader before disk I/O.
-                let (evidence, encoded) = source_evidence(&catalog, file_id)?;
+                metrics.policy_checks.fetch_add(1, Ordering::Relaxed);
+                let snapshot = metadata(&catalog, &permissions, file_id)?;
+                let evidence = snapshot.evidence;
                 if let Some(store) = store {
                     let _read = metrics.disk_read_us.start();
                     if let Some(bytes) = store.get(file_id, edge, evidence) {
                         metrics.disk_exact_hits.fetch_add(1, Ordering::Relaxed);
-                        return Ok((evidence, encoded, Source::Exact(bytes)));
+                        return Ok((snapshot, Source::Exact(bytes)));
                     }
                     if edge < LARGEST_THUMBNAIL
                         && let Some(bytes) = store.get(file_id, LARGEST_THUMBNAIL, evidence)
                     {
                         metrics.disk_larger_hits.fetch_add(1, Ordering::Relaxed);
-                        return Ok((evidence, encoded, Source::Larger(bytes)));
+                        return Ok((snapshot, Source::Larger(bytes)));
                     }
                 }
-                Ok((
-                    evidence,
-                    encoded,
-                    Source::Original {
-                        video: is_video(&catalog, file_id)?,
-                    },
-                ))
+                Ok((snapshot, Source::Original))
             })
             .await?
+        };
+        let Metadata {
+            evidence,
+            encoded,
+            video,
+            ..
+        } = snapshot;
+        let active = Arc::new(());
+        let alive = Arc::downgrade(&active);
+        let remaining = move || {
+            if alive.upgrade().is_none() || Instant::now() >= deadline {
+                return Err(thumbnail_timeout_error());
+            }
+            Ok(deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(5)))
         };
         let keep = {
             let (store, catalog) = (store.clone(), self.catalog.clone());
             let metrics = self.metrics.clone();
+            let remaining = remaining.clone();
             move |thumb: Vec<u8>| {
-                if let Some(store) = store {
-                    store.put(file_id, edge, evidence, &thumb);
+                remaining()?;
+                if let (Some(store), Some(gen_before)) = (store, clear_gen) {
+                    store.put_if_generation(file_id, edge, evidence, &thumb, gen_before);
                     // A block that came meanwhile has already emptied the store. This runs even
                     // when nobody waits for the thumbnail any more.
-                    if let Err(err) = metrics.check_access(&catalog, file_id) {
+                    if let Err(err) = metrics
+                        .check_access(&catalog, file_id)
+                        .and_then(|()| remaining())
+                    {
                         store.revoke_files([file_id]);
                         return Err(err);
                     }
@@ -952,27 +1083,24 @@ impl MediaCoordinator {
                 Ok(thumb)
             }
         };
-        let decode =
-            |bytes: Bytes| {
-                let metrics = self.metrics.clone();
-                let (decoder, keep) = (decoder.clone(), keep.clone());
-                blocking(move || {
-                    keep(metrics.decode(|| {
-                        decoder.decode_thumbnail(&bytes, edge, Duration::from_secs(5))
-                    })?)
-                })
-            };
+        let decode = |bytes: Bytes| {
+            let metrics = self.metrics.clone();
+            let remaining = remaining.clone();
+            let (decoder, keep) = (decoder.clone(), keep.clone());
+            blocking(move || {
+                keep(metrics.decode(|| decoder.decode_thumbnail(&bytes, edge, remaining()?))?)
+            })
+        };
         let video = match source {
             Source::Exact(bytes) => return Ok(bytes),
-            Source::Original { video } => video,
+            Source::Original => video,
             Source::Larger(larger) => {
                 match decode(Arc::new(larger)).await {
                     Ok(thumb) => return Ok(thumb),
                     Err(err @ ContractError::Unauthorized(_)) => return Err(err),
                     Err(_) => {}
                 }
-                let catalog = self.catalog.clone();
-                blocking(move || is_video(&catalog, file_id)).await?
+                video
             }
         };
         let cold = if video {
@@ -985,10 +1113,28 @@ impl MediaCoordinator {
         if video {
             if edge < LARGEST_THUMBNAIL {
                 // Every size comes from one still, so that the video is read once.
-                let still = self.get_or_create_thumbnail(file_id, LARGEST_THUMBNAIL);
+                let still =
+                    self.get_or_create_thumbnail_until(file_id, LARGEST_THUMBNAIL, deadline);
                 return decode(Box::pin(still).await?).await;
             }
-            return self.load_still(file_id, encoded, keep).await;
+            // still_input also performs synchronous policy and local-copy queries.
+            // Drive it off the executor and drop it when the caller leaves.
+            let coordinator = self
+                .coordinator
+                .upgrade()
+                .ok_or(ContractError::StaleRevision)?;
+            let runtime = tokio::runtime::Handle::current();
+            let (_cancel, mut cancelled) = tokio::sync::oneshot::channel::<()>();
+            return blocking(move || {
+                runtime.block_on(async move {
+                    tokio::select! {
+                        biased;
+                        _=&mut cancelled=>Err(thumbnail_timeout_error()),
+                        result=coordinator.load_still(file_id,encoded,keep)=>result,
+                    }
+                })
+            })
+            .await;
         }
         if encoded > MAX_THUMBNAIL_SOURCE {
             return Err(ContractError::InvalidQuery(
@@ -996,12 +1142,11 @@ impl MediaCoordinator {
             ));
         }
         let bytes = self
-            .retrieve_for(file_id, Purpose::Optional)
+            .retrieve_once(file_id, Purpose::Optional, Some(snapshot))
             .await
+            .0
             .inspect_err(|err| {
-                if is_lasting_failure(err) {
-                    self.failed_thumbnails.note(file_id, err, Instant::now());
-                }
+                self.failed_thumbnails.note(file_id, err, Instant::now());
             })?;
         decode(bytes).await.inspect_err(|err| {
             self.failed_thumbnails.note(file_id, err, Instant::now());
@@ -1047,6 +1192,10 @@ impl MediaCoordinator {
     }
 }
 
+fn thumbnail_timeout_error() -> ContractError {
+    ContractError::MandatorySandboxUnavailable("thumbnail deadline exceeded".into())
+}
+
 fn check_access(catalog: &SqliteCatalog, file_id: FileId) -> Result<(), ContractError> {
     if !crate::policies::PolicyEngine(catalog)
         .evaluate_file_permissions(file_id)?
@@ -1069,27 +1218,55 @@ async fn blocking<T: Send + 'static>(
 
 /// A digest of the articles that make up a file, and their total size. A file number alone does
 /// not identify a file for good: restoring an older catalog gives later numbers out again.
-fn source_evidence(catalog: &SqliteCatalog, file_id: FileId) -> Result<(u64, u64), ContractError> {
-    let mut hasher = blake3::Hasher::new();
-    let mut size = 0u64;
-    for segment in catalog.get_file_segments(file_id)? {
-        hasher.update(segment.message_id.as_bytes());
-        hasher.update(b"\n");
-        size = size.saturating_add(segment.declared_bytes.unwrap_or(0));
-    }
-    let digest = hasher.finalize();
-    let (first, _) = digest.as_bytes().split_first_chunk().expect("32 bytes");
-    Ok((u64::from_be_bytes(*first), size))
-}
-
-fn is_video(catalog: &SqliteCatalog, file_id: FileId) -> Result<bool, ContractError> {
-    catalog.with_reader(|db| {
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM files WHERE file_id=? AND content_type='videos')",
-            [file_id.get()],
-            |r| r.get(0),
-        )
-        .map_err(|e| ContractError::Persistence(e.to_string()))
+fn metadata(
+    catalog: &SqliteCatalog,
+    permissions: &Mutex<Permissions>,
+    file_id: FileId,
+) -> Result<Metadata, ContractError> {
+    let db_error = |e: rusqlite::Error| ContractError::Persistence(e.to_string());
+    catalog.with_reader(|reader|{
+        let db=reader.unchecked_transaction().map_err(db_error)?;
+        let meta=crate::policies::publication_meta(&db)?;
+        let key=(meta.catalog_revision,meta.policy_generation,file_id);
+        let cached=permissions.lock().unwrap().lookup(key);
+        let retrievable=match cached {
+            Some(value)=>value,
+            None=>{
+                let value=crate::policies::evaluate_permissions(&db,file_id)?.retrievable;
+                permissions.lock().unwrap().insert(key,value);
+                value
+            }
+        };
+        if !retrievable{return Err(ContractError::Unauthorized(format!("file {file_id} is personally blocked")));}
+        let (video,date,name)=db.query_row("SELECT content_type IS 'videos',post_date_utc,display_filename FROM files WHERE file_id=?",[file_id.get()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(db_error)?;
+        let offline=db.query_row("SELECT COALESCE((SELECT enabled FROM automation_switches WHERE switch_key='offline_mode'),0)",[],|r|r.get(0)).map_err(db_error)?;
+        // Unreadable schedules fail closed for optional network work.
+        let schedule=crate::settings::read(&db,crate::jobs::schedule::SCHEDULE_KEY).map(Option::unwrap_or_default).ok();
+        let copies=db.prepare_cached(
+            "SELECT local_copy_id,file_id,managed_rel_path,blake3_hex,byte_size,state,verified_at_utc
+             FROM local_copies WHERE file_id=? AND state='finalized' ORDER BY local_copy_id DESC").map_err(db_error)?
+            .query_map([file_id.get()],crate::catalog::LocalCopyRow::from_row).map_err(db_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?;
+        let segments=db.prepare_cached("SELECT s.segment_id,a.message_id,s.part_number,s.range_start,s.range_end,s.variant_id,a.declared_bytes
+            FROM file_segments s JOIN articles a ON a.article_id=s.article_id
+            WHERE s.file_id=? AND a.message_id IS NOT NULL ORDER BY s.variant_id,s.part_number,s.segment_id").map_err(db_error)?
+            .query_map([file_id.get()],|r|{
+                let unsigned=|i:usize,v:i64|u64::try_from(v).map_err(|_|rusqlite::Error::IntegralValueOutOfRange(i,v));
+                Ok(crate::catalog::FileSegmentRef{
+                    segment_id:r.get(0)?,message_id:r.get(1)?,part_number:r.get(2)?,
+                    range_start:unsigned(3,r.get(3)?)?,range_end:unsigned(4,r.get(4)?)?,
+                    variant_id:r.get(5)?,declared_bytes:r.get::<_,Option<i64>>(6)?.map(|v|unsigned(6,v)).transpose()?
+                })
+            }).map_err(db_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?;
+        db.commit().map_err(db_error)?;
+        let mut hasher=blake3::Hasher::new();
+        let mut encoded=0u64;
+        for segment in &segments {
+            hasher.update(segment.message_id.as_bytes());
+            hasher.update(b"\n");
+            encoded=encoded.saturating_add(segment.declared_bytes.unwrap_or(0));
+        }
+        let evidence=u64::from_be_bytes(*hasher.finalize().as_bytes().first_chunk().unwrap());
+        Ok(Metadata{evidence,encoded,video,date,name,segments,copies,offline,schedule})
     })
 }
 
@@ -1099,12 +1276,15 @@ pub(crate) fn local_files(
     root: &PrivateRootManager,
     file_id: FileId,
 ) -> Result<Vec<(std::fs::File, crate::catalog::LocalCopyRow)>, ContractError> {
+    Ok(open_copies(catalog.local_copies_of(file_id)?, root))
+}
+
+fn open_copies(
+    rows: Vec<crate::catalog::LocalCopyRow>,
+    root: &PrivateRootManager,
+) -> Vec<(std::fs::File, crate::catalog::LocalCopyRow)> {
     let mut files = Vec::new();
-    for row in catalog
-        .local_copies_of(file_id)?
-        .into_iter()
-        .filter(|row| row.state == "finalized")
-    {
+    for row in rows.into_iter().filter(|row| row.state == "finalized") {
         let Some((parent, leaf)) = row.managed_rel_path.rsplit_once('/') else {
             continue;
         };
@@ -1124,7 +1304,7 @@ pub(crate) fn local_files(
             files.push((file, row));
         }
     }
-    Ok(files)
+    files
 }
 
 /// A local copy larger than `larger_than`. Hashing it on every open would take
@@ -1144,12 +1324,11 @@ fn open_local(
 }
 
 fn read_local(
-    catalog: &SqliteCatalog,
+    rows: Vec<crate::catalog::LocalCopyRow>,
     root: &PrivateRootManager,
-    file_id: FileId,
 ) -> Result<Option<Vec<u8>>, ContractError> {
     use std::io::Read;
-    for (file, row) in local_files(catalog, root, file_id)? {
+    for (file, row) in open_copies(rows, root) {
         if row.byte_size > MAX_IN_MEMORY_RETRIEVE_BYTES {
             return Err(ContractError::Persistence(format!(
                 "local copy of {} bytes is too large to hold in memory",
@@ -1317,7 +1496,7 @@ mod tests {
         ) -> Result<Vec<u8>, ContractError> {
             self.0.lock().unwrap().push((bytes.len(), edge));
             if bytes.len() == 1 {
-                return Err(ContractError::MandatorySandboxUnavailable("refused".into()));
+                return Err(ContractError::InvalidQuery("refused".into()));
             }
             Ok([&[0xff, 0xd8, 0xff][..], &edge.to_be_bytes()].concat())
         }
@@ -1478,6 +1657,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn purge_during_decode_prevents_late_disk_publication() {
+        struct Purge(std::sync::Weak<MediaCoordinator>);
+        impl ThumbnailDecoder for Purge {
+            fn decode_thumbnail(
+                &self,
+                _: &[u8],
+                _: u32,
+                _: Duration,
+            ) -> Result<Vec<u8>, ContractError> {
+                self.0.upgrade().unwrap().purge_all();
+                Ok(vec![255, 216, 255, 1])
+            }
+        }
+        let (dir, media) = with_downloads("late_purge", &[3]);
+        media.attach_thumbnail_decoder(Arc::new(Purge(Arc::downgrade(&media))));
+        media.get_or_create_thumbnail(FileId(1), 256).await.unwrap();
+        assert_eq!(media.cache_stats().thumbnail_disk_entries, 0);
+        drop(media);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn publication_database_failure_can_be_retried_immediately() {
+        struct Interrupt(Arc<SqliteCatalog>);
+        impl ThumbnailDecoder for Interrupt {
+            fn decode_thumbnail(
+                &self,
+                _: &[u8],
+                _: u32,
+                _: Duration,
+            ) -> Result<Vec<u8>, ContractError> {
+                self.0
+                    .lock()?
+                    .conn
+                    .execute_batch("ALTER TABLE policy_rules RENAME TO offline_rules")
+                    .unwrap();
+                Ok(vec![255, 216, 255, 1])
+            }
+        }
+        let (dir, media) = with_downloads("publication_db", &[3]);
+        media.attach_thumbnail_decoder(Arc::new(Interrupt(media.catalog.clone())));
+        let id = FileId(1);
+        assert!(matches!(
+            media.get_or_create_thumbnail(id, 256).await,
+            Err(ContractError::Persistence(_))
+        ));
+        assert!(media.failed_thumbnails.recall(id, Instant::now()).is_ok());
+        assert_eq!(media.cache_stats().thumbnail_disk_entries, 0);
+        media
+            .catalog
+            .lock()
+            .unwrap()
+            .conn
+            .execute_batch("ALTER TABLE offline_rules RENAME TO policy_rules")
+            .unwrap();
+        media.attach_thumbnail_decoder(Arc::new(JpegDecoder::default()));
+        media.get_or_create_thumbnail(id, 256).await.unwrap();
+        drop(media);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_block_during_decoding_leaves_nothing_on_disk() {
         struct Blocks(Arc<SqliteCatalog>);
         impl ThumbnailDecoder for Blocks {
@@ -1507,6 +1748,86 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn permissions_require_both_revisions_and_file_id() {
+        let mut permissions = Permissions::default();
+        permissions.insert((1, 2, FileId(3)), true);
+        for key in [(2, 2, FileId(3)), (1, 3, FileId(3)), (1, 2, FileId(4))] {
+            assert_eq!(permissions.lookup(key), None);
+        }
+        assert_eq!(permissions.lookup((1, 2, FileId(3))), Some(true));
+    }
+
+    #[tokio::test]
+    async fn sandbox_failure_is_retried_immediately() {
+        struct Busy(AtomicUsize);
+        impl ThumbnailDecoder for Busy {
+            fn decode_thumbnail(
+                &self,
+                _: &[u8],
+                _: u32,
+                _: Duration,
+            ) -> Result<Vec<u8>, ContractError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(ContractError::MandatorySandboxUnavailable("busy".into()))
+            }
+        }
+        let (dir, media) = with_downloads("thumbs_busy", &[3]);
+        let decoder = Arc::new(Busy(AtomicUsize::new(0)));
+        media.attach_thumbnail_decoder(decoder.clone());
+        for _ in 0..2 {
+            assert!(matches!(
+                media.get_or_create_thumbnail(FileId(1), 256).await,
+                Err(ContractError::MandatorySandboxUnavailable(_))
+            ));
+        }
+        assert_eq!(decoder.0.load(Ordering::Relaxed), 2);
+        drop(media);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_decode_cannot_publish() {
+        struct Slow(Arc<AtomicUsize>);
+        impl ThumbnailDecoder for Slow {
+            fn decode_thumbnail(
+                &self,
+                _: &[u8],
+                _: u32,
+                timeout: Duration,
+            ) -> Result<Vec<u8>, ContractError> {
+                assert!(timeout <= Duration::from_millis(500));
+                self.0.store(1, Ordering::Release);
+                std::thread::sleep(timeout + Duration::from_millis(50));
+                self.0.store(2, Ordering::Release);
+                Ok(vec![255, 216, 255, 7])
+            }
+        }
+        let (dir, media) = with_downloads("thumbs_expire", &[3]);
+        let progress = Arc::new(AtomicUsize::new(0));
+        media.attach_thumbnail_decoder(Arc::new(Slow(progress.clone())));
+        let deadline = Instant::now() + Duration::from_millis(500);
+        assert!(matches!(
+            media
+                .get_or_create_thumbnail_until(FileId(1), 256, deadline)
+                .await,
+            Err(ContractError::MandatorySandboxUnavailable(_))
+        ));
+        assert_eq!(progress.load(Ordering::Acquire), 1);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(progress.load(Ordering::Acquire), 2);
+        assert_eq!(media.cache_stats().thumbnail_disk_entries, 0);
+        assert!(
+            media
+                .stored_thumbnail(FileId(1), 256)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(media);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn a_failed_thumbnail_is_not_tried_again_for_an_hour() {
         let (dir, media) = with_downloads("thumbs_failed", &[1]);
@@ -1516,7 +1837,7 @@ mod tests {
         for edge in [256, 256, 512] {
             assert!(matches!(
                 media.get_or_create_thumbnail(file, edge).await,
-                Err(ContractError::MandatorySandboxUnavailable(reason)) if reason == "refused"
+                Err(ContractError::InvalidQuery(reason)) if reason == "refused"
             ));
         }
         assert_eq!(decoder.0.lock().unwrap().len(), 1);
@@ -1538,7 +1859,7 @@ mod tests {
         assert!(failed.recall(file, Instant::now()).is_ok());
 
         for id in 0..FailedThumbnails::MAX as i64 + 10 {
-            let err = ContractError::StaleRevision;
+            let err = ContractError::InvalidQuery("refused".into());
             failed.note(FileId(id + 1), &err, Instant::now());
         }
         assert_eq!(failed.0.lock().unwrap().len(), FailedThumbnails::MAX);

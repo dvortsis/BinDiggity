@@ -10,6 +10,7 @@ import { formatBytes, formatUtc, plural } from "./format";
 import { PresetDownloadDialog } from "./PresetDownloads";
 import { AlertIcon, ArchiveIcon, BookmarkIcon, CheckCircleIcon, ChevronDownIcon, ChevronRightIcon, DownloadIcon, EyeOffIcon, FileIcon, FileTextIcon, ImageIcon, InfoIcon, ShieldIcon, VideoIcon, NzbIcon } from "./Icons";
 import { loadInView } from "./inView";
+import { subscribeThumbnail } from "./thumbnailStream";
 import { loadPhoto } from "../turns";
 import { SavedFileActions, useSavedCopy } from "./SavedFiles";
 import type { UndoNotice } from "./UndoToast";
@@ -101,7 +102,8 @@ function usePhotoTurn(tile: RefObject<HTMLElement | null>, needed: string | null
     if (!needed || everywhere || !tile.current) return;
     return loadInView(tile.current, settle.current, signal => {
       loadPhoto(() => new Promise<void>(finished => {
-        signal.addEventListener("abort", () => { setTurn(null); finished(); });
+        const timeout = window.setTimeout(() => { setTurn(null); finished(); }, 30000);
+        signal.addEventListener("abort", () => { window.clearTimeout(timeout); setTurn(null); finished(); });
         setTurn(needed);
       }), signal).catch(() => { /* It left the view before its turn. */ });
     }, AHEAD_PX);
@@ -117,6 +119,36 @@ export function stopWhenGone(img: HTMLImageElement | null) {
 
 /** `width` is about how wide the picture is shown, in CSS pixels. */
 export function PhotoThumbnail({ client, file, width }: { client: ApiClient; file: FileRowDto; width: number }) {
+  if (typeof client.streamThumbnails !== "function" || typeof URL.createObjectURL !== "function")
+    return <PhotoGet {...{ client, file, width }} />;
+  return <StreamPhoto key={file.file_id} {...{ client, file, width }} />;
+}
+
+function StreamPhoto({ client, file, width }: { client: ApiClient; file: FileRowDto; width: number }) {
+  const tile = useRef<HTMLSpanElement>(null);
+  const edge = thumbnailEdge(width);
+  const [image, setImage] = useState<string | null>(null);
+  const [attempt, retry] = useState(0);
+  useReconnected(() => { if (image === "unavailable") retry(n => n + 1); });
+  useEffect(() => {
+    const load = () => subscribeThumbnail(client, { file_id: file.file_id, edge },
+      value => setImage(typeof value === "object" ? value?.url ?? null : value));
+    setImage(null);
+    if (typeof IntersectionObserver === "undefined") return load();
+    return loadInView(tile.current!, 0, signal => {
+      const unsubscribe = load();
+      signal.addEventListener("abort", () => { unsubscribe(); setImage(null); });
+    }, AHEAD_PX);
+  }, [client, file.file_id, edge, attempt]);
+  return <span ref={tile} className="media-tile">
+    {image === "fallback" ? <PhotoGet {...{ client, file, width }} /> :
+      image === "unavailable" ? <span className="thumbnail-placeholder"><ImageIcon />Thumbnail unavailable</span> :
+      image && <img className="photo-thumbnail" src={image} alt={fileName(file)} data-loaded="true" onError={() => setImage("unavailable")} />}
+    {image !== "fallback" && file.extension?.replace(/^\./, "").toLowerCase() === "gif" && <span className="badge tile-badge" aria-hidden="true">GIF</span>}
+  </span>;
+}
+
+function PhotoGet({ client, file, width }: { client: ApiClient; file: FileRowDto; width: number }) {
   const [failed, setFailed] = useState<readonly string[]>([]);
   const [shown, setShown] = useState<{ id: DecimalId; url: string } | null>(null);
   const edge = thumbnailEdge(width);
@@ -135,7 +167,7 @@ export function PhotoThumbnail({ client, file, width }: { client: ApiClient; fil
   // Without a source the browser gives up the request, which leaves its place to a tile in view.
   return <span ref={tile} className="media-tile">
     {displayed && <img key={displayed} ref={stopWhenGone} className="photo-thumbnail" src={displayed} alt={fileName(file)} data-loaded="true" />}
-    {pending && (!displayed || turn) && <img key={pending} ref={stopWhenGone} loading="lazy" className="photo-thumbnail"
+    {pending && (!displayed || turn) && <img key={pending} ref={stopWhenGone} className="photo-thumbnail"
       src={turn ? pending : undefined} alt={displayed ? "" : fileName(file)} style={displayed ? { position: "absolute", opacity: 0 } : undefined}
       onLoad={() => setShown({ id: file.file_id, url: pending })} onError={() => setFailed(urls => [...urls, pending])} />}
     {file.extension?.replace(/^\./, "").toLowerCase() === "gif" && <span className="badge tile-badge" aria-hidden="true">GIF</span>}

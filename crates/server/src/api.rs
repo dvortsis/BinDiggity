@@ -3,6 +3,7 @@
 
 use crate::auth::{AuthError, AuthManager};
 use crate::list_jobs_api::{self, Opens};
+use crate::qol_api;
 use crate::range::{MediaRegistry, serve_media, serve_reader_with_range};
 use crate::sse::{EventBus, stream_events, unauthorized_sse_response};
 use crate::work::{self, Kind, Work};
@@ -10,7 +11,7 @@ use crate::worker::{DownloadRequest, JobRunner, automatic_destinations};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use bindiggity_contracts::GroupId;
 use bindiggity_contracts::{
@@ -191,6 +192,7 @@ impl AppState {
         }
         self.media_coordinator
             .purge_files(&recovered.deleted_file_ids);
+        crate::automation::apply_queue_auto_clear(self, true);
         self.jobs_runner.notify();
         Ok(())
     }
@@ -295,6 +297,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/selections", post(create_selection_handler))
         .route("/api/v1/events", get(events_handler))
         .route("/api/v1/media/{id}", get(media_handler))
+        .route("/api/v1/media/thumbnails/stream", post(thumbnail_stream))
         .route("/api/v1/media/{id}/thumbnail", get(media_thumbnail_handler))
         .route(
             "/api/v1/downloads",
@@ -492,6 +495,10 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/v1/categories/delete/execute",
             post(crate::category_api::delete),
+        )
+        .route(
+            "/api/v1/qol/queue-auto-clear/{queue}",
+            put(qol_api::put_queue_auto_clear),
         )
         .route(
             "/api/v1/settings/usenet-qol",
@@ -1063,21 +1070,21 @@ fn summary_fields(summary: PopulationSummary) -> Value {
     })
 }
 
-fn browse_page(state: &AppState, req: FileBrowseRequest<'_>, collapse_archives: bool) -> Response {
-    match state.catalog.browse_files(req, AggregateWait::default()) {
-        Ok(page) => {
-            let mut body = summary_fields(page.summary);
-            body["meta"] = json!(page.meta);
-            body["next_cursor"] = json!(page.next_cursor);
-            let mut items: Vec<Value> = page.items.iter().map(serialize_file_row).collect();
-            if collapse_archives {
-                items = collapse_archive_json_rows(items);
-            }
-            body["items"] = Value::Array(items);
-            json_ok(body)
-        }
-        Err(err) => contract_err_response(err),
+fn browse_page(
+    state: &AppState,
+    req: FileBrowseRequest<'_>,
+    collapse_archives: bool,
+) -> Result<Value, ContractError> {
+    let page = state.catalog.browse_files(req, AggregateWait::default())?;
+    let mut body = summary_fields(page.summary);
+    body["meta"] = json!(page.meta);
+    body["next_cursor"] = json!(page.next_cursor);
+    let mut items: Vec<Value> = page.items.iter().map(serialize_file_row).collect();
+    if collapse_archives {
+        items = collapse_archive_json_rows(items);
     }
+    body["items"] = Value::Array(items);
+    Ok(body)
 }
 
 /// How long a request for pending counts waits for them. A browser has six connections at most,
@@ -1102,24 +1109,24 @@ async fn query_summary(
             small: SUMMARY_WAIT,
             large: SUMMARY_WAIT,
         };
-        let (meta, summary) = if SqliteCatalog::browses_sets_by_position(request.ast) {
-            // These are the counts of the list that `query_handler` gives.
-            let listing = opens.map(|opens| list_jobs_api::sets(&request, opens));
-            let body = list_jobs_api::with_job(listing, || {
-                let (meta, summary) = s.catalog.browse_sets_summary(request, wait)?;
-                let mut body = summary_fields(summary);
-                body["meta"] = json!(meta);
-                Ok(body)
-            });
-            return Ok(json_ok(body?));
+        let sets = SqliteCatalog::browses_sets_by_position(request.ast);
+        let listing = if sets {
+            opens.map(|o| list_jobs_api::sets(&request, o))
         } else if SqliteCatalog::browses_by_position(request.ast) {
-            s.catalog.browse_summary(request, wait)?
+            opens.map(|o| list_jobs_api::files(&request, o, payload.collapse_archives()))
         } else {
             return Err(invalid("this query always returns its counts with the page").into());
         };
-        let mut body = summary_fields(summary);
-        body["meta"] = json!(meta);
-        Ok(json_ok(body))
+        Ok(json_ok(list_jobs_api::with_job(listing, || {
+            let (meta, summary) = if sets {
+                s.catalog.browse_sets_summary(request, wait)?
+            } else {
+                s.catalog.browse_summary(request, wait)?
+            };
+            let mut body = summary_fields(summary);
+            body["meta"] = json!(meta);
+            Ok(body)
+        })?))
     })
     .await
 }
@@ -1186,7 +1193,11 @@ async fn query_handler(
     let request = payload.request();
     let ast = request.ast;
     if SqliteCatalog::browses_by_position(ast) {
-        return browse_page(&state, request, collapse_archives);
+        let listing = opens.map(|o| list_jobs_api::files(&request, o, collapse_archives));
+        return list_jobs_api::with_job(listing, || {
+            browse_page(&state, request, collapse_archives)
+        })
+        .map_or_else(contract_err_response, json_ok);
     }
     if SqliteCatalog::browses_sets_by_position(ast) {
         let listing = opens.map(|opens| list_jobs_api::sets(&request, opens));
@@ -1524,17 +1535,266 @@ fn blocked_file_response() -> Response {
 }
 
 pub(crate) fn media_error(err: ContractError, thumbnail: bool) -> Response {
-    let (status, code) = match &err {
+    let (status, code) = media_error_kind(&err, thumbnail);
+    let mut response = json_error(status, code, crate::failure_text::response(&err));
+    crate::range::apply_base_security_headers(response.headers_mut());
+    response
+}
+
+fn media_error_kind(err: &ContractError, thumbnail: bool) -> (StatusCode, &'static str) {
+    match err {
         ContractError::Unauthorized(_) => (StatusCode::FORBIDDEN, "forbidden"),
         ContractError::InvalidQuery(m) if thumbnail && !m.contains("no segments") => {
             (StatusCode::BAD_REQUEST, "invalid_thumbnail")
         }
         ContractError::InvalidQuery(_) => (StatusCode::NOT_FOUND, "media_not_found"),
         _ => (StatusCode::SERVICE_UNAVAILABLE, "media_unavailable"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ThumbnailBatch {
+    items: Vec<ThumbnailItem>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Hash)]
+struct ThumbnailItem {
+    file_id: FileId,
+    edge: u32,
+}
+
+type ThumbnailResult = Result<(Arc<Vec<u8>>, Option<u64>), ContractError>;
+
+fn forbidden_thumbnail() -> ThumbnailResult {
+    Err(ContractError::Unauthorized(
+        "file is personally blocked".into(),
+    ))
+}
+
+fn thumbnail_frame(item: ThumbnailItem, result: ThumbnailResult) -> bytes::Bytes {
+    let mut header = json!({"file_id":item.file_id, "edge":item.edge, "ok":result.is_ok()});
+    let image: &[u8] = match &result {
+        Ok((bytes, duration)) => {
+            header["content_type"] = json!(
+                bindiggity_engine::media::thumbnail_type(bytes)
+                    .unwrap_or("application/octet-stream")
+            );
+            if let Some(ms) = duration {
+                header["duration_ms"] = json!(ms);
+            }
+            bytes
+        }
+        Err(err) => {
+            header["code"] = json!(media_error_kind(err, true).1);
+            header["error"] = json!(crate::failure_text::response(err));
+            &[]
+        }
     };
-    let mut response = json_error(status, code, crate::failure_text::response(&err));
-    crate::range::apply_base_security_headers(response.headers_mut());
-    response
+    header["body_len"] = json!(image.len());
+    let json = header.to_string();
+    let mut frame = Vec::with_capacity(4 + json.len() + image.len());
+    frame.extend_from_slice(&(json.len() as u32).to_be_bytes());
+    frame.extend_from_slice(json.as_bytes());
+    frame.extend_from_slice(image);
+    frame.into()
+}
+
+struct ThumbnailStream {
+    auth: Arc<AuthManager>,
+    token: Arc<str>,
+    rx: tokio::sync::mpsc::Receiver<(ThumbnailItem, u64, bytes::Bytes)>,
+    // Dropping the HTTP body aborts every worker, including reads waiting on NNTP.
+    workers: tokio::task::JoinSet<()>,
+}
+
+impl futures_core::Stream for ThumbnailStream {
+    type Item = Result<bytes::Bytes, std::convert::Infallible>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        let next = self.rx.poll_recv(cx);
+        if !self.auth.is_session_valid(&self.token) {
+            self.workers.abort_all();
+            return Poll::Ready(None);
+        }
+        next.map(|frame| {
+            frame.map(|(item, frame_gen, bytes)| {
+                Ok(
+                    if self.auth.is_file_blocked_in_memory(item.file_id) != Some(false)
+                        || frame_gen != self.auth.revocation_generation()
+                    {
+                        thumbnail_frame(item, forbidden_thumbnail())
+                    } else {
+                        bytes
+                    },
+                )
+            })
+        })
+    }
+}
+
+const STREAM_WORKERS: usize = 8;
+static THUMBNAIL_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+
+async fn thumbnail_allowed(auth: &Arc<AuthManager>, id: FileId, gen_before: u64) -> bool {
+    let check = auth.clone();
+    tokio::task::spawn_blocking(move || !check.is_file_blocked(id))
+        .await
+        .unwrap_or(false)
+        && auth.revocation_generation() == gen_before
+}
+
+async fn thumbnail_allowed_current(auth: &Arc<AuthManager>, id: FileId) -> bool {
+    for _ in 0..2 {
+        let gen_now = auth.revocation_generation();
+        let check = auth.clone();
+        let allowed = tokio::task::spawn_blocking(move || !check.is_file_blocked(id))
+            .await
+            .unwrap_or(false);
+        if !allowed {
+            return false;
+        }
+        if auth.revocation_generation() == gen_now {
+            return true;
+        }
+    }
+    false
+}
+
+fn stream_thumbnails<F, Fut>(
+    auth: Arc<AuthManager>,
+    token: String,
+    items: Vec<ThumbnailItem>,
+    fetch: F,
+) -> Response
+where
+    F: Fn(ThumbnailItem, std::time::Instant) -> Fut + Clone + Sync + Send + 'static,
+    Fut: Future<Output = ThumbnailResult> + Send,
+{
+    let (tx, rx) = tokio::sync::mpsc::channel(STREAM_WORKERS);
+    let token: Arc<str> = token.into();
+    let mut workers = tokio::task::JoinSet::new();
+    let count = items.len().min(STREAM_WORKERS);
+    // Include time waiting behind the per-stream worker limit as well as global admission.
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let items = Arc::new(std::sync::Mutex::new(items.into_iter()));
+    for _ in 0..count {
+        let (auth, token, tx, items, fetch) = (
+            auth.clone(),
+            token.clone(),
+            tx.clone(),
+            items.clone(),
+            fetch.clone(),
+        );
+        workers.spawn(async move {
+            let mut rev = auth.subscribe_revocation();
+            loop {
+                let Some(item) = items.lock().unwrap().next() else {
+                    return;
+                };
+                rev.borrow_and_update();
+                let gen_before = auth.revocation_generation();
+                let lookup = async {
+                    let _permit = THUMBNAIL_SLOTS.acquire().await.unwrap();
+                    if Instant::now() >= deadline {
+                        return Err(ContractError::MandatorySandboxUnavailable("thumbnail deadline exceeded".into()));
+                    }
+                    if !auth.is_session_valid(&token)
+                        || !thumbnail_allowed(&auth, item.file_id, gen_before).await {
+                        return forbidden_thumbnail();
+                    }
+                    let result = fetch(item, deadline).await;
+                    if !thumbnail_allowed(&auth, item.file_id, gen_before).await {
+                        return forbidden_thumbnail();
+                    }
+                    result
+                };
+                let result = tokio::select! {
+                    biased;
+                    _ = rev.changed() => forbidden_thumbnail(),
+                    result = tokio::time::timeout_at(deadline.into(), lookup) =>
+                        result.unwrap_or_else(|_| Err(ContractError::MandatorySandboxUnavailable("thumbnail deadline exceeded".into()))),
+                };
+                if !auth.is_session_valid(&token) {
+                    return;
+                }
+                if tx
+                    .send((item, gen_before, thumbnail_frame(item, result)))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+    let stream = ThumbnailStream {
+        auth,
+        token,
+        rx,
+        workers,
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CACHE_CONTROL, "private, no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; sandbox",
+            ),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+async fn thumbnail_stream(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    batch: Result<Json<ThumbnailBatch>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let session = match state.auth.authenticate(&Method::POST, &headers) {
+        Ok(session) => session,
+        Err(err) => return auth_error_response(err),
+    };
+    let Ok(Json(mut batch)) = batch else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if !(1..=64).contains(&batch.items.len())
+        || batch.items.iter().any(|i| !(16..=512).contains(&i.edge))
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_thumbnail",
+            "expected 1 to 64 thumbnails with edges between 16 and 512",
+        );
+    }
+    let mut seen = HashSet::new();
+    batch.items.retain(|i| seen.insert(*i));
+    stream_thumbnails(
+        state.auth.clone(),
+        session.token,
+        batch.items,
+        move |item, deadline| {
+            let media = state.media_coordinator.clone();
+            async move {
+                let bytes = media
+                    .get_or_create_thumbnail_until(item.file_id, item.edge, deadline)
+                    .await?;
+                let duration =
+                    tokio::task::spawn_blocking(move || media.thumbnail_duration_ms(item.file_id))
+                        .await
+                        .ok()
+                        .flatten();
+                Ok((bytes, duration))
+            }
+        },
+    )
 }
 
 #[derive(Deserialize)]
@@ -1553,9 +1813,10 @@ async fn media_thumbnail_handler(
     headers: HeaderMap,
     Query(query): Query<ThumbnailQuery>,
 ) -> Response {
-    if let Err(err) = state.auth.authenticate(&Method::GET, &headers) {
-        return auth_error_response(err);
-    }
+    let session = match state.auth.authenticate(&Method::GET, &headers) {
+        Ok(session) => session,
+        Err(err) => return auth_error_response(err),
+    };
     let Some(id) = FileId::new(raw_id) else {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -1571,7 +1832,7 @@ async fn media_thumbnail_handler(
             "thumbnail edge must be between 16 and 512",
         );
     }
-    if state.auth.is_file_blocked(id) {
+    if !thumbnail_allowed_current(&state.auth, id).await {
         return blocked_file_response();
     }
     let media = &state.media_coordinator;
@@ -1591,7 +1852,6 @@ async fn media_thumbnail_handler(
         media.get_or_create_thumbnail(id, edge).await
     };
     match thumbnail {
-        Ok(_) if state.auth.is_file_blocked(id) => blocked_file_response(),
         Ok(bytes) => {
             let mut response = (
                 [
@@ -1611,12 +1871,24 @@ async fn media_thumbnail_handler(
             )
                 .into_response();
             // Making a still often reads the length too, so the tile gets both at once.
+            let media = media.clone();
             if query.include_duration
-                && let Some(ms) = media.thumbnail_duration_ms(id)
+                && let Ok(Some(ms)) =
+                    tokio::task::spawn_blocking(move || media.thumbnail_duration_ms(id)).await
             {
                 response
                     .headers_mut()
                     .insert("x-media-duration-ms", ms.into());
+            }
+            if !thumbnail_allowed_current(&state.auth, id).await {
+                return blocked_file_response();
+            }
+            if !state.auth.is_session_valid(&session.token) {
+                return auth_error_response(crate::auth::AuthError {
+                    status: StatusCode::UNAUTHORIZED,
+                    code: "session_revoked",
+                    message: "session expired or revoked".into(),
+                });
             }
             response
         }
@@ -1636,6 +1908,8 @@ async fn cache_purge_handler(State(state): State<Arc<AppState>>, headers: Header
         return auth_error_response(err);
     }
     state.media_coordinator.purge_all();
+    state.auth.bump_revocation_generation();
+    state.events.publish("cache_purged", json!({}));
     json_ok(json!({ "stats": state.media_coordinator.cache_stats() }))
 }
 
@@ -3444,9 +3718,10 @@ async fn query_grouped(
     let opens = req.query.opens();
     let collapse_archives = req.query.collapse_archives();
     let request = req.query.request();
-    let listing = opens.map(|opens| list_jobs_api::grouped(&request, &req.options, opens));
+    let options = req.options;
+    let listing = opens.map(|o| list_jobs_api::grouped(&request, &options, o, collapse_archives));
     Ok(json_ok(list_jobs_api::with_job(listing, || {
-        let mut page = s.catalog.browse_grouped(request, &req.options)?;
+        let mut page = s.catalog.browse_grouped(request, &options)?;
         let mut items: Vec<Value> = page.items.iter().map(serialize_file_row).collect();
         if collapse_archives {
             // Consume the rows before each heading using its original offset. Parent
@@ -4444,6 +4719,179 @@ mod tests {
                 .await
                 .expect("the asker leaves with the connection");
             }
+        }
+    }
+
+    fn stream_session() -> (Arc<AuthManager>, String) {
+        let auth = AuthManager::new(crate::auth::DeploymentMode::WindowsLoopback {
+            expected_host: "127.0.0.1:1".into(),
+            expected_origin: "http://127.0.0.1:1".into(),
+            bootstrap_nonce: "test".into(),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "127.0.0.1:1".parse().unwrap());
+        headers.insert(header::ORIGIN, "http://127.0.0.1:1".parse().unwrap());
+        let session = auth.bootstrap_windows(&headers, "test").unwrap();
+        (auth, session.token)
+    }
+
+    fn thumb(id: i64) -> ThumbnailItem {
+        ThumbnailItem {
+            file_id: FileId::new(id).unwrap(),
+            edge: 256,
+        }
+    }
+
+    async fn next_thumb(body: &mut axum::body::Body) -> (Value, bytes::Bytes) {
+        use axum::body::HttpBody;
+        let bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut *body).poll_frame(cx)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+        let end = 4 + u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let header: Value = serde_json::from_slice(&bytes[4..end]).unwrap();
+        assert_eq!(header["body_len"], bytes.len() - end);
+        (header, bytes.slice(end..))
+    }
+
+    #[tokio::test]
+    async fn thumbnail_invalidation_during_blocking_authorization_cannot_emit_bytes() {
+        let (auth, token) = stream_session();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let gate = std::sync::Mutex::new((Some(started), resume));
+        auth.check_each_file(move |_| {
+            let mut gate = gate.lock().unwrap();
+            gate.0.take().unwrap().send(()).unwrap();
+            gate.1
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            Some(false)
+        });
+        let mut body = stream_thumbnails(auth.clone(), token, vec![thumb(1)], |_, _| async {
+            Ok((Arc::new(vec![255, 216, 255, 1]), None))
+        })
+        .into_body();
+        waiting.await.unwrap();
+        auth.bump_revocation_generation();
+        release.send(()).unwrap();
+        let (header, bytes) = next_thumb(&mut body).await;
+        assert_eq!(header["code"], "forbidden");
+        assert!(bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn queued_thumbnail_cannot_survive_a_block_then_unblock() {
+        let (auth, token) = stream_session();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let item = thumb(1);
+        let bytes = thumbnail_frame(item, Ok((Arc::new(vec![255, 216, 255, 1]), None)));
+        tx.send((item, auth.revocation_generation(), bytes))
+            .await
+            .unwrap();
+        auth.block_file(item.file_id);
+        auth.replace_blocked_files([]);
+        let mut body = axum::body::Body::from_stream(ThumbnailStream {
+            auth,
+            token: token.into(),
+            rx,
+            workers: tokio::task::JoinSet::new(),
+        });
+        let (header, bytes) = next_thumb(&mut body).await;
+        assert_eq!(header["code"], "forbidden");
+        assert!(bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn thumbnail_frames_follow_completion_and_recheck_queued_bytes() {
+        let (auth, token) = stream_session();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let mut body =
+            stream_thumbnails(auth.clone(), token, vec![thumb(1), thumb(2), thumb(3)], {
+                let release = release.clone();
+                let ready = ready.clone();
+                move |item, _| {
+                    let release = release.clone();
+                    let ready = ready.clone();
+                    async move {
+                        if item.file_id != thumb(2).file_id {
+                            release.acquire().await.unwrap().forget();
+                            if item.file_id == thumb(1).file_id {
+                                return Err(ContractError::InvalidQuery("no segments".into()));
+                            }
+                            ready.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        Ok((Arc::new(vec![255, 216, 255, 0]), Some(12000)))
+                    }
+                }
+            })
+            .into_body();
+        let (good, image) = next_thumb(&mut body).await;
+        assert_eq!(
+            good,
+            json!({"file_id":"2","edge":256,"ok":true,"body_len":4,"duration_ms":12000,"content_type":"image/jpeg"})
+        );
+        assert_eq!(&image[..], &[255, 216, 255, 0]);
+        release.add_permits(2);
+        ready.notified().await;
+        let mut codes = Vec::new();
+        for i in 0..2 {
+            if i == 1 {
+                auth.block_file(thumb(3).file_id);
+            }
+            let (error, data) = next_thumb(&mut body).await;
+            assert!(data.is_empty());
+            assert_eq!(error["ok"], false);
+            assert!(error.get("content_type").is_none());
+            assert!(error["error"].is_string());
+            codes.push(error["code"].as_str().unwrap().to_owned());
+        }
+        codes.sort();
+        assert_eq!(codes, ["forbidden", "media_not_found"]);
+    }
+
+    #[tokio::test]
+    async fn thumbnail_reads_stop_on_disconnect_logout_or_block() {
+        for cause in ["disconnect", "logout", "block"] {
+            let (auth, token) = stream_session();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut body =
+                stream_thumbnails(auth.clone(), token.clone(), vec![thumb(1)], move |_, _| {
+                    let tx = tx.clone();
+                    async move {
+                        tx.send(()).unwrap();
+                        std::future::pending().await
+                    }
+                })
+                .into_body();
+            rx.recv().await.unwrap();
+            match cause {
+                "disconnect" => drop(body),
+                "logout" => {
+                    auth.logout(&token);
+                    assert!(axum::body::to_bytes(body, 1024).await.unwrap().is_empty());
+                }
+                _ => {
+                    auth.block_file(thumb(1).file_id);
+                    let (frame, data) = next_thumb(&mut body).await;
+                    assert_eq!(frame["code"], "forbidden");
+                    assert!(data.is_empty());
+                }
+            }
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                    .await
+                    .unwrap(),
+                None
+            );
         }
     }
 }

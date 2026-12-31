@@ -900,26 +900,26 @@ fn sender_branches_and_filters_agree_across_existing_spellings() {
         let indexed = index.tally(&[sender], None).unwrap().unwrap();
         for (count, levels) in [table, indexed] {
             assert_eq!(count, expected);
-            assert_eq!(levels[0].len(), if expected == 9 { 3 } else { 1 });
+            assert_eq!(levels[0].len(), if expected == 9 { 4 } else { 1 });
             let alice = levels[0]
                 .iter()
-                .find(|b| b.value.as_deref() == Some("alice@example.com"))
+                .find(|b| b.value.as_deref() == Some("alice <alice@example.com>"))
                 .unwrap();
             assert_eq!(alice.label, "alice <alice@example.com>");
-            assert_eq!((alice.files, alice.bytes, alice.latest), (7, 148, Some(37)));
+            assert_eq!((alice.files, alice.bytes, alice.latest), (4, 57, Some(36)));
         }
     };
     check(&spec, 9);
     spec.path
-        .push((sender, Some("alice@example.com".into()), None));
-    check(&spec, 7);
+        .push((sender, Some("alice <alice@example.com>".into()), None));
+    check(&spec, 4);
     spec.path.clear();
     spec.selector = Some(eq(AttributeKey::Sender, "Alice <ALICE@example.com>"));
-    check(&spec, 7);
+    check(&spec, 4);
     let req:ThreadNodesRequest=serde_json::from_value(serde_json::json!({
         "scope":{"scope":"followed_groups"},"content_type":"photos","hide_known_incomplete":false,
         "evaluated_at_utc_secs":0,"timezone_offset_secs":0,"levels":[{"key":"sender","sort_by":"count","direction":"desc"}],
-        "path":[{"key":"sender","value":"alice@example.com"}],"leaf_sort_keys":[]
+        "path":[{"key":"sender","value":"alice <alice@example.com>"}],"leaf_sort_keys":[]
     })).unwrap();
     let page = cat.query_thread_nodes(&req, &[]).unwrap();
     assert_eq!(
@@ -927,7 +927,7 @@ fn sender_branches_and_filters_agree_across_existing_spellings() {
             .iter()
             .map(|f| f.file_id.get())
             .collect::<Vec<_>>(),
-        [1, 2, 18, 19, 35, 36, 37]
+        [1, 2, 18, 36]
     );
     let dl: ThreadDownload = serde_json::from_value(serde_json::json!({
         "scope": {"scope": "followed_groups"},
@@ -940,15 +940,16 @@ fn sender_branches_and_filters_agree_across_existing_spellings() {
     let folders = dl
         .folders(cat, &[FileId(1), FileId(2), FileId(36), FileId(37)])
         .unwrap();
+    assert_eq!(folders[3], ["photos", "alice@example.com"]);
     assert!(
-        folders
+        folders[..3]
             .iter()
             .all(|p| p == &["photos", "alice <alice@example.com>"])
     );
     assert_eq!(
         cat.senders_containing("alice", Some(ContentType::Photos), 50)
             .unwrap(),
-        ["alice <alice@example.com>"]
+        ["alice <alice@example.com>", "alice@example.com"]
     );
     let ast = QueryAst {
         semantic_version: 1,
@@ -971,9 +972,9 @@ fn sender_branches_and_filters_agree_across_existing_spellings() {
         .unwrap();
     let alice_bucket = hierarchy
         .iter()
-        .find(|b| b.value.as_deref() == Some("alice@example.com"))
+        .find(|b| b.value.as_deref() == Some("alice <alice@example.com>"))
         .unwrap();
-    assert_eq!(alice_bucket.count, 7);
+    assert_eq!(alice_bucket.count, 4);
     fx.cleanup();
 }
 
@@ -1395,8 +1396,11 @@ fn manual_group_aliases_match_sql_without_double_counting_crossposts() {
     // Combine both senders and both crossposted newsgroups.
     cat.combine_groups(
         "sender",
-        &["alice@example.com".into(), "bob@example.com".into()],
-        Some("alice@example.com"),
+        &[
+            "alice <alice@example.com>".into(),
+            "bob <bob@example.com>".into(),
+        ],
+        Some("alice <alice@example.com>"),
         Some("Alice & Bob"),
     )
     .unwrap();
@@ -1449,7 +1453,7 @@ fn manual_group_aliases_match_sql_without_double_counting_crossposts() {
     let mut drill = req(ThreadGroupKey::Sender);
     drill.path.push(ThreadPathSegment {
         key: ThreadGroupKey::Sender,
-        value: Some("alice@example.com".into()),
+        value: Some("alice <alice@example.com>".into()),
         set_id: None,
     });
     let drilled = cat
@@ -1785,7 +1789,7 @@ fn unbackfilled_senders_table_keeps_all_merged_poster_files() {
         .with_reader(|db| {
             crate::catalog::senders::variants_for(
                 db,
-                &["alice@example.com"],
+                &["alice <alice@example.com>"],
                 Some(ContentType::Photos),
             )
         })
@@ -1796,7 +1800,6 @@ fn unbackfilled_senders_table_keeps_all_merged_poster_files() {
         "\"Alice\" <ALICE@EXAMPLE.COM>",
         "&#x22;Alice&#x22; &#x3c;alice@example.com&#x3e;",
         "Alice&nbsp;<alice@example.com>",
-        "alice@example.com",
     ] {
         assert!(
             variants.iter().any(|v| v == expected),
@@ -1804,14 +1807,16 @@ fn unbackfilled_senders_table_keeps_all_merged_poster_files() {
         );
     }
 
+    assert!(!variants.iter().any(|v| v == "alice@example.com"));
+
     // 2. Autocomplete discovers un-backfilled senders.
     assert_eq!(
         cat.senders_containing("alice", Some(ContentType::Photos), 50)
             .unwrap(),
-        ["alice <alice@example.com>"]
+        ["alice <alice@example.com>", "alice@example.com"]
     );
 
-    // 3. Threaded top-level & drill-down return all 6 files.
+    // 3. Threaded top-level & drill-down return all 5 named files.
     let req = ThreadNodesRequest {
         scope: QueryScope::FollowedGroups,
         content_type: Some(ContentType::Photos),
@@ -1838,14 +1843,14 @@ fn unbackfilled_senders_table_keeps_all_merged_poster_files() {
     let alice_branch = top
         .branches
         .iter()
-        .find(|b| b.value.as_deref() == Some("alice@example.com"))
+        .find(|b| b.value.as_deref() == Some("alice <alice@example.com>"))
         .unwrap();
-    assert_eq!(alice_branch.file_count, 6);
+    assert_eq!(alice_branch.file_count, 5);
 
     let mut drill = req.clone();
     drill.path.push(ThreadPathSegment {
         key: ThreadGroupKey::Sender,
-        value: Some("alice@example.com".into()),
+        value: Some("alice <alice@example.com>".into()),
         set_id: None,
     });
     let drilled = cat
@@ -1853,7 +1858,7 @@ fn unbackfilled_senders_table_keeps_all_merged_poster_files() {
         .unwrap();
     let mut ids: Vec<_> = drilled.files.iter().map(|f| f.file_id.get()).collect();
     ids.sort_unstable();
-    assert_eq!(ids, vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(ids, vec![1, 2, 3, 4, 5]);
 
     // 4. browse_files with Eq and Matches.
     let base_ast = QueryAst {
@@ -1862,7 +1867,7 @@ fn unbackfilled_senders_table_keeps_all_merged_poster_files() {
         projection: Projection::Files,
         scope: QueryScope::FollowedGroups,
         set_gate: None,
-        member_selector: Some(eq(AttributeKey::Sender, "alice@example.com")),
+        member_selector: Some(eq(AttributeKey::Sender, "alice <alice@example.com>")),
         hierarchy_keys: vec![],
         sort_keys: vec![],
         include_singletons_in_sets: true,
@@ -1883,7 +1888,7 @@ fn unbackfilled_senders_table_keeps_all_merged_poster_files() {
             AggregateWait::default(),
         )
         .unwrap();
-    assert_eq!(eq_page.items.len(), 6);
+    assert_eq!(eq_page.items.len(), 5);
 
     let match_ast = QueryAst {
         member_selector: Some(matches(AttributeKey::Sender, "*&#x22;*")),
@@ -1904,7 +1909,7 @@ fn unbackfilled_senders_table_keeps_all_merged_poster_files() {
     assert_eq!(match_page.items.len(), 1);
     assert_eq!(match_page.items[0].file_id.get(), 4);
 
-    // 5. Facets show all 6 files for Alice.
+    // 5. Facets show all 5 named files for Alice.
     let facets = cat
         .browse_facets(
             &FacetQueryRequest {
@@ -1931,9 +1936,9 @@ fn unbackfilled_senders_table_keeps_all_merged_poster_files() {
     let alice_facet = facets.facets[0]
         .buckets
         .iter()
-        .find(|b| b.value.as_deref() == Some("alice@example.com"))
+        .find(|b| b.value.as_deref() == Some("alice <alice@example.com>"))
         .unwrap();
-    assert_eq!(alice_facet.file_count, 6);
+    assert_eq!(alice_facet.file_count, 5);
     fx.cleanup();
 }
 
@@ -1966,8 +1971,11 @@ fn combined_sender_aliases_survive_all_paths_and_force_walk() {
     );
     cat.combine_groups(
         "sender",
-        &["alice@example.com".into(), "bob@example.com".into()],
-        Some("alice@example.com"),
+        &[
+            "alice <alice@example.com>".into(),
+            "bob <bob@example.com>".into(),
+        ],
+        Some("alice <alice@example.com>"),
         Some("Merged Poster"),
     )
     .unwrap();
@@ -1994,8 +2002,8 @@ fn combined_sender_aliases_survive_all_paths_and_force_walk() {
         page_size: Some(50),
     };
     let expected_pred = MemberExpr::Or(vec![
-        eq(AttributeKey::Sender, "alice@example.com"),
-        eq(AttributeKey::Sender, "bob@example.com"),
+        eq(AttributeKey::Sender, "alice <alice@example.com>"),
+        eq(AttributeKey::Sender, "bob <bob@example.com>"),
     ]);
 
     // 1. Threaded top-level returns canonical value, display label, full count, and Or predicate.
@@ -2005,7 +2013,7 @@ fn combined_sender_aliases_survive_all_paths_and_force_walk() {
     let merged = top
         .branches
         .iter()
-        .find(|b| b.value.as_deref() == Some("alice@example.com"))
+        .find(|b| b.value.as_deref() == Some("alice <alice@example.com>"))
         .unwrap();
     assert_eq!(merged.label, "Merged Poster");
     assert_eq!(merged.file_count, 6);
@@ -2015,7 +2023,7 @@ fn combined_sender_aliases_survive_all_paths_and_force_walk() {
     let mut drill = req.clone();
     drill.path.push(ThreadPathSegment {
         key: ThreadGroupKey::Sender,
-        value: Some("alice@example.com".into()),
+        value: Some("alice <alice@example.com>".into()),
         set_id: None,
     });
     for force in [false, true] {
@@ -2061,7 +2069,7 @@ fn combined_sender_aliases_survive_all_paths_and_force_walk() {
         6
     );
     let raw_bob_ast = QueryAst {
-        member_selector: Some(eq(AttributeKey::Sender, "bob@example.com")),
+        member_selector: Some(eq(AttributeKey::Sender, "bob <bob@example.com>")),
         ..base_ast.clone()
     };
     assert_eq!(
@@ -2096,7 +2104,7 @@ fn combined_sender_aliases_survive_all_paths_and_force_walk() {
     let heading = grouped_page
         .headings
         .iter()
-        .find(|h| h.value.as_deref() == Some("alice@example.com"))
+        .find(|h| h.value.as_deref() == Some("alice <alice@example.com>"))
         .unwrap();
     assert_eq!(heading.label, "Merged Poster");
     assert_eq!(heading.file_count, 6);
@@ -2107,7 +2115,7 @@ fn combined_sender_aliases_survive_all_paths_and_force_walk() {
         levels: vec![],
         within: vec![ThreadPathSegment {
             key: ThreadGroupKey::Sender,
-            value: Some("alice@example.com".into()),
+            value: Some("alice <alice@example.com>".into()),
             set_id: None,
         }],
         ..grouped_opts
@@ -2262,8 +2270,11 @@ fn sender_dictionary_caches_updates_incrementally_and_rebuilds() {
     );
     let v1 = cat
         .with_reader(|db| {
-            cat.sender_dict
-                .variants_for(db, &["alice@example.com"], Some(ContentType::Photos))
+            cat.sender_dict.variants_for(
+                db,
+                &["alice <alice@example.com>"],
+                Some(ContentType::Photos),
+            )
         })
         .unwrap();
     assert_eq!(cat.sender_dict.rebuild_count(), 1);
@@ -2273,8 +2284,11 @@ fn sender_dictionary_caches_updates_incrementally_and_rebuilds() {
     // Second lookup hits memory with zero rebuilds.
     let v2 = cat
         .with_reader(|db| {
-            cat.sender_dict
-                .variants_for(db, &["alice@example.com"], Some(ContentType::Photos))
+            cat.sender_dict.variants_for(
+                db,
+                &["alice <alice@example.com>"],
+                Some(ContentType::Photos),
+            )
         })
         .unwrap();
     assert_eq!(v1, v2);
@@ -2301,8 +2315,11 @@ fn sender_dictionary_caches_updates_incrementally_and_rebuilds() {
     .unwrap();
     let dana = cat
         .with_reader(|db| {
-            cat.sender_dict
-                .variants_for(db, &["dana@example.com"], Some(ContentType::Photos))
+            cat.sender_dict.variants_for(
+                db,
+                &["dana <dana@example.com>"],
+                Some(ContentType::Photos),
+            )
         })
         .unwrap();
     assert!(dana.iter().any(|s| s == "dana <dana@example.com>"));
@@ -2316,8 +2333,11 @@ fn sender_dictionary_caches_updates_incrementally_and_rebuilds() {
     cat.sender_dict.clear();
     let rebuilt = cat
         .with_reader(|db| {
-            cat.sender_dict
-                .variants_for(db, &["alice@example.com"], Some(ContentType::Photos))
+            cat.sender_dict.variants_for(
+                db,
+                &["alice <alice@example.com>"],
+                Some(ContentType::Photos),
+            )
         })
         .unwrap();
     assert_eq!(rebuilt, v1);
@@ -2342,8 +2362,11 @@ fn branch_directory_and_parent_masks_skip_blocks_and_invalidate() {
     );
     cat.combine_groups(
         "sender",
-        &["alice@example.com".into(), "alice2@example.com".into()],
-        Some("alice@example.com"),
+        &[
+            "alice <alice@example.com>".into(),
+            "alice2 <alice2@example.com>".into(),
+        ],
+        Some("alice <alice@example.com>"),
         Some("Team Alice"),
     )
     .unwrap();
@@ -2375,7 +2398,7 @@ fn branch_directory_and_parent_masks_skip_blocks_and_invalidate() {
 
     // Child expand skips blocks 2..=6 (only blocks 0 and 1 hold Alice / Alice2).
     let child_spec = PopulationSpec {
-        path: vec![(sender, Some("alice@example.com".into()), None)],
+        path: vec![(sender, Some("alice <alice@example.com>".into()), None)],
         ..parent_spec.clone()
     };
     cat.file_index.telemetry.reset();
@@ -2398,7 +2421,7 @@ fn branch_directory_and_parent_masks_skip_blocks_and_invalidate() {
     drop(reader);
 
     // Uncombining bumps alias_generation and invalidates cached BranchDirectory.
-    cat.uncombine_group("sender", Some("alice2@example.com"), None)
+    cat.uncombine_group("sender", Some("alice2 <alice2@example.com>"), None)
         .unwrap();
     let reader = cat.checkout_reader().unwrap();
     let child = child_spec
@@ -2924,8 +2947,11 @@ fn parallel_reduction_matches_sequential_with_aliases_and_rules() {
     );
     cat.combine_groups(
         "sender",
-        &["alice@example.com".into(), "bob@example.com".into()],
-        Some("alice@example.com"),
+        &[
+            "alice <alice@example.com>".into(),
+            "bob <bob@example.com>".into(),
+        ],
+        Some("alice <alice@example.com>"),
         Some("Alice+Bob"),
     )
     .unwrap();

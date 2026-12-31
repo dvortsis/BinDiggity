@@ -5,7 +5,9 @@ use crate::work::{self, Kind, Work};
 use bindiggity_contracts::{ContractError, FileId};
 use bindiggity_engine::jobs::coordinator::Coordinator;
 use bindiggity_engine::jobs::schedule::ScheduleStore;
+use bindiggity_engine::jobs::{JobState, JobStore};
 use bindiggity_engine::policies::PolicyEngine;
+use bindiggity_engine::qol::{AutoClearMode, QueueAutoClearRule};
 use bindiggity_engine::watches::Watches;
 use bindiggity_engine::{accounts, archives, duplicates::DownloadHistory, storage};
 use serde_json::{Value, json};
@@ -20,6 +22,50 @@ const DAY: i64 = 86_400;
 const WATCH_BUDGET: Duration = Duration::from_secs(2);
 /// Archive listings need the start of the file only.
 const MAX_ARCHIVE_HEADER: usize = 2 * 1024 * 1024;
+
+fn clear_downloads(s: &AppState, rule: &QueueAutoClearRule, cutoff: Option<i64>) {
+    let states = [JobState::Succeeded, JobState::Cancelled, JobState::Failed];
+    let count = if rule.include_failed { 3 } else { 2 };
+    match JobStore(&s.catalog).auto_clear_downloads(&states[..count], cutoff) {
+        Ok(n) if n > 0 => jobs_changed(s),
+        Err(err) => tracing::warn!(error=%err,"unable to clear ended downloads"),
+        _ => {}
+    }
+}
+
+pub(crate) fn clear_immediate_downloads(s: &AppState, outcome: JobState) {
+    let rule = s.qol.read().unwrap().queue_auto_clear.downloads.clone();
+    if rule.mode == AutoClearMode::Immediately
+        && (matches!(outcome, JobState::Succeeded | JobState::Cancelled)
+            || (outcome == JobState::Failed && rule.include_failed))
+    {
+        clear_downloads(s, &rule, None);
+    }
+}
+
+pub(crate) fn apply_queue_auto_clear(s: &AppState, startup: bool) {
+    let settings = s.qol.read().unwrap().queue_auto_clear.clone();
+    let jobs = &settings.jobs;
+    s.catalog.set_list_jobs_immediate_clear(
+        (jobs.mode == AutoClearMode::Immediately).then_some(jobs.include_failed),
+    );
+    let due = |rule: &QueueAutoClearRule| match rule.mode {
+        AutoClearMode::OnRestart if startup => Some(None),
+        AutoClearMode::Immediately => Some(None),
+        AutoClearMode::AfterDuration => Some(Some(now() - 60 * i64::from(rule.after_minutes))),
+        _ => None,
+    };
+    if let Some(cutoff) = due(&settings.downloads) {
+        clear_downloads(s, &settings.downloads, cutoff);
+    }
+    if !startup && let Some(cutoff) = due(jobs) {
+        if s.catalog.auto_clear_list_jobs(jobs.include_failed, cutoff) > 0 {
+            s.events
+                .publish("list_jobs_updated", crate::list_jobs_api::state_of(s));
+        }
+        s.works.auto_clear_ended(s, jobs.include_failed, cutoff);
+    }
+}
 
 pub(crate) fn now() -> i64 {
     std::time::SystemTime::now()
@@ -115,6 +161,7 @@ fn tick_watches(state: &AppState) {
 
 /// One failure is logged and does not stop the others.
 fn upkeep(state: &AppState, now: i64, last_maintenance: &mut Option<i64>) {
+    apply_queue_auto_clear(state, false);
     if state.catalog.is_compacting() {
         return;
     }

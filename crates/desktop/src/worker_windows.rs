@@ -15,7 +15,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Security::{
-        FreeSid, GetTokenInformation,
+        CopySid, FreeSid, GetLengthSid, GetTokenInformation,
         Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName},
         SECURITY_CAPABILITIES, TOKEN_QUERY, TokenIsAppContainer,
     },
@@ -53,6 +53,7 @@ struct Sid(*mut c_void);
 impl Drop for Sid {
     fn drop(&mut self) {
         unsafe {
+            // SAFETY: this guard uniquely owns the SID allocated by Win32.
             FreeSid(self.0);
         }
     }
@@ -101,14 +102,42 @@ impl Drop for ProfileMutex {
     }
 }
 
-fn profile() -> io::Result<Sid> {
+// DWORD storage keeps the binary SID aligned without sharing a raw pointer.
+struct OwnedSid(Vec<u32>);
+static PROFILE: std::sync::OnceLock<OwnedSid> = std::sync::OnceLock::new();
+fn profile() -> io::Result<&'static OwnedSid> {
+    if let Some(sid) = PROFILE.get() {
+        return Ok(sid);
+    }
+
     let _guard = PROFILE_LOCK
         .lock()
         .map_err(|_| io::Error::other("profile lock poisoned"))?;
+    if let Some(sid) = PROFILE.get() {
+        return Ok(sid);
+    }
     let _shared = ProfileMutex::acquire()?;
+    let raw = register_profile()?;
+    if raw.0.is_null() {
+        return Err(io::Error::other("missing AppContainer SID"));
+    }
+    // SAFETY: raw owns a valid SID until after CopySid finishes. The rounded-up
+    // allocation has at least len writable bytes and never moves after publication.
+    let owned = unsafe {
+        let len = GetLengthSid(raw.0);
+        let mut bytes = vec![0u32; (len as usize).div_ceil(4)];
+        check(CopySid(len, bytes.as_mut_ptr().cast(), raw.0))?;
+        OwnedSid(bytes)
+    };
+    Ok(PROFILE.get_or_init(|| owned))
+}
+
+fn register_profile() -> io::Result<Sid> {
     let name = wide(OsStr::new("BinDiggity.MediaWorker"));
     for attempt in 0..8 {
         let mut sid = null_mut();
+        // SAFETY: name is NUL terminated, no capabilities are requested, and all
+        // successful SID outputs are freed here or transferred to the Sid guard.
         unsafe {
             let hr = DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid);
             if hr >= 0 && !sid.is_null() {
@@ -318,7 +347,8 @@ pub(crate) fn start_confined(
     let environment = environment();
     let sid = profile()?;
     let caps = SECURITY_CAPABILITIES {
-        AppContainerSid: sid.0,
+        // SECURITY_CAPABILITIES is input-only. PROFILE lives for the process lifetime.
+        AppContainerSid: sid.0.as_ptr().cast_mut().cast(),
         Capabilities: null_mut(),
         CapabilityCount: 0,
         Reserved: 0,
@@ -412,9 +442,16 @@ impl Launcher {
         let (stdin, input) = io::pipe()?;
         let (process, output) = start_confined(&self.0, command, stdin.into(), DECODE, suspended)?;
         Ok(Worker {
+            ready: false,
             process,
             input: Box::new(input),
             output: Box::new(output),
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn profile_reuses_owned_sid() {
+    assert!(std::ptr::eq(profile().unwrap(), profile().unwrap()));
 }

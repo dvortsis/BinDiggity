@@ -30,11 +30,11 @@ export function takeTurns(parallel: number, shared: Shared = { parallel: Infinit
 
 /**
  * The browser has six connections to the server, and live updates hold one. What can take seconds shares four of them, so
- * that one stays free for what is quick, such as a page that the user opens. Lists go before pictures.
+ * that one stays free for what is quick, such as a page that the user opens. Photo GETs have their own limit.
  */
 const slow: Shared = { parallel: 4, running: 0, next: [] };
 export const loadList = takeTurns(2, slow);
-export const loadPhoto = takeTurns(4, slow);
+export const loadPhoto = takeTurns(4);
 /** The server makes two at a time. More requests would only hold connections. */
 export const loadStill = takeTurns(2, slow);
 

@@ -6,6 +6,7 @@ import { askAgain } from "../turns";
 import { catalogQuery } from "./clutter";
 import type { BrowseQuery } from "./BrowseQueryControls";
 import { appendHeadings, closeGroup, groupedOptions, isGrouped, NO_FOLDS, recount, toggleFold, type Folds } from "./grouping";
+import { useListJob } from "./listJobs";
 import { useLiveRefresh } from "./liveRefresh";
 import { UNLIMITED } from "./pageSize";
 import { isNarrowed } from "./Working";
@@ -37,6 +38,7 @@ export interface BrowsePage {
   folds?: { toggle: (path: string[], close: boolean) => void; setAll: (closed: boolean) => void; closed: boolean };
   /** The job of the server that makes the list, until the list is complete. */
   job?: DecimalId;
+  cancelled?: boolean;
   /** The view says here where the reader is in the list. */
   place?: { current: (() => Place) | null };
 }
@@ -145,9 +147,13 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
   list.current = read.result && { identity: read.identity, result: read.result };
   const [waiting, setWaiting] = useState<number | null>(0);
   const [job, setJob] = useState<{ identity: string; id: DecimalId } | null>(null);
+  const jobId = job?.identity === identity ? job.id : undefined;
+  const associated = useListJob(jobId);
+  const [cancelledList, setCancelledList] = useState<string | null>(null);
+  const cancelled = cancelledList === identity;
   const noteJob = (result: QueryResponse) => setJob(result.pending && result.job_id !== undefined ? { identity, id: result.job_id } : null);
   /** Whether a job may make the list, and if so, whether this request is the one that opens it. */
-  const asJob = (opens: boolean) => jobs && (isGrouped(query) || query.ast.projection === "sets") ? opens : undefined;
+  const asJob = (opens: boolean) => jobs ? opens : undefined;
   /** The list came back before it was complete, so the next request opens it again. */
   const reopened = useRef(false);
   const place = useRef<(() => Place) | null>(null);
@@ -191,10 +197,24 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     }
   }
   /** Aborts what is still read for a list when another one takes its place. */
-  const reading = useRef<AbortSignal>(undefined);
+  const reading = useRef<AbortController>(undefined);
+  // A cancellation can arrive from Jobs or from a poll after history was cleared.
+  const stopPolling = useCallback((signal?: AbortSignal) => {
+    if (!signal || signal.aborted || signal !== reading.current?.signal) return;
+    reading.current.abort();
+    setCancelledList(identity);
+    setRead(prev => ({ ...prev, loading: false, error: null }));
+    setTail({ loading: false, error: null });
+    setWaiting(0);
+  }, [identity]);
+  useEffect(() => {
+    if (associated?.state === "cancelled") stopPolling(reading.current?.signal);
+  }, [associated, stopPolling]);
   useEffect(() => {
     const stop = new AbortController();
-    reading.current = stop.signal;
+    reading.current = stop;
+    setJob(null);
+    setCancelledList(null);
     return () => stop.abort();
   }, [client, identity, cursor, revision, autoLoad]);
   useEffect(() => {
@@ -211,16 +231,19 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     reopened.current = false;
     readRevision.current = revision;
     let active = true;
-    const signal = reading.current;
-    const summary = catalogQuery(latest.current.query);
+    const signal = reading.current?.signal;
+    const summary = { ...catalogQuery(latest.current.query), ...(latest.current.query.collapse_archives && { collapse_archives: true }) };
     const { ast } = summary;
     // A reload of an unlimited list brings back as many rows as it had, so the place in it is kept.
     const wanted = unlimited && list.current?.identity === identity ? entries(list.current.result) : 0;
     // The files of a group that was opened come first, and the rows below it move down.
     const grouped = isGrouped(latest.current.query);
     const request = async (token: string | null, opens = false) => {
+      signal?.throwIfAborted();
       const result = await readPage(client, latest.current.query, token, latestFolds.current,
         grouped && wanted && token === null ? Math.min(LIVE_ROWS, wanted + UNLIMITED) : ast.page_size, signal, asJob(opens));
+      if (result.cancelled) stopPolling(signal);
+      signal?.throwIfAborted();
       if (active && token === null) noteJob(result);
       return result;
     };
@@ -256,7 +279,7 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
         // The server gives the list as it was before, while it makes a new one. Nothing may report that later.
         if (active && (grouped || !counted.pending) && (counted.pending || counted.total_is_exact === false || counted.sizes_pending)) refresh();
       } catch (err) {
-        if (!active) return;
+        if (!active || signal?.aborted) return;
         if (cursor !== null && err instanceof ApiError && err.status === 409) {
           // Resetting the cursor schedules exactly one first-page request, with the same query.
           setRead({ identity, cursor: null, result: null, loading: true, error: null });
@@ -273,12 +296,15 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
       for (let turn = 0; active && current.pending; turn++) {
         try {
           if (turn) await askAgain(turn);
-          if (!active) break;
-          const { total_distinct, total_is_exact, pending, hierarchy } =
+          if (!active || signal?.aborted) break;
+          const response =
             await client.queryCatalogSummary({ ...summary, ...(asJob(false) !== undefined && { opens: false }) }, signal);
-          const counted = { total_distinct, total_is_exact, pending, hierarchy };
+          if (!active || signal?.aborted) break;
+          if (response.cancelled) { stopPolling(signal); break; }
+          const { total_distinct, total_is_exact, pending, hierarchy, job_id } = response;
+          const counted = { total_distinct, total_is_exact, pending, hierarchy, job_id: pending ? job_id ?? current.job_id : undefined };
           current = { ...result, ...counted };
-          if (active && !pending) setJob(null);
+          if (active) noteJob(current);
           // Keep the rows that were read into the list meanwhile.
           if (active && !pending) setRead(prev => prev.identity === identity && prev.result ? { ...prev, result: { ...prev.result, ...counted } } : prev);
         } catch { break; } // The page stays usable with its approximate count.
@@ -291,6 +317,8 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
   const position = useRef("");
   position.current = [identity, cursor, revision, JSON.stringify(folds)].join("/");
   const { request: refresh, now: refreshNow } = useLiveRefresh(async () => {
+    const signal = reading.current?.signal;
+    if (cancelled || signal?.aborted) return true;
     if (read.loading || tail.loading) return false;
     if (!list.current) { retry(); return true; }
     const started = position.current;
@@ -299,9 +327,11 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
     const opens = reopened.current;
     reopened.current = false;
     try {
-      const fresh = await readPage(client, query, cursor, folds, page_size, reading.current, asJob(opens));
+      const fresh = await readPage(client, query, cursor, folds, page_size, signal, asJob(opens));
       const shown = list.current?.result;
       if (position.current !== started || !shown) return true;
+      if (signal?.aborted) return true;
+      if (fresh.cancelled) { stopPolling(signal); return true; }
       noteJob(fresh);
       // Hide or block rules can remove any row, also those that are not read again here.
       if (fresh.meta.policy_generation !== shown.meta.policy_generation) { retry(); return true; }
@@ -317,35 +347,40 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
       if (position.current === started) setWaiting(null);
       return true;
     }
-  }, live && autoLoad);
+  }, live && autoLoad && !cancelled);
   async function loadMore() {
     const from = list.current?.result.next_cursor;
     if (!from || tail.loading || read.loading) return;
-    const started = position.current, signal = reading.current;
+    const started = position.current, signal = reading.current?.signal;
+    if (signal?.aborted) return;
     setTail({ loading: true, error: null });
     try {
       let next = await readPage(client, query, from, folds, query.ast.page_size, signal, asJob(false));
       // The server makes the grouped list anew when it no longer has it.
-      for (let turn = 0; isEmpty(next) && next.pending && position.current === started; turn++) {
+      for (let turn = 0; !next.cancelled && isEmpty(next) && next.pending && position.current === started; turn++) {
         await askAgain(turn);
+        if (signal?.aborted) return;
         next = await readPage(client, query, from, folds, query.ast.page_size, signal, asJob(false));
       }
       if (position.current !== started) return;
+      if (signal?.aborted) return;
+      if (next.cancelled) { stopPolling(signal); return; }
       const grown = appendPage(list.current!.result, next);
       setRead(prev => prev.result?.next_cursor === from ? { ...prev, result: { ...prev.result, items: grown.items, headings: grown.headings, next_cursor: grown.next_cursor } } : prev);
       onStatus(showing(grown, query));
       setTail({ loading: false, error: null });
     } catch (err) {
-      if (position.current !== started) return;
+      if (position.current !== started || signal?.aborted) return;
       // Hide or block rules changed, or this kind of query cannot go on after a crawl. A crawl can
       // cause that again and again, so the reader chooses when to read the list again.
       if (err instanceof ApiError && err.status === 409) setTail({ loading: false, stale: true, error: "The catalog changed, so this list has to be read again before it can go on." });
       else setTail({ loading: false, error: errorText(err, "Could not load more results.") });
     }
   }
-  const jobId = job?.identity === identity ? job.id : undefined;
   const before = outgoing.current && sameShape(outgoing.current.query, query) ? outgoing.current.result : null;
   if (read.identity !== identity) return { result: null, outgoing: before, pageNumber: 1, loading: true, error: null, previous: null, next: null, retry, refresh, place };
+  if (cancelled) return { result: read.result, cancelled, job: jobId, loading: false, error: null,
+    previous: null, next: null, retry: () => { setPage({ identity, history: [null], index: 0 }); retry(); } };
   const view = { refresh, place, job: jobId, folds: { closed: folds.closed,
       toggle: (path: string[], close: boolean) => {
         changeFolds(toggleFold(folds, path));

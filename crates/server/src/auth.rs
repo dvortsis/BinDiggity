@@ -5,6 +5,7 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use bindiggity_contracts::FileId;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
@@ -158,6 +159,7 @@ impl AuthInner {
 pub struct AuthManager {
     mode: DeploymentMode,
     inner: RwLock<AuthInner>,
+    revocation_gen: AtomicU64,
     revocation_tx: watch::Sender<u64>,
     login_permits: Arc<Semaphore>,
 }
@@ -236,6 +238,7 @@ impl AuthManager {
         Arc::new(Self {
             mode,
             inner: RwLock::new(AuthInner::default()),
+            revocation_gen: AtomicU64::new(0),
             revocation_tx,
             login_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_LOGINS)),
         })
@@ -253,6 +256,7 @@ impl AuthManager {
             is_blocked: Box::new(is_blocked),
             allowed: Mutex::default(),
         }));
+        self.notify_revocation();
     }
 
     /// Call this once a change of the rules is saved. Running streams check their file again.
@@ -260,16 +264,15 @@ impl AuthManager {
         let inner = self.inner.read().unwrap_or_else(|err| err.into_inner());
         if let Some(rules) = &inner.rules {
             rules.rules_changed();
-            self.revocation_tx
-                .send_modify(|seq| *seq = seq.wrapping_add(1));
         }
+        self.notify_revocation();
     }
 
     pub fn mark_policy_sync_failed(&self) {
         let mut inner = self.inner.write().unwrap_or_else(|err| err.into_inner());
         if !inner.policy_sync_failed {
             inner.policy_sync_failed = true;
-            self.revocation_tx.send_modify(|v| *v = v.wrapping_add(1));
+            self.notify_revocation();
         }
     }
 
@@ -283,7 +286,7 @@ impl AuthManager {
                 changed |= inner.blocked_files.remove(id);
             }
             if changed {
-                self.revocation_tx.send_modify(|v| *v = v.wrapping_add(1));
+                self.notify_revocation();
             }
         }
     }
@@ -291,11 +294,10 @@ impl AuthManager {
     pub fn replace_blocked_files(&self, blocked: impl IntoIterator<Item = FileId>) {
         let blocked = blocked.into_iter().collect();
         if let Ok(mut inner) = self.inner.write() {
-            if inner.policy_sync_failed || inner.blocked_files != blocked {
+            if inner.rules.is_some() || inner.policy_sync_failed || inner.blocked_files != blocked {
                 inner.blocked_files = blocked;
                 inner.policy_sync_failed = false;
-                self.revocation_tx
-                    .send_modify(|seq| *seq = seq.wrapping_add(1));
+                self.notify_revocation();
             }
             inner.rules = None;
         }
@@ -326,6 +328,20 @@ impl AuthManager {
             mode,
             csrf_token,
         })
+    }
+
+    pub fn revocation_generation(&self) -> u64 {
+        self.revocation_gen.load(Ordering::Acquire)
+    }
+
+    pub fn bump_revocation_generation(&self) {
+        self.revocation_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn notify_revocation(&self) {
+        self.bump_revocation_generation();
+        self.revocation_tx
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 
     pub fn subscribe_revocation(&self) -> watch::Receiver<u64> {
@@ -480,7 +496,7 @@ impl AuthManager {
             csrf_token: random_256bit_hex(),
         };
         if inner.insert_session(session.clone()) {
-            self.revocation_tx.send_modify(|v| *v = v.wrapping_add(1));
+            self.notify_revocation();
         }
         Ok(session)
     }
@@ -575,7 +591,7 @@ impl AuthManager {
             .map_err(|_| AuthError::forbidden("auth_lock", "auth state poisoned"))?;
         inner.recent_login_failures.clear();
         if inner.insert_session(session.clone()) {
-            self.revocation_tx.send_modify(|v| *v = v.wrapping_add(1));
+            self.notify_revocation();
         }
         tracing::info!("password login succeeded");
         Ok(session)
@@ -608,7 +624,7 @@ impl AuthManager {
         let session = inner.sessions.get_mut(token)?;
         if self.expired(session, now) {
             inner.sessions.remove(token);
-            self.revocation_tx.send_modify(|v| *v = v.wrapping_add(1));
+            self.notify_revocation();
             return None;
         }
         session.last_seen = now;
@@ -649,14 +665,14 @@ impl AuthManager {
         if let Ok(mut inner) = self.inner.write()
             && inner.sessions.remove(token).is_some()
         {
-            self.revocation_tx.send_modify(|v| *v = v.wrapping_add(1));
+            self.notify_revocation();
         }
     }
 
     pub fn block_file(&self, file_id: FileId) {
         if let Ok(mut inner) = self.inner.write() {
             inner.blocked_files.insert(file_id);
-            self.revocation_tx.send_modify(|v| *v = v.wrapping_add(1));
+            self.notify_revocation();
         }
     }
 
@@ -670,6 +686,26 @@ impl AuthManager {
                     .is_some_and(|s| !self.expired(s, Instant::now()))
             })
             .unwrap_or(false)
+    }
+
+    pub fn is_session_valid(&self, token: &str) -> bool {
+        self.is_session_active(token)
+    }
+
+    /// Never invoke the catalog callback from an HTTP body poll.
+    pub fn is_file_blocked_in_memory(&self, id: FileId) -> Option<bool> {
+        let inner = self.inner.try_read().ok()?;
+        if inner.policy_sync_failed {
+            return None;
+        }
+        if inner.blocked_files.contains(&id) {
+            return Some(true);
+        }
+        let Some(rules) = &inner.rules else {
+            return Some(false);
+        };
+        let allowed = rules.allowed.try_lock().ok()?;
+        (allowed.files.get(&id)?.elapsed() < RuleCheck::VALID).then_some(false)
     }
 
     pub fn is_file_blocked(&self, file_id: FileId) -> bool {
@@ -786,10 +822,15 @@ mod tests {
         assert!(auth.is_known_to_be_blocked(FileId(1)));
 
         let asked = rules.lock().unwrap().1;
+        assert_eq!(auth.is_file_blocked_in_memory(FileId(2)), Some(false));
+        assert_eq!(auth.is_file_blocked_in_memory(FileId(8)), None);
         assert!(!auth.is_file_blocked(FileId(2)));
         assert_eq!(rules.lock().unwrap().1, asked, "a stream asks all the time");
         rules.lock().unwrap().0.insert(FileId(2));
+        let generation = auth.revocation_generation();
         auth.rules_changed();
+        assert_ne!(generation, auth.revocation_generation());
+        assert_eq!(auth.is_file_blocked_in_memory(FileId(2)), None);
         assert!(auth.is_file_blocked(FileId(2)));
 
         auth.mark_policy_sync_failed();

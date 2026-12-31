@@ -367,6 +367,23 @@ fn normalize_address(s: &str) -> Option<&str> {
     is_valid_address(stripped).then_some(stripped)
 }
 
+// Balanced punctuation inside a phrase, as in "Alice (NYC)", belongs to the name.
+fn trim_name(name: &str) -> &str {
+    let edge = |c: char| c.is_whitespace() || "\"'\x60()[]{}<>«»“”‘’*~|_-".contains(c);
+    let original = name;
+    let name = name.trim_start_matches(edge);
+    let trimmed = name.trim_end_matches(|c| {
+        edge(c)
+            && !(is_close(c) && name.chars().any(|open| bracket_close(open) == Some(c)))
+            && !(c == '"' && name.matches('"').count() >= 2)
+    });
+    if trimmed.is_empty() {
+        original
+    } else {
+        trimmed
+    }
+}
+
 /// A single mailbox or handle, never an address guessed from a list or a malformed header.
 pub(super) fn identity(raw: &str) -> (String, Option<String>) {
     let normalized = clean_raw(raw);
@@ -413,16 +430,17 @@ pub(super) fn identity(raw: &str) -> (String, Option<String>) {
         let Some(addr) = addr else {
             return fallback();
         };
-        let name = phrases.join(" ");
+        let joined = phrases.join(" ");
+        let name = trim_name(&joined);
         if name.is_empty() || name == addr {
             return (addr, None);
         }
-        let label = if needs_quoting(&name, true) {
-            format!("\"{}\" <{addr}>", escape_quoted(&name))
+        let label = if needs_quoting(name, true) {
+            format!("\"{}\" <{addr}>", escape_quoted(name))
         } else {
             format!("{name} <{addr}>")
         };
-        (addr, Some(label))
+        (label.clone(), Some(label))
     } else {
         let mut groups = Vec::new();
         let mut pending_plain = Vec::new();
@@ -442,6 +460,14 @@ pub(super) fn identity(raw: &str) -> (String, Option<String>) {
             }
         }
         flush_plain(&mut pending_plain, &mut groups);
+        // Each additional group is part of the handle, so punctuation between
+        // groups (for instance the ampersand in "a& (b)") is significant.
+        if let [group] = groups.as_mut_slice() {
+            let trimmed = trim_name(group);
+            if !trimmed.is_empty() && trimmed.len() != group.len() {
+                *group = trimmed.to_owned();
+            }
+        }
         if groups.is_empty() {
             return fallback();
         }
@@ -1007,10 +1033,10 @@ mod tests {
             let mut names = Names::default();
             for raw in order {
                 assert_round_trip(raw);
-                assert_eq!(names.observe(raw), "alice@example.com");
+                assert_eq!(names.observe(raw), key(raw));
             }
             assert_eq!(
-                names.label("alice@example.com"),
+                names.label("alice smith <alice@example.com>"),
                 "alice smith <alice@example.com>"
             );
         }
@@ -1055,6 +1081,12 @@ mod tests {
             "Alice (alice) <alice@example.com>",
             "alice@example.com (Alice) (Alice)",
             "Alice ( ) <alice@example.com>",
+        ];
+        for raw in alice_variants {
+            assert_round_trip(raw);
+            assert_eq!(key(raw), "alice <alice@example.com>", "{raw:?}");
+        }
+        let alice_variants = [
             "alice@example.com (alice@example.com)",
             "alice@example.com <alice@example.com>",
             "\"alice@example.com\" <alice@example.com>",
@@ -1072,60 +1104,69 @@ mod tests {
         assert_eq!(identity("alice@example.com <alice@example.com>").1, None);
 
         // Quotes, commas, nested brackets, apostrophes, and comments.
-        for (raw, expected_key, expected_label) in [
+        for (raw, expected_key) in [
             (
                 "\"Smith, Alice\" <alice@example.com>",
-                "alice@example.com",
-                Some("\"smith, alice\" <alice@example.com>"),
+                "\"smith, alice\" <alice@example.com>",
             ),
             (
                 "\"Alice (NYC)\" <alice@example.com>",
-                "alice@example.com",
-                Some("\"alice (nyc)\" <alice@example.com>"),
+                "\"alice (nyc)\" <alice@example.com>",
             ),
             (
                 "Alice <alice@example.com> (via news)",
-                "alice@example.com",
-                Some("alice via news <alice@example.com>"),
+                "alice via news <alice@example.com>",
             ),
             (
                 "Alice (via news) <alice@example.com>",
-                "alice@example.com",
-                Some("alice via news <alice@example.com>"),
+                "alice via news <alice@example.com>",
             ),
             (
                 "Alice <alice@example.com> (nested (ok))",
-                "alice@example.com",
-                Some("\"alice nested (ok)\" <alice@example.com>"),
+                "\"alice nested (ok)\" <alice@example.com>",
             ),
             (
                 "O'Brien <obrien@example.com>",
-                "obrien@example.com",
-                Some("o'brien <obrien@example.com>"),
+                "o'brien <obrien@example.com>",
             ),
             (
                 "Bob's Photos (bob@example.com)",
-                "bob@example.com",
-                Some("bob's photos <bob@example.com>"),
+                "bob's photos <bob@example.com>",
             ),
-            (
-                "\"a \\\"b\\\" c\" <x@y>",
-                "x@y",
-                Some("\"a \\\"b\\\" c\" <x@y>"),
-            ),
+            ("\"a \\\"b\\\" c\" <x@y>", "\"a \\\"b\\\" c\" <x@y>"),
         ] {
             assert_round_trip(raw);
             let (k, lbl) = identity(raw);
             assert_eq!(k, expected_key, "{raw:?}");
-            assert_eq!(lbl.as_deref(), expected_label, "{raw:?}");
+            assert_eq!(lbl.as_deref(), Some(expected_key), "{raw:?}");
         }
         // Unquoted apostrophe inside name stays distinct from unrelated wrappers,
         // and double-quote variants still match.
-        assert_eq!(key("'Alice' (alice@example.com)"), "alice@example.com");
+        assert_eq!(
+            key("'Alice' (alice@example.com)"),
+            "alice <alice@example.com>"
+        );
         assert_eq!(
             identity("\"Smith, Alice\" (alice@example.com)"),
             identity("\"Smith, Alice\" <alice@example.com>")
         );
+    }
+
+    #[test]
+    fn named_senders_require_both_name_and_address() {
+        let alice = key("Alice <shared@email.com>");
+        assert_ne!(alice, key("Bob <shared@email.com>"));
+        assert_ne!(alice, key("shared@email.com"));
+        assert_ne!(key("Alice <alice@a.com>"), key("Alice <alice@b.com>"));
+        assert_eq!(
+            identity("alice@email.com (alice@email.com)"),
+            ("alice@email.com".into(), None)
+        );
+        assert_eq!(
+            key("~|-_:..Al-ice   O'Brien..:_-|~ <shared@email.com>"),
+            ":..al-ice o'brien..: <shared@email.com>"
+        );
+        assert_eq!(key("alice@x <bob@y>"), "alice@x <bob@y>");
     }
 
     #[test]
@@ -1141,6 +1182,7 @@ mod tests {
             "Alice (Alice)",
             "Alice <Alice>",
             "Alice ()",
+            "~~*Alice*~~",
         ] {
             assert_round_trip(raw);
             assert_eq!(identity(raw), ("alice".into(), None), "{raw:?}");
@@ -1174,7 +1216,7 @@ mod tests {
         assert_eq!(
             identity(raw),
             (
-                "hello@email.com".into(),
+                "tom & jerry <hello@email.com>".into(),
                 Some("tom & jerry <hello@email.com>".into())
             )
         );
@@ -1195,14 +1237,14 @@ mod tests {
         assert_eq!(
             identity("&#x22;Tom&nbsp;&#x26;&nbsp;Jerry&#x22; &#x3c;hello@email.com&#x3e;"),
             (
-                "hello@email.com".into(),
+                "tom & jerry <hello@email.com>".into(),
                 Some("tom & jerry <hello@email.com>".into())
             )
         );
         assert_eq!(
             identity("O&#x27;Brien &#38; Co &#x3c;hello@email.com&#x3e;"),
             (
-                "hello@email.com".into(),
+                "o'brien & co <hello@email.com>".into(),
                 Some("o'brien & co <hello@email.com>".into())
             )
         );
@@ -1229,13 +1271,16 @@ mod tests {
             "=?UTF-8?B?SGVsbG8=?= (hello@email.com)",
             "hello &lt;hello@email.com&gt;",
             "&quot;hello&quot; &lt;hello@email.com&gt;",
-            "\"hello\"@email.com",
+            "hello@email.com  (  Hello  )",
+            "\"Hello\" <HELLO@EMAIL.COM>",
+            "[Hello] <hello@email.com>",
+            "**Hello** <hello@email.com>",
             "Hello <mailto:hello@email.com>",
             "“Hello” <hello@email.com>",
             "Hello（hello@email.com）",
         ] {
             assert_round_trip(raw);
-            assert_eq!(key(raw), "hello@email.com", "{raw:?}");
+            assert_eq!(key(raw), "hello <hello@email.com>", "{raw:?}");
         }
         assert_round_trip("'<hello@email.com>'");
         assert_eq!(
@@ -1247,11 +1292,17 @@ mod tests {
             identity("\"hello\"@email.com"),
             ("hello@email.com".into(), None)
         );
+        assert_ne!(
+            key("C++ <shared@example.com>"),
+            key("C <shared@example.com>")
+        );
+        assert_eq!(key("*** <shared@example.com>"), "*** <shared@example.com>");
+        assert_ne!(key("*** <shared@example.com>"), key("shared@example.com"));
         assert_round_trip("O’Brien <obrien@example.com>");
         assert_eq!(
             identity("O’Brien <obrien@example.com>"),
             (
-                "obrien@example.com".into(),
+                "o’brien <obrien@example.com>".into(),
                 Some("o’brien <obrien@example.com>".into())
             )
         );

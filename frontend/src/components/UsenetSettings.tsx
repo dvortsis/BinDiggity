@@ -1,6 +1,6 @@
-import { useEffect, useId, useState } from "react";
+import { createContext, useContext, useEffect, useId, useState } from "react";
 import type { ApiClient } from "../api";
-import type { ProviderDto, UsenetQolSettings } from "../contracts";
+import type { ProviderDto, QueueAutoClearRule, QueueAutoClearSettings, UsenetQolSettings } from "../contracts";
 import { useOperation } from "./FileDetails";
 import { ReadStatus, useResource } from "./WorkspacePanels";
 
@@ -24,18 +24,70 @@ export function useUsenetSettings(client: ApiClient, enabled: boolean) {
   const op = useOperation();
   const [saved, setSaved] = useState("");
   const [revision, setRevision] = useState(0);
-  function save(title: string, settings: UsenetQolSettings) {
+  function submit(title: string, update: () => Promise<UsenetQolSettings>) {
     setSaved("");
     void op.run(async () => {
-      const confirmed = await client.updateUsenetQolSettings(settings);
+      const confirmed = await update();
       setData(confirmed);
       setRevision(n => n + 1);
       setSaved(title);
     });
   }
-  return { ...resource, supported, save, saved, revision, saving: op.busy, saveError: op.error };
+  const save = (title: string, settings: UsenetQolSettings) => submit(title, () => client.updateUsenetQolSettings(settings));
+  const saveRule = typeof client.updateQueueAutoClear === "function"
+    ? (queue: Queue, rule: QueueAutoClearRule) => submit("Queue auto-clear", () => client.updateQueueAutoClear(queue, rule))
+    : undefined;
+  return { ...resource, supported, save, saveRule, saved, revision, saving: op.busy, saveError: op.error };
 }
 export type UsenetState = ReturnType<typeof useUsenetSettings>;
+
+export const QueueSettingsContext = createContext<UsenetState | undefined>(undefined);
+
+export function queueRules(settings: UsenetQolSettings): QueueAutoClearSettings {
+  const rule: QueueAutoClearRule = { mode: "never", after_minutes: 60, include_failed: false };
+  return settings.queue_auto_clear ?? { downloads: rule, jobs: { ...rule } };
+}
+
+type Queue = keyof QueueAutoClearSettings;
+function RuleFields({ queue, rule, change }: { queue: Queue; rule: QueueAutoClearRule; change: (rule: QueueAutoClearRule) => void }) {
+  const id = useId();
+  return <div className="row-inline" role="group" aria-labelledby={id + "-title"}>
+    <strong id={id + "-title"}>{queue === "downloads" ? "Downloads queue" : "Jobs queue"}</strong>
+    <label>Auto-clear <select value={rule.mode} onChange={e => change({ ...rule, mode: e.target.value as QueueAutoClearRule["mode"] })}>
+      <option value="never">Never</option><option value="on_restart">On restart</option>
+      <option value="immediately">Immediately</option><option value="after_duration">After a set time</option>
+    </select></label>
+    {rule.mode === "after_duration" && <label htmlFor={id + "-minutes"}>Minutes <input id={id + "-minutes"} type="number" required min={1} max={43200} list={id}
+      defaultValue={rule.after_minutes} onChange={e => { if (e.target.validity.valid) change({ ...rule, after_minutes: e.target.valueAsNumber }); }} />
+      <datalist id={id}>{[5, 15, 60, 360, 1440, 10080].map(minutes => <option key={minutes} value={minutes} />)}</datalist></label>}
+    <label htmlFor={id + "-failed"}><input id={id + "-failed"} type="checkbox" checked={rule.include_failed} onChange={e => change({ ...rule, include_failed: e.target.checked })} /> Also auto-clear failed items</label>
+  </div>;
+}
+
+const queueHelp = <small>Auto-clear removes only queue history. It never deletes downloaded files or stops active jobs.</small>;
+
+export function QueueAutoClear({ queue }: { queue: Queue }) {
+  const state = useContext(QueueSettingsContext);
+  if (!state?.data) return null;
+  return <details><summary>Auto-clear</summary>
+    <InlineRule key={state.revision} queue={queue} state={state} settings={state.data} />
+    {state.saveError && <p role="alert">{state.saveError}</p>}
+  </details>;
+}
+
+function InlineRule({ queue, state, settings }: { queue: Queue; state: UsenetState; settings: UsenetQolSettings }) {
+  const rules = queueRules(settings);
+  const [rule, change] = useState(rules[queue]);
+  return <form onSubmit={e => {
+    e.preventDefault();
+    if (state.saveRule) state.saveRule(queue, rule);
+    else state.save("Queue auto-clear", { ...settings, queue_auto_clear: { ...rules, [queue]: rule } });
+  }}>
+    <RuleFields {...{ queue, rule, change }} />
+    {queueHelp}
+    <button disabled={state.saving || state.pending || state.stale}>Save auto-clear</button>
+  </form>;
+}
 
 const titles = {
   Providers: "Provider routing",
@@ -59,6 +111,7 @@ export function UsenetPanel({ tab, qol, providers = [] }: PanelProps) {
 function SettingsForm({ tab, settings, providers, state }: {
   tab: PanelProps["tab"]; settings: UsenetQolSettings; providers: ProviderDto[]; state: UsenetState;
 }) {
+  const [rules, setRules] = useState(() => queueRules(settings));
   const [dirty, setDirty] = useState(false);
   const title = titles[tab];
   const { provider_routing: routing, propagation_delay: delay, archive_trap_warnings: traps,
@@ -96,6 +149,7 @@ function SettingsForm({ tab, settings, providers, state }: {
       next.archive_trap_warnings = { ...traps, enabled: checked("traps"), dangerous_extensions: list("dangerous") };
       next.volume_gap_detection = { enabled: checked("gaps") };
     } else if (tab === "Automation") {
+      next.queue_auto_clear = rules;
       next.propagation_delay = { ...delay, enabled: checked("delay"), min_post_age_minutes: count("age"),
         retry_window_minutes: count("window"), retry_delay_minutes: count("retry") };
       next.par2_deobfuscation = { enabled: checked("par2") };
@@ -134,6 +188,10 @@ function SettingsForm({ tab, settings, providers, state }: {
         {toggle("Warn about missing volumes in sets", "gaps", settings.volume_gap_detection.enabled)}
       </>}
       {tab === "Automation" && <>
+        <h3>Queue auto-clear</h3>
+        {queueHelp}
+        {(["downloads", "jobs"] as const).map(queue => <RuleFields key={queue} queue={queue} rule={rules[queue]}
+          change={rule => setRules({ ...rules, [queue]: rule })} />)}
         {toggle("Enable propagation delay", "delay", delay.enabled, "delay-help")}
         <small id={id("delay-help")}>Wait for new posts to reach providers before downloading. Retry missing articles within the window.</small>
         {number("Minimum post age (minutes)", "age", delay.min_post_age_minutes, 0, 1440)}

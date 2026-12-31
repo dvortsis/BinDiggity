@@ -117,21 +117,35 @@ pub(crate) async fn fetch_verified_file(
 ) -> Result<VerifiedPayload, ContractError> {
     require_pools(pools)?;
     let segments = catalog.get_file_segments(file_id)?;
+    let mut pools: Vec<Pool> = pools.iter().map(|p| (*p).clone()).collect();
+    fetch::route_file(catalog, file_id, &mut pools)?;
+    let name = catalog.get_file_display_filename(file_id)?;
+    let payload = reconstruct(pools, file_id, segments, name).await?;
+    catalog.check_digest(file_id, &payload.blake3_hex)?;
+    Ok(payload)
+}
+
+/// Reconstruct using an owned catalog snapshot. The caller checks the digest
+/// against the current catalog before accepting the result.
+pub(crate) async fn reconstruct(
+    pools: Vec<Pool>,
+    file_id: FileId,
+    segments: Vec<crate::catalog::FileSegmentRef>,
+    name: Option<String>,
+) -> Result<VerifiedPayload, ContractError> {
+    require_pools(&pools.iter().collect::<Vec<_>>())?;
     if segments.is_empty() {
         return Err(ContractError::InvalidQuery(format!(
             "no segments found for file_id {}",
             file_id.get()
         )));
     }
-    let mut pools: Vec<Pool> = pools.iter().map(|p| (*p).clone()).collect();
-    fetch::route_file(catalog, file_id, &mut pools)?;
     let gap = segments
         .windows(2)
         .any(|pair| pair[1].part_number - pair[0].part_number > 1);
     let ids: Vec<String> = segments.into_iter().map(|s| s.message_id).collect();
     let first = match fetch_segment(&pools, &ids[0]).await {
         Err(err) if err.class == FailureClass::IntegrityOrSecurity && ids.len() == 1 => {
-            let name = catalog.get_file_display_filename(file_id)?;
             fetch_mime(&pools, &ids[0], name.as_deref(), err)
                 .await
                 .map(|data| Decoded::Yenc(whole_part(data.len()), data))
@@ -187,7 +201,6 @@ pub(crate) async fn fetch_verified_file(
     em.write_variant(vid, &mut bytes)
         .map_err(|e| ContractError::Persistence(format!("variant write failed: {e}")))?;
     let blake3_hex = blake3::hash(&bytes).to_hex().to_string();
-    catalog.check_digest(file_id, &blake3_hex)?;
 
     Ok(VerifiedPayload {
         file_id,

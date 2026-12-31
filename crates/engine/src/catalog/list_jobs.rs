@@ -224,7 +224,7 @@ pub(super) struct Job {
     pub progress: Arc<Progress>,
     created: Instant,
     created_at_utc: i64,
-    ended_at_utc: Option<i64>,
+    pub(super) ended_at_utc: Option<i64>,
     /// The time that it has worked, up to `since`.
     worked: Duration,
     since: Option<Instant>,
@@ -365,6 +365,16 @@ impl SqliteCatalog {
     /// contains `identity`. Returns the IDs that were cancelled.
     pub fn cancel_list_jobs_for_branch(&self, identity: &str) -> Vec<u64> {
         self.aggregates.cancel_branch(identity)
+    }
+
+    pub fn auto_clear_list_jobs(&self, include_failed: bool, older_than_utc: Option<i64>) -> usize {
+        self.aggregates
+            .auto_clear_ended(include_failed, older_than_utc)
+    }
+
+    /// None disables immediate removal. Some indicates whether failures are included.
+    pub fn set_list_jobs_immediate_clear(&self, include_failed: Option<bool>) {
+        self.aggregates.set_immediate_clear(include_failed);
     }
 
     /// Takes an ended job off the list, or all of them. The lists stay in memory.

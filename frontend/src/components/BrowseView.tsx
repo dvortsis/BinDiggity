@@ -286,7 +286,7 @@ export function BrowseView(props: BrowseViewProps) {
   useEffect(() => {
     if (merged.current?.key === snapshot) merged.current = null;
   }, [snapshot]);
-  const since = useSince(JSON.stringify(query), page.loading || !!page.result?.pending);
+  const since = useSince(JSON.stringify(query), !page.cancelled && (page.loading || !!page.result?.pending));
   // Before the first provider and the first file there is nothing to filter, and the way to begin should stand out.
   const nothingYet = !props.onClutterChange && props.providerCount === 0 && !props.countsState && !!props.contentTypeCounts && !Object.values(props.contentTypeCounts).some(Boolean) &&
     !page.result?.items.length && JSON.stringify(clearBrowseFilters(query)) === JSON.stringify({ ...query, within: query.within ?? [] });
@@ -294,12 +294,13 @@ export function BrowseView(props: BrowseViewProps) {
     ? { role: "tabpanel", "aria-labelledby": "tab-" + query.ast.content_type }
     : { role: "region", "aria-label": TYPE_NAMES[query.ast.content_type] + " results" }) };
   return <section className="browse-workspace" aria-label="Browse">
-    {!nothingYet && <QueryControls {...props} showContentTabs={showContentTabs} hierarchy={page.result?.hierarchy ?? []}
+    {!nothingYet && <QueryControls {...props} onQueryChange={next => props.onQueryChange(next.ast.content_type === query.ast.content_type
+      ? next : { ...next, branch: query.branch })} showContentTabs={showContentTabs} hierarchy={page.result?.hierarchy ?? []}
       thumbnailSize={size} onThumbnailSize={size => setView(view => ({ ...view, size }))}
       listThumbnails={rows} onListThumbnails={rows => setView(view => ({ ...view, rows }))}
       categoriesOpen={categoriesOpen} onToggleCategories={() => setCategoriesOpen(!categoriesOpen)}
       collapseDuplicates={collapse} onCollapseDuplicates={typeof props.client.getFileStatuses === "function" ? collapse => setView(view => ({ ...view, collapse })) : undefined}
-      collapseArchives={collapseArchives} onCollapseArchives={next => {
+      collapseArchives={query.collapse_archives ?? collapseArchives} onCollapseArchives={next => {
         setView(view => ({ ...view, collapseArchives: next }));
         props.onQueryChange({ ...query, collapse_archives: next });
       }} />}
@@ -313,7 +314,7 @@ export function BrowseView(props: BrowseViewProps) {
           lastSelectionScope.current = selectionScope; props.onSelectionChange?.(projection, ids);
           reported.current = { scope: selectionScope, ids };
           if (ids !== before) delete covered.current[depth];
-        }} collapse={collapse} collapseArchives={collapseArchives} size={size} rows={hasPictures(query.ast.content_type) ? rows : "none"} manifest={manifest} onManifest={setManifest}
+        }} collapse={collapse} collapseArchives={query.collapse_archives ?? collapseArchives} size={size} rows={hasPictures(query.ast.content_type) ? rows : "none"} manifest={manifest} onManifest={setManifest}
         initialSelection={merged.current?.key === snapshot ? [merged.current.id] : before ?? (lastSelectionScope.current === selectionScope ? [...(props.initialSelection ?? [])] : [])}
         onMerged={(id, meta) => {
           // The results only start anew, and need the selection back, when a rule names one of the sets.
@@ -866,8 +867,8 @@ function Results(props: BrowseViewProps & {
   const job = useListJob(presentation === "threaded" ? undefined : page.job);
   useJobOnPage(JSON.stringify(query), presentation === "threaded" ? undefined : page.job);
   const since = useJobSince(props.since, job);
-  const note = <ListJobNote id={job?.id} onAgain={page.retry} />;
-  const doing = presentation === "threaded" || page.error || isHeld(job) ? null : searching ? readingText(query, isGrouped(query))
+  const note = <ListJobNote id={presentation === "threaded" ? undefined : page.job} cancelled={page.cancelled} onAgain={page.retry} />;
+  const doing = presentation === "threaded" || page.error || page.cancelled || isHeld(job) ? null : searching ? readingText(query, isGrouped(query))
     : page.refreshing ? "Reading the list again…" : !result?.pending || outgoing ? null
     : result.headings?.length ? groupingText(query) : isNarrowed(query) ? "Counting all matches…" : "Counting…";
   const total = result && totalLabel({ ...result, total_distinct: Math.max(result.total_distinct, last) }, query);
@@ -913,7 +914,7 @@ function Results(props: BrowseViewProps & {
       }}
       onLeafOrigin={(id, origin) => origins.set(id, origin)}
       onSelectBranch={(path, count, shown, on, origin) => selectGroup(JSON.stringify(path), count, shown, () => filesOfBranch(client, query, props.allTypes ? null : query.ast.content_type, path), on, origin)}
-      snapshot={policyKey(result?.meta)} /> : searching ? <>{doing && <div className="result-count"><Working since={since}>{doing}</Working></div>}{note}{job?.state !== "cancelled" && <WaitingRows rows={presentation === "details"} label="" />}</> : page.error ? <div className="browse-state">
+      snapshot={policyKey(result?.meta)} /> : page.cancelled && !entries.length ? note : searching ? <>{doing && <div className="result-count"><Working since={since}>{doing}</Working></div>}{note}{job?.state !== "cancelled" && <WaitingRows rows={presentation === "details"} label="" />}</> : page.error ? <div className="browse-state">
       <img src="/branding/illustrations/08-connection-problem.webp" alt="" width="720" height="470" />
       <p role="alert">{page.error}</p><button type="button" className="primary-btn" onClick={page.retry}>Retry</button></div> :
       result && !entries.length ? <div className="browse-state">

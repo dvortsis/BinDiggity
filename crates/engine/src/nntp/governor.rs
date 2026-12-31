@@ -260,6 +260,8 @@ pub(super) enum Use {
 /// How long a provider's refusal keeps the number of connections below what it refused.
 const CROWDED_FOR: Duration = Duration::from_secs(15 * 60);
 
+const MAX_VIEWER_PREEMPTIONS: usize = 4;
+
 struct Waiter {
     ticket: u64,
     use_: Use,
@@ -273,6 +275,7 @@ struct SlotState {
     /// Blocked callers, oldest first.
     waiting: VecDeque<Waiter>,
     next_ticket: u64,
+    viewer_preemptions: usize,
     /// Upper bound set by the user.
     hard: usize,
     /// Lower bound for background work that automatic tuning may choose. Never raises `hard`.
@@ -303,23 +306,40 @@ impl SlotState {
         let mut free = (self.ceiling() + released).saturating_sub(self.active);
         let mut background = (self.limit() + released).saturating_sub(self.background);
         let mut admitted = Vec::new();
-        for waiter in &self.waiting {
-            if free == 0 {
+        let mut viewers = self
+            .waiting
+            .iter()
+            .filter(|w| w.use_ == Use::Viewer)
+            .peekable();
+        let mut jobs = self
+            .waiting
+            .iter()
+            .filter(|w| w.use_ == Use::Background)
+            .peekable();
+        let mut streak = self.viewer_preemptions;
+        while free > 0 {
+            let eligible = background > 0 && jobs.peek().is_some();
+            if eligible && (viewers.peek().is_none() || streak >= MAX_VIEWER_PREEMPTIONS) {
+                admitted.push(jobs.next().unwrap().ticket);
+                background -= 1;
+                streak = 0;
+            } else if let Some(viewer) = viewers.next() {
+                admitted.push(viewer.ticket);
+                streak += usize::from(eligible);
+            } else {
                 break;
             }
-            if waiter.use_ == Use::Background {
-                if background == 0 {
-                    continue;
-                }
-                background -= 1;
-            }
             free -= 1;
-            admitted.push(waiter.ticket);
         }
         (admitted, free, background.min(free))
     }
 
     fn occupy(&mut self, use_: Use) {
+        if use_ == Use::Background || !self.waiting.iter().any(|w| w.use_ == Use::Background) {
+            self.viewer_preemptions = 0;
+        } else if self.background < self.limit() {
+            self.viewer_preemptions += 1;
+        }
         self.active += 1;
         self.background += usize::from(use_ == Use::Background);
     }
@@ -342,6 +362,9 @@ impl Drop for Waiting<'_> {
             let mut state = self.0.lock();
             let before = state.waiting.len();
             state.waiting.retain(|waiter| waiter.ticket != self.1);
+            if !state.waiting.iter().any(|w| w.use_ == Use::Background) {
+                state.viewer_preemptions = 0;
+            }
             state.waiting.len() < before
         };
         if was_waiting {
@@ -445,13 +468,18 @@ impl Slots {
         Some(self.slot(&mut state, Use::Background))
     }
 
-    /// Callers are served in order, so a crawl that hands over its slot and asks again cannot
-    /// overtake the user who was waiting for it.
+    /// FIFO within each class, with bounded viewer priority.
     pub async fn take(self: &Arc<Self>, use_: Use) -> Slot {
         let ticket = {
             let mut state = self.lock();
             let (_, free, background) = state.admit(0);
-            if free > 0 && (use_ == Use::Viewer || background > 0) {
+            if free > 0
+                && (use_ == Use::Viewer || background > 0)
+                && !state
+                    .waiting
+                    .iter()
+                    .any(|w| w.use_ == use_ || use_ == Use::Background)
+            {
                 return self.slot(&mut state, use_);
             }
             let ticket = state.next_ticket;
@@ -467,7 +495,8 @@ impl Slots {
             changed.as_mut().enable();
             {
                 let mut state = self.lock();
-                if state.admit(0).0.contains(&ticket) {
+                if state.admit(0).0.first() == Some(&ticket) {
+                    self.changed.notify_waiters();
                     state.waiting.retain(|waiter| waiter.ticket != ticket);
                     return self.slot(&mut state, use_);
                 }
@@ -503,6 +532,37 @@ impl Drop for Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_priority_is_bounded_and_fifo() {
+        let mut state = SlotState {
+            hard: 1,
+            soft: 1,
+            ..Default::default()
+        };
+        for ticket in 0..8 {
+            state.waiting.push_back(Waiter {
+                ticket,
+                use_: if ticket < 2 {
+                    Use::Background
+                } else {
+                    Use::Viewer
+                },
+            });
+        }
+        for expected in [2, 3, 4, 5, 0, 6, 7, 1] {
+            assert_eq!(state.admit(0).0, [expected]);
+            let pos = state
+                .waiting
+                .iter()
+                .position(|w| w.ticket == expected)
+                .unwrap();
+            let w = state.waiting.remove(pos).unwrap();
+            state.occupy(w.use_);
+            state.active = 0;
+            state.background = 0;
+        }
+    }
 
     fn id(n: i64) -> ProviderEndpointId {
         ProviderEndpointId::new(n).unwrap()
@@ -587,6 +647,21 @@ mod tests {
             std::task::Poll::Ready(std::pin::Pin::new(&mut *future).poll(cx).is_pending())
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn newcomer_cannot_jump_a_woken_waiter_with_two_free_slots() {
+        for class in [Use::Viewer, Use::Background] {
+            let slots = Arc::new(Slots::new(2));
+            let held = (slots.take(class).await, slots.take(class).await);
+            let mut older = Box::pin(slots.take(class));
+            assert!(blocked(&mut older).await);
+            drop(held);
+            let mut newer = Box::pin(slots.take(class));
+            assert!(blocked(&mut newer).await);
+            let _first = older.await;
+            let _second = newer.await;
+        }
     }
 
     #[tokio::test]

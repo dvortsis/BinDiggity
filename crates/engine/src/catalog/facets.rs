@@ -332,13 +332,16 @@ impl FacetQueryRequest {
             content_type: None,
             ..spec.clone()
         };
-        if self.dimensions != [FacetDimension::ContentType] || !all.whole_scope() {
+        if self.dimensions != [FacetDimension::ContentType]
+            || !all.rules.is_empty()
+            || !all.unfiltered(db)?
+        {
             return Ok(None);
         }
         let Some(size) = ScopeSize::of(db, &all)? else {
             return Ok(None);
         };
-        if exact && !(self.without_sizes && size.one_newsgroup() && all.unfiltered(db)?) {
+        if exact && !(self.without_sizes && size.one_newsgroup()) {
             return Ok(None);
         }
         use ContentType::*;
@@ -543,5 +546,57 @@ impl SqliteCatalog {
                 sizes_pending: false,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::browse_tests::{catalog, sql};
+
+    #[test]
+    fn pending_content_types_respect_policies_and_filters() {
+        let (fx, _, _) = catalog(20);
+        let cat = &fx.catalog;
+        let mut req = FacetQueryRequest {
+            scope: QueryScope::FollowedGroups,
+            content_type: None,
+            member_selector: None,
+            search_phrase: None,
+            max_crosspost_groups: None,
+            hide_known_incomplete: false,
+            evaluated_at_utc_secs: 0,
+            timezone_offset_secs: 0,
+            dimensions: vec![FacetDimension::ContentType],
+            limit: None,
+            offset: 0,
+            sort_by: None,
+            ascending: false,
+            containing: None,
+            within: vec![],
+            without_sizes: true,
+        };
+        let pending_count = |req: &FacetQueryRequest| {
+            let result = cat.browse_facets(req, Duration::ZERO).unwrap();
+            assert!(result.pending);
+            result.facets[0]
+                .buckets
+                .iter()
+                .map(|b| b.file_count)
+                .sum::<u64>()
+        };
+        assert!(pending_count(&req) >= 20);
+        req.search_phrase = Some("nonexistentfilename".into());
+        assert_eq!(pending_count(&req), 0);
+        req.search_phrase = None;
+        sql(
+            cat,
+            "INSERT INTO policy_rules(axis,target_kind,target_id,enabled)
+                  SELECT CASE WHEN file_id%2=0 THEN 'hide' ELSE 'block' END,
+                         'logical_file',file_id,1 FROM files WHERE file_id<>1;
+                  UPDATE catalog_meta SET policy_generation=policy_generation+1;",
+        );
+        assert_eq!(pending_count(&req), 1);
+        fx.cleanup();
     }
 }

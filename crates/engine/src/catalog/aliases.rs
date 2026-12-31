@@ -595,7 +595,7 @@ mod tests {
         };
         let alice = "alice@example.com";
         let bob = "bob@example.com";
-        let alternate = "Alice <ALICE@example.com>";
+        let alternate = "<ALICE@example.com>";
         for blank in ["", " \t "] {
             invalid(&[alice, bob], None, Some(blank));
             invalid(&[alice, bob, blank], None, None);
@@ -625,6 +625,28 @@ mod tests {
     }
 
     #[test]
+    fn legacy_bare_mailbox_alias_does_not_combine_named_posters() {
+        let dir = unique_temp_dir("legacy_sender_alias");
+        let cat = SqliteCatalog::open(&dir).unwrap();
+        cat.combine_groups(
+            "sender",
+            &["shared@x.com".into(), "other@x.com".into()],
+            Some("other@x.com"),
+            None,
+        )
+        .unwrap();
+        let map = cat.alias_map().unwrap();
+        assert_eq!(map.canonical("sender", "shared@x.com"), "other@x.com");
+        for raw in ["Alice <shared@x.com>", "Bob <shared@x.com>"] {
+            let key = normalize_alias_key("sender", raw);
+            assert_eq!(map.canonical("sender", &key), raw.to_lowercase());
+            assert!(!map.is_combined("sender", &key));
+        }
+        drop(cat);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn combine_flatten_uncombine_and_reverse_expansion() {
         let dir = unique_temp_dir("group_aliases");
         let cat = SqliteCatalog::open(&dir).unwrap();
@@ -637,7 +659,7 @@ mod tests {
                     "Alice <alice@example.com>".into(),
                     "alice2@example.com (Alice Alt)".into(),
                 ],
-                Some("alice@example.com"),
+                Some("Alice <alice@example.com>"),
                 Some("Alice"),
             )
             .unwrap();
@@ -652,7 +674,7 @@ mod tests {
                     "alice2@example.com (Alice Alt)".into(),
                     "Bob <bob@example.com>".into(),
                 ],
-                Some("alice2@example.com"),
+                Some("alice2@example.com (Alice Alt)"),
                 Some("Alice & Bob"),
             )
             .unwrap();

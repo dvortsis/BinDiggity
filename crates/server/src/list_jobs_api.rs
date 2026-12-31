@@ -119,18 +119,77 @@ fn of_query<'a>(request: &FileBrowseRequest<'a>, within: Value) -> Limits<'a> {
     }
 }
 
+pub(crate) fn files(
+    request: &FileBrowseRequest<'_>,
+    opens: bool,
+    collapse_archives: bool,
+) -> Listing {
+    let mut made = sorted_listing("files", request, opens);
+    made.request["collapse_archives"] = json!(collapse_archives);
+    made
+}
+
 pub(crate) fn sets(request: &FileBrowseRequest<'_>, opens: bool) -> Listing {
+    sorted_listing("sets", request, opens)
+}
+
+fn sorted_listing(view: &str, request: &FileBrowseRequest<'_>, opens: bool) -> Listing {
     let shape = json!({ "sort": request.ast.sort_keys });
     let again = json!({
         "ast": request.ast, "search_phrase": request.search_phrase, "branch": request.branch,
     });
-    listing("sets", of_query(request, json!([])), shape, again, opens)
+    listing(view, of_query(request, json!([])), shape, again, opens)
+}
+
+#[test]
+fn flat_files_preserve_reopen_filters_and_sort() {
+    let ast = QueryAst {
+        semantic_version: 1,
+        content_type: ContentType::Photos,
+        projection: Projection::Files,
+        scope: QueryScope::FollowedGroups,
+        set_gate: None,
+        member_selector: None,
+        hierarchy_keys: vec![],
+        sort_keys: vec![],
+        include_singletons_in_sets: false,
+        hide_known_incomplete: true,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        page_size: 50,
+    };
+    let mut req = FileBrowseRequest {
+        ast: &ast,
+        search_phrase: Some(" needle "),
+        max_crosspost_groups: Some(3),
+        branch: None,
+        cursor: None,
+    };
+    let listing = files(&req, true, true);
+    assert_eq!(listing.request["collapse_archives"], true);
+    for collapse in [false, true] {
+        assert_eq!(
+            grouped(&req, &GroupedOptions::default(), true, collapse).request["collapse_archives"],
+            collapse
+        );
+    }
+    assert_eq!(listing.about["view"], "files");
+    assert_eq!(listing.about["phrase"], "needle");
+    assert_eq!(listing.about["sort"], json!(ast.sort_keys));
+    assert_eq!(listing.about["filtered"], true);
+    assert_eq!(listing.request["ast"], json!(ast));
+    assert_eq!(listing.request["max_crosspost_groups"], 3);
+    assert_eq!(listing.request["search_phrase"], " needle ");
+    assert_eq!(listing.identity, files(&req, false, true).identity);
+    req.max_crosspost_groups = None;
+    assert_ne!(listing.identity, files(&req, false, true).identity);
 }
 
 pub(crate) fn grouped(
     request: &FileBrowseRequest<'_>,
     options: &GroupedOptions,
     opens: bool,
+    collapse_archives: bool,
 ) -> Listing {
     let view = if options.levels.is_empty() {
         "sorted"
@@ -140,7 +199,7 @@ pub(crate) fn grouped(
     let shape = json!({ "levels": options.levels, "sort": request.ast.sort_keys });
     let again = json!({
         "ast": request.ast, "search_phrase": request.search_phrase, "branch": request.branch,
-        "levels": options.levels, "within": options.within,
+        "levels": options.levels, "within": options.within, "collapse_archives": collapse_archives,
     });
     let mut limits = of_query(request, json!(options.within));
     limits.max_crosspost_groups = options
@@ -211,8 +270,17 @@ pub(crate) fn with_job(
         return read();
     };
     let asker = Asker::current().unwrap_or_default().asking_for(listing);
-    let mut body = Asker::during(Some(asker.clone()), read)?;
-    if body["pending"] == true
+    let result = Asker::during(Some(asker.clone()), read);
+    let mut body = if asker.was_cancelled() {
+        // An interrupted flat scan may have no page to return.
+        let mut body = result.unwrap_or_else(|_| json!({}));
+        body["cancelled"] = json!(true);
+        body["pending"] = json!(false);
+        body
+    } else {
+        result?
+    };
+    if (body["pending"] == true || body["cancelled"] == true)
         && let Some(id) = asker.job()
     {
         body["job_id"] = json!(id.to_string());
@@ -233,7 +301,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
 
 const UNKNOWN: ApiError = ApiError::Missing("this job is no longer known");
 
-fn state_of(s: &AppState) -> Value {
+pub(crate) fn state_of(s: &AppState) -> Value {
     json!({
         "jobs": s.catalog.list_jobs(), "when_another_starts": s.catalog.list_job_switch(),
     })

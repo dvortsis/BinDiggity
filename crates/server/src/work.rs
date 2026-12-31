@@ -90,6 +90,8 @@ enum Phase {
 }
 
 struct Progress {
+    ended_at_utc: Option<i64>,
+    collected: bool,
     phase: Phase,
     done: u64,
     total: Option<u64>,
@@ -99,6 +101,15 @@ struct Progress {
     reported: Instant,
     /// When a page last asked for it.
     asked: Instant,
+}
+
+impl Progress {
+    fn awaiting_collection(&self, current: i64) -> bool {
+        !self.collected
+            && self
+                .ended_at_utc
+                .is_some_and(|end| current.saturating_sub(end) < COUNT_IS_WANTED.as_secs() as i64)
+    }
 }
 
 pub(crate) struct Work {
@@ -123,6 +134,7 @@ impl Work {
         let progress = self.progress();
         let mut view = json!({
             "id": self.id.to_string(), "kind": self.kind, "label": self.label,
+            "ended_at_utc": progress.ended_at_utc,
             "started_at_utc": self.started_at_utc, "state": progress.phase,
             "queue_position": if progress.phase == Phase::Queued { queue_position } else { None },
             "stopping": matches!(progress.phase, Phase::Running | Phase::Queued) && self.is_stopped(),
@@ -178,6 +190,7 @@ impl Work {
 
     fn record_result(&self, result: &Job) {
         let mut progress = self.progress();
+        progress.ended_at_utc = Some(now());
         progress.phase = match result {
             // It may have been through before it heard of the stop.
             Ok(value) if value["stopped"] == true => Phase::Stopped,
@@ -214,6 +227,7 @@ impl Work {
         self.record_result(result);
         if self.listed.load(Ordering::Acquire) {
             self.publish_update(s);
+            s.works.clear_immediate(s);
         }
         if self.kind.is_mutating() {
             s.works.publish_queued(s);
@@ -265,6 +279,46 @@ impl Works {
         self.list().iter().find(|work| work.id == id).cloned()
     }
 
+    fn clear_immediate(&self, s: &AppState) {
+        let rule = s.qol.read().unwrap().queue_auto_clear.jobs.clone();
+        if rule.mode == bindiggity_engine::qol::AutoClearMode::Immediately {
+            self.auto_clear_ended(s, rule.include_failed, None);
+        }
+    }
+
+    pub(crate) fn auto_clear_ended(
+        &self,
+        s: &AppState,
+        include_failed: bool,
+        older_than_utc: Option<i64>,
+    ) -> Vec<u64> {
+        let mut removed = Vec::new();
+        let current = now();
+        self.list().retain(|work| {
+            let p = work.progress();
+            let Some(end) = p.ended_at_utc else {
+                return true;
+            };
+            if !work.listed.load(Ordering::Acquire) {
+                return p.awaiting_collection(current);
+            }
+            if matches!(p.phase, Phase::Running | Phase::Queued)
+                || (!include_failed && p.phase == Phase::Failed)
+                || older_than_utc.is_some_and(|cutoff| end > cutoff)
+            {
+                return true;
+            }
+            work.listed.store(false, Ordering::Release);
+            removed.push(work.id);
+            p.awaiting_collection(current)
+        });
+        for id in &removed {
+            s.events
+                .publish("work_removed", json!({"id":id.to_string()}));
+        }
+        removed
+    }
+
     fn forget(&self, id: u64) {
         self.list().retain(|work| work.id != id);
     }
@@ -277,6 +331,7 @@ impl Works {
         let mut progress = work.progress();
         if progress.phase == Phase::Queued {
             progress.phase = Phase::Stopped;
+            progress.ended_at_utc = Some(now());
         }
         Some(work.clone())
     }
@@ -295,6 +350,7 @@ impl Works {
                 Phase::Queued => {
                     work.stop();
                     progress.phase = Phase::Stopped;
+                    progress.ended_at_utc = Some(now());
                 }
                 _ => {}
             }
@@ -325,6 +381,8 @@ impl Works {
             stopping: Arc::default(),
             listed: AtomicBool::new(false),
             progress: Mutex::new(Progress {
+                ended_at_utc: None,
+                collected: false,
                 phase: initial_phase,
                 done: 0,
                 total: None,
@@ -335,8 +393,12 @@ impl Works {
                 asked: now_instant,
             }),
         });
-        let ended =
-            |work: &Arc<Work>| !matches!(work.progress().phase, Phase::Running | Phase::Queued);
+        // History pressure must not evict a result promised by a 202 response.
+        let current = now();
+        let ended = |work: &Arc<Work>| {
+            let p = work.progress();
+            p.ended_at_utc.is_some() && !p.awaiting_collection(current)
+        };
         let mut surplus = (list.iter().filter(|work| ended(work)).count() + 1).saturating_sub(KEPT);
         list.retain(|work| {
             let drop = surplus > 0 && ended(work);
@@ -534,7 +596,10 @@ pub(crate) fn start_listed(
     job: impl FnOnce(&Arc<AppState>, &Work) -> Job + Send + 'static,
 ) {
     let (work, _) = start(s, kind, label, job);
+    // Background work has no polling client.
+    work.progress().collected = true;
     work.listed.store(true, Ordering::Release);
+    s.works.clear_immediate(s);
 }
 
 /// Runs work and answers its request: with `status` and the result if that is there in a moment,
@@ -601,17 +666,25 @@ pub(crate) async fn finish_soon(
     if kind.is_count() {
         tokio::spawn(end_unwanted(s.clone(), work.clone()));
     }
-    Soon::Later(work.publish_update(s))
+    let view = work.publish_update(s);
+    // It may have finished before we marked it listed.
+    if view["ended_at_utc"].is_number() {
+        s.works.clear_immediate(s);
+    }
+    Soon::Later(view)
 }
 
 async fn end_unwanted(s: Arc<AppState>, work: Arc<Work>) {
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        let (phase, asked) = {
+        let (phase, unwanted) = {
             let progress = work.progress();
-            (progress.phase, progress.asked)
+            (
+                progress.phase,
+                progress.asked.elapsed() > COUNT_IS_WANTED && !progress.awaiting_collection(now()),
+            )
         };
-        if asked.elapsed() > COUNT_IS_WANTED {
+        if unwanted {
             work.stop();
             s.works.forget(work.id);
             return;
@@ -645,9 +718,16 @@ pub(crate) async fn list(State(s): State<Arc<AppState>>) -> ApiResult {
 async fn show(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
     let work = s.works.get(&id).ok_or(UNKNOWN)?;
     work.progress().asked = Instant::now();
-    Ok(json_ok(json!({
-        "work": work.view_with_position(s.works.queue_position(work.id))
-    })))
+    let view = work.view_with_position(s.works.queue_position(work.id));
+    if view["ended_at_utc"].is_number() {
+        work.progress().collected = true;
+        if work.listed.load(Ordering::Acquire) {
+            s.works.clear_immediate(&s);
+        } else {
+            s.works.forget(work.id);
+        }
+    }
+    Ok(json_ok(json!({ "work": view })))
 }
 
 pub(crate) async fn stop(State(s): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult {
@@ -656,6 +736,9 @@ pub(crate) async fn stop(State(s): State<Arc<AppState>>, Path(id): Path<String>)
         .stop_work(id.parse().map_err(|_| UNKNOWN)?)
         .ok_or(UNKNOWN)?;
     let view = work.publish_update(&s);
+    if view["ended_at_utc"].is_number() {
+        s.works.clear_immediate(&s);
+    }
     if work.kind.is_mutating() {
         s.works.publish_queued(&s);
     }
@@ -675,6 +758,48 @@ pub(crate) async fn dismiss(State(s): State<Arc<AppState>>, Path(id): Path<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn auto_clear_protects_uncollected_work() {
+        use crate::{AuthManager, DeploymentMode, EventBus, MediaRegistry};
+        let dir = std::env::temp_dir().join(format!("bd-work-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let catalog = Arc::new(bindiggity_engine::catalog::SqliteCatalog::open(&dir).unwrap());
+        let auth = AuthManager::new(DeploymentMode::WindowsLoopback {
+            expected_host: "127.0.0.1:1".into(),
+            expected_origin: "http://127.0.0.1:1".into(),
+            bootstrap_nonce: crate::random_256bit_hex(),
+        });
+        let s = AppState::new(catalog, auth, EventBus::new(16), MediaRegistry::new()).unwrap();
+        let work = s.works.begin(Kind::BuildSelection, None);
+        work.listed.store(true, Ordering::Release);
+        work.record_result(&Ok(json!({"selection":"ready"})));
+        work.progress().ended_at_utc = Some(now() - 120);
+        assert!(s.works.auto_clear_ended(&s, true, Some(0)).is_empty());
+        assert_eq!(s.works.auto_clear_ended(&s, false, None), vec![work.id]);
+        assert!(!work.listed.load(Ordering::Acquire));
+        let id = work.id.to_string();
+        assert_eq!(
+            s.works.get(&id).unwrap().progress().result,
+            Some(json!({"selection":"ready"}))
+        );
+        assert!(s.works.auto_clear_ended(&s, true, None).is_empty());
+        assert!(show(State(s.clone()), Path(id.clone())).await.is_ok());
+        assert!(work.progress().collected);
+        assert!(s.works.get(&id).is_none());
+        let failed = s.works.begin(Kind::CountDelete, None);
+        failed.listed.store(true, Ordering::Release);
+        failed.record_result(&Ok(json!({"error":"failed"})));
+        failed.progress().ended_at_utc = Some(now() - 16);
+        assert!(s.works.auto_clear_ended(&s, false, None).is_empty());
+        assert_eq!(s.works.auto_clear_ended(&s, true, None), vec![failed.id]);
+        assert!(s.works.get(&failed.id.to_string()).is_some());
+        failed.progress().ended_at_utc = Some(now() - COUNT_IS_WANTED.as_secs() as i64);
+        assert!(s.works.auto_clear_ended(&s, true, None).is_empty());
+        assert!(s.works.get(&failed.id.to_string()).is_none());
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn stale_revision_failure_has_a_machine_readable_work_error() {

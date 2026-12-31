@@ -14,7 +14,8 @@ import { HomeView } from "./components/HomeView";
 import { AuthGate, SessionConnectionError, SessionSplash } from "./components/AuthGate";
 import { BranchQuestion, BrowseView, savedView, selectionQueryKey, useBrowsePage, type BranchManifest, type BranchSelection, type BrowseQuery, type ListStart } from "./components/BrowseView";
 import { catalogQuery, clutterFilter, stripClutter } from "./components/clutter";
-import { useUsenetSettings } from "./components/UsenetSettings";
+import { refreshAllThumbnails, revokeAllThumbnails, revokeThumbnailFile } from "./components/thumbnailStream";
+import { QueueSettingsContext, useUsenetSettings } from "./components/UsenetSettings";
 import { policyKey } from "./components/browseCatalog";
 import { loadPageSize, savedViewPageSize, usePageSizePreference } from "./components/pageSize";
 import { useViews } from "./components/views";
@@ -317,6 +318,7 @@ function Session({ client, autoLoad }: { client: ApiClient; autoLoad: boolean })
   }
 
   const expire = useCallback(() => {
+    revokeAllThumbnails();
     client.setCsrfToken?.(null);
     setAuthError("Session expired or revoked. Sign in again.");
     setAuthState("unauthenticated");
@@ -329,6 +331,7 @@ function Session({ client, autoLoad }: { client: ApiClient; autoLoad: boolean })
     setAuthBusy(true);
     try {
       await client.logout();
+      revokeAllThumbnails();
       setAuthError(null);
     } catch (err) {
       setAuthError(err instanceof ApiError && err.status === 401
@@ -366,7 +369,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const mounted = useRef(true);
   useLayoutEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => { mounted.current = false; revokeAllThumbnails(); };
   }, []);
   const workBegan = useRef<(work: WorkDto) => void>(() => {});
   // Observe rejected requests from every workspace panel, including injected clients, and the work that goes on after an answer.
@@ -380,6 +383,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
         if (typeof result?.catch !== "function") return result;
         return result.then((response: unknown) => {
           if (!mounted.current) throw new Error("Session closed.");
+          if (key === "purgeCache") refreshAllThumbnails();
           if (response && typeof response === "object" && "work" in response && !Array.isArray(response.work)) workBegan.current(response.work as WorkDto);
           return response;
         }).catch((err: unknown) => {
@@ -403,7 +407,9 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const hygiene = qol.data?.clutter_hygiene;
   const [skipClutter, setSkipClutter] = useState(false);
   useEffect(() => { if (!hygiene?.enabled) setSkipClutter(false); }, [hygiene?.enabled]);
-  const clutter = useMemo(() => skipClutter ? undefined : clutterFilter(hygiene), [hygiene, skipClutter]);
+  // null follows browse preferences, undefined replays a job with no filter.
+  const [jobClutter, setJobClutter] = useState<BrowseQuery["clutter"] | null>(null);
+  const clutter = useMemo(() => jobClutter !== null ? jobClutter : skipClutter ? undefined : clutterFilter(hygiene), [hygiene, skipClutter, jobClutter]);
   const [baseQuery, setQuery] = useState<BrowseQuery>(() => ({ ast: { ...buildDefaultQueryAst(), page_size: loadPageSize() }, phrase: "", branch: null,
     ...(savedView().collapseArchives && { collapse_archives: true }) }));
   const query = useMemo(() => ({ ...baseQuery, clutter }), [baseQuery, clutter]);
@@ -438,10 +444,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     return () => window.clearTimeout(timer);
   }, [client, autoLoad]);
   const { contentTypeCounts, countsState } = useContentTypeCounts(client, readyToBrowse, query, facetRevision);
-  /** The page of a part counts only its own files. The left bar keeps the counts of the whole list, which is one click away there. */
-  const whole = useRef<{ counts?: typeof contentTypeCounts; state?: CountsState }>({});
-  if (!query.opened) whole.current = { counts: contentTypeCounts, state: countsState };
-  const listCounts = !query.opened ? { counts: contentTypeCounts, state: countsState } : whole.current.counts ? whole.current : {};
+  const listCounts = { counts: contentTypeCounts, state: countsState };
   // The threaded view has levels of its own, so its page needs no groups and no special order, which take long to make.
   const listed = { ...query, opened: undefined, ...(presentation === "threaded" && { levels: undefined, ast: isKeptOrder(query.ast) ? query.ast : { ...query.ast, sort_keys: [DEFAULT_SORT] } }) };
   const page = useBrowsePage(client, listed, setResultStatus, readyToBrowse, isBrowseSection(section) && presentation !== "threaded", presentation !== "threaded");
@@ -537,6 +540,12 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     events.addEventListener("groups_updated", refreshGroups);
     events.addEventListener("automation_updated", refreshSwitches);
     events.addEventListener("catalog_updated", markCatalogUpdated);
+    for (const name of ["policy_updated", "resync_required", "cache_purged"]) events.addEventListener(name, refreshAllThumbnails);
+    events.addEventListener("file_blocked", event => {
+      const { file_id } = eventData(event) as { file_id?: DecimalId };
+      if (file_id) revokeThumbnailFile(file_id);
+      else refreshAllThumbnails();
+    });
     events.addEventListener("policy_updated", markCatalogUpdated);
     events.addEventListener("file_blocked", markCatalogUpdated);
     events.addEventListener("provider_usage_updated", () => setUsageRevision(n => n + 1));
@@ -603,6 +612,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     setQuery(previous => previous.ast.scope !== scope ? previous : {
       ...previous, ast: { ...previous.ast, scope: { scope: "followed_groups" } }, branch: null, opened: undefined,
     });
+    setJobClutter(null);
     setItem(null); setInspectorOpen(false); setSelection(null);
   }, [groups.data, groups.error, scope]);
   const [pendingSwitch, setPendingSwitch] = useState<string | null>(null);
@@ -632,7 +642,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     }
     leave(next);
     const library = LIBRARY_SECTIONS[next];
-    if (library && library !== query.ast.content_type) changeQuery({ ...query, branch: null, ast: { ...query.ast, content_type: library } });
+    if (library && library !== query.ast.content_type) changeQuery({ ...query, ast: { ...query.ast, content_type: library } });
     setSection(next);
   }
   function settings(tab: SettingsTab) { setSettingsTab(tab); navigate("settings"); }
@@ -656,8 +666,12 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   /** Crawls and set rebuilds are listed on Groups. */
   function viewCrawl(id: DecimalId) { navigate("groups"); setFocusJob(id); }
   function changeQuery(next: BrowseQuery) {
+    setJobClutter(null);
+    applyQuery({ ...next, clutter: skipClutter ? undefined : clutterFilter(hygiene) });
+  }
+  function applyQuery(next: BrowseQuery) {
     // Another grouping shows the same files, so what is selected and inspected stays.
-    if (selectionQueryKey({ ...next, clutter }) !== selectionQueryKey(query)) { setItem(null); setInspectorOpen(false); setSelection(null); }
+    if (selectionQueryKey(next) !== selectionQueryKey(query)) { setItem(null); setInspectorOpen(false); setSelection(null); }
     // The page of a part keeps the view that it was opened in, which changes no default.
     if (next.ast.content_type !== query.ast.content_type) borrowPresentation(next.ast.content_type, next.opened && presentation);
     setQuery({ ...next, collapse_archives: next.collapse_archives ?? query.collapse_archives, clutter: undefined });
@@ -672,7 +686,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     uncover();
     const next = openedQuery(query, part, { query, view: presentation, section });
     beside.current.set(next.opened!, { siblings, item, inspectorOpen, row: part.row });
-    changeQuery(next); borrowPresentation(next.ast.content_type, view);
+    applyQuery(next); borrowPresentation(next.ast.content_type, view);
     if (!browsing) navigate("discover");
   };
   /** Leaves the pages of parts until this many are open. */
@@ -681,7 +695,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     if (!part) return;
     const { from, row } = part, before = beside.current.get(part);
     uncover();
-    changeQuery({ ...from.query, ast: { ...from.query.ast, page_size: query.ast.page_size } });
+    applyQuery({ ...from.query, ast: { ...from.query.ast, page_size: query.ast.page_size } });
     borrowPresentation(from.query.ast.content_type, from.view === views[from.query.ast.content_type] ? undefined : from.view);
     if (from.section !== section) { leave(from.section); setSection(from.section); }
     if (before && isBrowseSection(from.section)) { setItem(before.item); setInspectorOpen(before.inspectorOpen); }
@@ -692,7 +706,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     const now = opened.at(-1)!;
     const next = openedQuery(now.from.query, part, now.from);
     beside.current.set(next.opened!, beside.current.get(now)!);
-    changeQuery({ ...next, levels: query.levels, ast: { ...next.ast, page_size: query.ast.page_size, sort_keys: query.ast.sort_keys,
+    applyQuery({ ...next, levels: query.levels, ast: { ...next.ast, page_size: query.ast.page_size, sort_keys: query.ast.sort_keys,
       ...(next.opened!.mixed && { content_type: query.ast.content_type }) } });
     borrowPresentation(next.ast.content_type, presentation);
   }
@@ -731,21 +745,22 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     const rawMax = "max_crosspost_groups" in request && typeof request.max_crosspost_groups === "number" ? request.max_crosspost_groups : undefined;
     const rawSelector = "ast" in request ? request.ast.member_selector : request.member_selector ?? null;
     const stripped = stripClutter(rawSelector, rawMax);
-    const next: BrowseQuery = "ast" in request ? { ast: { ...request.ast, member_selector: stripped.selector, page_size: pageSize }, phrase: request.search_phrase ?? "", branch: request.branch, levels: request.levels, within, clutter: stripped.clutter }
+    const collapse_archives = "collapse_archives" in request && typeof request.collapse_archives === "boolean" ? request.collapse_archives : savedView().collapseArchives;
+    const next: BrowseQuery = "ast" in request ? { ast: { ...request.ast, member_selector: stripped.selector, page_size: pageSize }, phrase: request.search_phrase ?? "", branch: request.branch, collapse_archives, levels: request.levels, within, clutter: stripped.clutter }
       : { ast: { ...buildDefaultQueryAst(type), scope: request.scope, member_selector: stripped.selector, hide_known_incomplete: !!request.hide_known_incomplete, evaluated_at_utc_secs: request.evaluated_at_utc_secs,
         timezone_offset_secs: request.timezone_offset_secs, page_size: pageSize, ...("leaf_sort_keys" in request && { sort_keys: request.leaf_sort_keys }) },
-        phrase: request.search_phrase ?? "", branch: null, levels: query.levels, within, clutter: stripped.clutter };
-    if (hygiene?.enabled) setSkipClutter(!stripped.clutter);
+        phrase: request.search_phrase ?? "", branch: null, collapse_archives, levels: query.levels, within, clutter: stripped.clutter };
+    setJobClutter(stripped.clutter);
     if (view === "threaded" && "levels" in request) threadPreferences.onThreadLevelsChange(request.levels!);
-    changeQuery(next);
-    borrowPresentation(type, view === "threaded" ? "threaded" : view !== "counts" && views[type] === "threaded" ? "details" : undefined);
+    applyQuery(next);
+    borrowPresentation(type, view === "files" ? "details" : view === "threaded" ? "threaded" : view !== "counts" && views[type] === "threaded" ? "details" : undefined);
     const library = (Object.keys(LIBRARY_SECTIONS) as WorkspaceSection[]).find(id => LIBRARY_SECTIONS[id] === content_type) ?? "discover";
     leave(library); setSection(library);
     setListStart({ allTypes: view === "threaded" && !content_type, counts: view === "counts" ? job.about.dimensions?.[0] : undefined, path: job.about.path });
   }
   function catalogChanged() {
     setFacetRevision(revision => revision + 1);
-    page.retry();
+    if (!page.cancelled) page.retry();
     void hidden.refresh();
   }
   function workChanged() { catalogChanged(); transfers.refresh(); }
@@ -828,7 +843,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   }
   /** The navigation leads to the whole list, and to the page of a part only from a page beside the lists. */
   function visit(next: WorkspaceSection) {
-    if (!opened.length || !isBrowseSection(next) || (!browsing && next === opened[0].from.section)) { navigate(next); return; }
+    if (LIBRARY_SECTIONS[next] || !opened.length || !isBrowseSection(next) || (!browsing && next === opened[0].from.section)) { navigate(next); return; }
     const { query: whole, view } = opened[0].from, library = LIBRARY_SECTIONS[next];
     leave(next); setSection(next);
     changeQuery(library && library !== whole.ast.content_type ? { ...whole, branch: null, ast: { ...whole.ast, content_type: library } } : whole);
@@ -867,7 +882,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     changeQuery({ ...query, ast: { ...query.ast, member_selector: withFilter(query.ast.member_selector, expr) } });
     if (!browsing) navigate("discover");
   } };
-  return <GroupNamesContext value={groupNames}><ListJobsProvider value={jobServices}><DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><RuleStartProvider value={buildRule}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><AppShell section={section} onSectionChange={visit} opened={browsing ? openedHead() : undefined} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={listCounts.counts} countsState={listCounts.state}
+  return <GroupNamesContext value={groupNames}><ListJobsProvider value={jobServices}><DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><RuleStartProvider value={buildRule}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><QueueSettingsContext value={qol}><AppShell section={section} onSectionChange={visit} opened={browsing ? openedHead() : undefined} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={listCounts.counts} countsState={listCounts.state}
     providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={jobs} jobsAtUtc={transfers.jobsAtUtc} downloadPace={downloadPace} writingSecs={transfers.writingSecs} listJobs={listJobs.active} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
     offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")} onClickSettings={() => settings("Browsing")}
@@ -905,6 +920,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       // A terminal event may have overtaken the HTTP 202 response.
       finishBranch(background.find(response.work.id) ?? response.work);
     }} onClutterChange={hygiene?.enabled ? enabled => {
+      setJobClutter(null);
       setSkipClutter(!enabled);
       setSelection(null); setItem(null); setInspectorOpen(false);
     } : undefined} {...actions} {...threadPreferences} {...{ query, page, presentation, inspectorOpen, contentTypeCounts, countsState, refresh }} catalogTick={facetRevision}
@@ -942,5 +958,5 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       onProviderCreated={providerSetup ? id => { navigate("groups"); setGroupProvider(id); } : undefined}
       tab={settingsTab} setTab={setSettingsTab} onSwitch={toggleSwitch} groups={groups.data?.groups ?? []}
       onCatalogChanged={() => { catalogChanged(); void switches.refresh(); void groups.refresh(); void providers.refresh(); }} />}
-  </AppShell></ItemMenusProvider></CategoryQuestionProvider></RuleStartProvider></BackgroundWorkProvider></DownloadLocationProvider></ListJobsProvider></GroupNamesContext>;
+  </AppShell></QueueSettingsContext></ItemMenusProvider></CategoryQuestionProvider></RuleStartProvider></BackgroundWorkProvider></DownloadLocationProvider></ListJobsProvider></GroupNamesContext>;
 }
