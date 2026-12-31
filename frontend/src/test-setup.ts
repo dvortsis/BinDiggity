@@ -18,3 +18,11 @@ for (const name of ["localStorage", "sessionStorage"] as const) {
   };
   for (const target of new Set<object>([globalThis, window])) Object.defineProperty(target, name, { configurable: true, value: storage });
 }
+
+// Newer Node/jsdom builds expose URL.createObjectURL, which switches
+// PhotoThumbnail into its binary blob-streaming path. Suites that test the
+// streaming path stub URL.createObjectURL explicitly; the rest assume direct
+// <img src> thumbnail rendering.
+for (const target of new Set<object>([globalThis.URL, window.URL].filter(Boolean))) {
+  Object.defineProperty(target, "createObjectURL", { configurable: true, writable: true, value: undefined });
+}
