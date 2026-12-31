@@ -1,5 +1,5 @@
 import type { MenuEntries } from "./contextMenu";
-import { InfoIcon, KeyboardIcon, PaletteIcon, RefreshIcon, SearchIcon, SettingsIcon } from "./Icons";
+import { ExternalIcon, InfoIcon, KeyboardIcon, PaletteIcon, RefreshIcon, SearchIcon, SettingsIcon } from "./Icons";
 import { refreshEntry, type ViewRefresh } from "./viewRefresh";
 
 /** What the menus of the frame around the pages need. */
@@ -20,7 +20,7 @@ export interface ShellPlaces {
   switchPending?: boolean;
   onSwitch: (key: "offline_mode" | "pause_all", enabled: boolean) => void;
   /** The name and the way to the page of a button in the navigation. */
-  pageOf: (button: Element) => { label: string; current: boolean; open: () => void } | null;
+  pageOf: (button: Element) => { label: string; current: boolean; open: () => void; openInNewTab?: () => void } | null;
   onSearch: () => void;
   onCommands: () => void;
   onShortcuts: () => void;
@@ -47,6 +47,7 @@ export function shellEntries(target: Element, shell: ShellPlaces): MenuEntries {
     const page = button && shell.pageOf(button);
     return [
       page && !page.current && { label: "Open " + page.label, run: page.open },
+      page?.openInNewTab && { label: `Open ${page.label} in new tab`, icon: ExternalIcon, run: page.openInNewTab },
       page?.current && !!shell.refresh && refreshEntry(shell.refresh, shell.singleChar),
       page?.label === "Downloads" && pause,
       "separator",

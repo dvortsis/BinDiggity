@@ -240,7 +240,7 @@ pub(super) struct IdPage {
 }
 
 #[derive(Clone, Copy)]
-enum WalkIndex {
+pub(super) enum WalkIndex {
     /// `file_groups` holds the key, so each newsgroup has its own ordered range.
     GroupDate,
     GroupId,
@@ -251,10 +251,10 @@ enum WalkIndex {
     },
 }
 
-struct Walk {
-    index: WalkIndex,
-    descending: bool,
-    nulls_first: bool,
+pub(super) struct Walk {
+    pub index: WalkIndex,
+    pub descending: bool,
+    pub nulls_first: bool,
 }
 
 impl Walk {
@@ -509,6 +509,7 @@ fn after_condition(pop: &mut Population, sort: &[SortKey], after: &Position) -> 
 }
 
 /// What a page needs to know about its scope before choosing a plan.
+#[derive(Clone)]
 pub(super) struct ScopeSize {
     partitions: Vec<(i64, i64)>,
     /// Exact for a single newsgroup. Cross-posts count more than once otherwise.
@@ -713,7 +714,7 @@ fn some_ids(
 }
 
 /// The files, in order, that a walk looks at. It passes over all others without reading them.
-struct Candidates {
+pub(super) struct Candidates {
     files: Vec<i64>,
     /// Whether they are what the search found, so that it need not be asked about each file.
     searched: bool,
@@ -1314,11 +1315,20 @@ impl PopulationSpec {
             && let Some(walk) = Walk::new(sort, self.content_type)
         {
             // The index is quicker than looking up all files of a busy sender.
-            let candidates = self.candidates(db, !index.is_ready(), Some(&index.sender_dict))?;
+            let candidates = self.candidates(
+                db,
+                !index.is_ready() || !IndexedList::sorts_by(sort),
+                Some(&index.sender_dict),
+            )?;
             let candidates = candidates.as_ref();
             // A filter that few files pass makes the walk long, and then the index is faster.
             if small > 0 && index.is_ready() {
-                let page = self.walk(db, size, &walk, candidates, after, limit, SHORT_WALK)?;
+                let short_budget = if self.selector.is_some() && size.files > SMALL {
+                    SHORT_WALK.min(Duration::from_millis(80))
+                } else {
+                    SHORT_WALK
+                };
+                let page = self.walk(db, size, &walk, candidates, after, limit, short_budget)?;
                 if page.ids.len() >= limit || page.next.is_none() {
                     return Ok(page);
                 }
@@ -1340,7 +1350,7 @@ impl PopulationSpec {
     /// What the search found and, if asked for, what the wanted senders posted, for
     /// [`Self::walk`]. They are looked up in memory, because asking about each file would make a
     /// word slow that many files have, but not the newest.
-    fn candidates(
+    pub(super) fn candidates(
         &self,
         db: &Connection,
         senders: bool,
@@ -1368,7 +1378,7 @@ impl PopulationSpec {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn walk(
+    pub(super) fn walk(
         &self,
         db: &Connection,
         size: &ScopeSize,
@@ -1547,6 +1557,18 @@ pub(super) fn file_rows(
         .collect()
 }
 
+struct CachedFilePage {
+    ids: Vec<i64>,
+    next: Option<Position>,
+    total: Option<u64>,
+}
+
+impl Held for CachedFilePage {
+    fn held_bytes(&self) -> usize {
+        self.ids.len() * 8 + 128
+    }
+}
+
 struct Summary {
     total: u64,
     hierarchy: Vec<Vec<HierarchyBucket>>,
@@ -1660,11 +1682,94 @@ impl SqliteCatalog {
         if let Some(cursor) = &cursor {
             cursor.check(&meta)?;
         }
+        let cursor_is_none = cursor.is_none();
         let shown = cursor.as_ref().map_or(0, |c| c.rows);
         let (after, skip) = match cursor {
             Some(Cursor { after: Some(p), .. }) => (Some(p), 0),
             _ => (None, shown),
         };
+        let alias_gen = super::aliases::read_alias_generation(&tx)?;
+        let promote_narrow = cursor_is_none
+            && !spec.whole_scope()
+            && size.files > SMALL
+            && super::Asker::current()
+                .is_some_and(|a| a.listing().is_some_and(|l| l.about["view"] == "files"));
+        if promote_narrow {
+            // Release pooled reader before waiting/scheduling background list work.
+            tx.commit().map_err(persistence)?;
+            drop(reader);
+            let key = spec.key(
+                "files-page",
+                &format!("{:?}/{limit}|a={alias_gen}", req.ast.sort_keys),
+                meta.policy_generation,
+            );
+            let owned = spec.clone();
+            let owned_size = size.clone();
+            let sort = req.ast.sort_keys.clone();
+            let index = Arc::clone(&self.file_index);
+            let found = self.aggregates.get_checked(
+                key,
+                Rank::List,
+                meta.clone(),
+                alias_gen,
+                Duration::from_millis(250),
+                move |db, _current| {
+                    let mut after = None;
+                    let page = loop {
+                        let page = owned.page(db, &index, &owned_size, &sort, after, 0, limit)?;
+                        if !page.ids.is_empty() || page.next.is_none() {
+                            break page;
+                        }
+                        super::Asker::check(None)?;
+                        after = page.next;
+                    };
+                    Ok(CachedFilePage {
+                        ids: page.ids,
+                        next: page.next,
+                        total: page.total,
+                    })
+                },
+            )?;
+            let Some(found) = found else {
+                return Ok(FileBrowsePage {
+                    meta,
+                    items: Vec::new(),
+                    next_cursor: None,
+                    summary: PopulationSummary {
+                        total: size.files,
+                        total_is_exact: false,
+                        pending: true,
+                        hierarchy: Vec::new(),
+                    },
+                });
+            };
+            let reader = self.checkout_reader()?;
+            let tx = reader.unchecked_transaction().map_err(persistence)?;
+            let items = file_rows(&tx, &found.value.ids)?;
+            let next_cursor = found
+                .value
+                .next
+                .as_ref()
+                .map(|p| Cursor::format(&meta, p, items.len() as u64));
+            let summary = if let Some(exact_total) = found.value.total
+                && req.ast.hierarchy_keys.is_empty()
+            {
+                PopulationSummary {
+                    total: exact_total,
+                    total_is_exact: found.meta.catalog_revision == meta.catalog_revision,
+                    pending: false,
+                    hierarchy: Vec::new(),
+                }
+            } else {
+                self.summary(&tx, spec, &size, &meta, &req.ast.hierarchy_keys, wait)?
+            };
+            return Ok(FileBrowsePage {
+                meta,
+                items,
+                next_cursor,
+                summary,
+            });
+        }
         let scan_key = super::Asker::current()
             .filter(|a| a.listing().is_some_and(|l| l.about["view"] == "files"))
             .map(|_| {

@@ -6,7 +6,7 @@ import { QueueBadge, WORK_LABELS, isBackup, workName, workProgress, workResult, 
 import { ContentChecksPanel } from "./ContentChecks";
 import { relativeAge, useOperation } from "./FileDetails";
 import { formatUtc, plural } from "./format";
-import { AlertIcon, ArchiveIcon, CheckIcon, CloseIcon, FileIcon, ImageIcon, LayersIcon, ListIcon, NzbIcon, PreviewIcon, RefreshIcon, SettingsIcon, VideoIcon, ZapIcon } from "./Icons";
+import { AlertIcon, ArchiveIcon, CheckIcon, CloseIcon, ExternalIcon, FileIcon, ImageIcon, LayersIcon, ListIcon, NzbIcon, PreviewIcon, RefreshIcon, SettingsIcon, VideoIcon, ZapIcon } from "./Icons";
 import { isActive, JobProgress, jobScope, jobTitle, useJobList, useListJobs, WhenAnotherStartsSetting } from "./listJobs";
 import { ProgressBar } from "./ProgressBar";
 import { durationText } from "./queueFigures";
@@ -17,7 +17,7 @@ const TYPE_ICONS = { photos: ImageIcon, videos: VideoIcon, archives: ArchiveIcon
 /** The states of downloads have the colors of the rows. */
 const ROW_STATE = { waiting: "queued", running: "running", paused: "paused", done: "succeeded", cancelled: "cancelled", failed: "failed" } as const;
 
-function JobRow({ job, first, onOpen }: { job: ListJobDto; first: boolean; onOpen: (job: ListJobDto) => Promise<void> }) {
+function JobRow({ job, first, onOpen, onOpenNewTab }: { job: ListJobDto; first: boolean; onOpen: (job: ListJobDto) => Promise<void>; onOpenNewTab?: (job: ListJobDto) => Promise<void> }) {
   const { run, cancel, clear, groupName } = useListJobs();
   const op = useOperation();
   const title = jobTitle(job), scope = jobScope(job, groupName), { state } = job;
@@ -35,6 +35,7 @@ function JobRow({ job, first, onOpen }: { job: ListJobDto; first: boolean; onOpe
     <div className="job-actions">
       <button type="button" aria-label={`${again ? "Start again" : "Open"}: ${title}`} disabled={op.busy} onClick={act(() => onOpen(job))}>
         {again ? <><RefreshIcon size={16} />Start again</> : <><PreviewIcon size={16} />Open</>}</button>
+      {onOpenNewTab && !again && button("Open in new tab", ExternalIcon, () => onOpenNewTab(job), "Open in new tab")}
       {!ended && !first && button("Make now", ZapIcon, () => run(job.id), "Make this one now. The one before goes on after it.")}
       {!ended ? button("Cancel", CloseIcon, () => cancel(job.id)) : button("Clear from list", CloseIcon, () => clear(job.id))}
     </div>
@@ -63,14 +64,17 @@ const Head = ({ title, count, children }: { title: string; count: number; childr
   <li className="download-section"><h2>{title} <span className="tab-count">{count.toLocaleString()}</span></h2>{children && <div className="row-inline">{children}</div>}</li>;
 
 /** The long lists that are being made, wait or have ended, and the other long work of the app. */
-export function JobsView({ work, client, onOpen, onOpenFile, onSettings, onStatus }: {
+export function JobsView({ work, client, onOpen, onOpenNewTab, onOpenFile, onSettings, onStatus }: {
   work: Pick<ReturnType<typeof useBackgroundWork>, "works" | "stop" | "dismiss">;
   client?: ApiClient;
   /** Shows a file that a check has recognised. */
   onOpenFile?: (id: DecimalId) => void;
   onSettings?: () => void;
   /** Shows the list of a job on its page. */
-  onOpen: (job: ListJobDto) => Promise<void>; onStatus: (text: string) => void;
+  onOpen: (job: ListJobDto) => Promise<void>;
+  /** Opens the list of a job in a new tab. */
+  onOpenNewTab?: (job: ListJobDto) => Promise<void>;
+  onStatus: (text: string) => void;
 }) {
   const now = useJobList(), { clear, refresh } = useListJobs();
   const op = useOperation();
@@ -86,10 +90,10 @@ export function JobsView({ work, client, onOpen, onOpenFile, onSettings, onStatu
       {!now && !op.error && <Skeleton label="Loading…" />}
       {now && <ul className="job-list download-list work-list">
         {active.length > 0 && <Head title="Now" count={active.length} />}
-        {active.map((job, at) => <JobRow key={job.id} job={job} first={!at && job.state === "running"} onOpen={onOpen} />)}
+        {active.map((job, at) => <JobRow key={job.id} job={job} first={!at && job.state === "running"} onOpen={onOpen} onOpenNewTab={onOpenNewTab} />)}
         {ended.length > 0 && <Head title="Ended" count={ended.length}><button type="button" title="The lists stay in memory for a while, so they open at once." disabled={op.busy}
           onClick={() => void run(async () => { await clear(); onStatus(`Cleared ${plural(ended.length, "job")} from the list.`); })}><ListIcon size={16} />Clear from list</button></Head>}
-        {ended.map(job => <JobRow key={job.id} job={job} first={false} onOpen={onOpen} />)}</ul>}
+        {ended.map(job => <JobRow key={job.id} job={job} first={false} onOpen={onOpen} onOpenNewTab={onOpenNewTab} />)}</ul>}
       {now && !now.jobs.length && <p className="empty-note">No list is being made. Sorting, grouping or counting a large newsgroup shows up here while it runs, and you can go on with something else.</p>}
     </section>
     {client && typeof client.getContentChecks === "function" && <ContentChecksPanel client={client} onSettings={onSettings} onOpenFile={onOpenFile} />}

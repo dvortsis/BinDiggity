@@ -4,7 +4,7 @@ import { resolvePaletteTokens, SKINS, type AppearancePreferences, type SkinId } 
 import { ThemeOptions } from "./ThemesSettings";
 import { CompassIcon, GroupsIcon, SavedViewsIcon, QueueIcon, DownloadIcon, RulesIcon, SettingsIcon, SearchIcon,
   PanelLeftIcon, PaletteIcon, LogOutIcon, HomeIcon, ImageIcon, VideoIcon, ArchiveIcon, BellIcon, UserIcon,
-  ChevronDownIcon, ChevronLeftIcon, ChevronUpIcon, CloseIcon, CheckCircleIcon, AlertIcon, InfoIcon, KeyboardIcon, RefreshIcon, NzbIcon, JobsIcon } from "./Icons";
+  ChevronDownIcon, ChevronLeftIcon, ChevronUpIcon, CloseIcon, CheckCircleIcon, AlertIcon, InfoIcon, KeyboardIcon, PlusIcon, RefreshIcon, NzbIcon, JobsIcon } from "./Icons";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { usePageMenu } from "./contextMenu";
 import { shellEntries } from "./placeMenus";
@@ -73,6 +73,16 @@ export interface OpenedHead {
 }
 
 export interface AppShellProps {
+  /** In-app workspace tabs rendered above the main area when more than one tab is open. */
+  workspaceTabs?: ReactNode;
+  /** Opens a workspace section in a new tab (middle-click / Ctrl+click / context menu). */
+  onOpenSectionInNewTab?: (section: WorkspaceSection) => void;
+  /** Opens a new workspace tab (Command Palette / keyboard shortcut). */
+  onNewTab?: () => void;
+  /** Closes the active workspace tab when more than one tab is open. */
+  onCloseActiveTab?: () => void;
+  /** Cycles through open workspace tabs. */
+  onCycleTab?: (delta: 1 | -1) => void;
   /** Takes the place of the page title. */
   opened?: OpenedHead;
   section: WorkspaceSection;
@@ -356,6 +366,14 @@ export function AppShell(props: AppShellProps) {
       else if (inspectorOverlay && e.key === "Escape" && plain) onInspectorChange(false);
       else if (e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") {
         setRailOpen(false); setDialog("commands");
+      } else if (e.altKey && !e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "t" && props.onNewTab) {
+        props.onNewTab();
+      } else if (e.altKey && !e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "w" && props.onCloseActiveTab) {
+        props.onCloseActiveTab();
+      } else if (e.altKey && !e.ctrlKey && !e.shiftKey && e.key === "PageDown" && props.onCycleTab) {
+        props.onCycleTab(1);
+      } else if (e.altKey && !e.ctrlKey && !e.shiftKey && e.key === "PageUp" && props.onCycleTab) {
+        props.onCycleTab(-1);
       } else if (sectionShortcut) {
         navigate(SHORTCUT_SECTIONS[Number(e.key) - 1].id);
       } else if (plain && singleChar && !editableTarget(e.target)) {
@@ -386,6 +404,7 @@ export function AppShell(props: AppShellProps) {
   if (recent.length) recentCommands.push({ label: "Clear recent searches", kind: "Action", icon: CloseIcon, run: clearRecentSearches });
   const commands: PaletteCommand[] = [
     ...WORKSPACE_SECTIONS.map(s => ({ label: s.label, kind: "Page", icon: s.icon, shortcut: s.shortcut, keywords: [s.title, s.shortcut, s.id === "downloads" && "queue"].filter(Boolean).join(" "), run: () => navigate(s.id) })),
+    ...(props.onNewTab ? [{ label: "New tab", kind: "Action", icon: PlusIcon, shortcut: "Alt+T", keywords: "open workspace tab", run: props.onNewTab }] : []),
     { label: "Search files", kind: "Search", icon: SearchIcon, shortcut: "/", run: () => setDialog("search") },
     ...SKINS.map(s => ({ label: s.name + " skin", kind: "Skin", icon: PaletteIcon, keywords: s.id, run: () => onAppearanceChange({ skin: s.id }) })),
     ...(["skin-light", "skin-dark"] as const).map(palette => ({ label: palette === "skin-light" ? "Light colors" : "Dark colors", kind: "Colors", icon: PaletteIcon, keywords: palette + " theme mode", run: () => onAppearanceChange({ palette }) })),
@@ -407,7 +426,8 @@ export function AppShell(props: AppShellProps) {
     offlineMode: props.offlineMode, pauseAll: props.pauseAll, switchPending: props.switchPending, onSwitch: props.onSwitch,
     pageOf: button => {
       const page = WORKSPACE_SECTIONS.find(s => s.label === button.getAttribute("aria-label"));
-      return page ? { label: page.label, current: page.id === section, open: () => navigate(page.id) } : null;
+      return page ? { label: page.label, current: page.id === section, open: () => navigate(page.id),
+        openInNewTab: props.onOpenSectionInNewTab ? () => props.onOpenSectionInNewTab!(page.id) : undefined } : null;
     },
     onSearch: () => setDialog("search"), onCommands: () => setDialog("commands"), onShortcuts: () => setDialog("shortcuts"),
     onAppearance: props.onAppearance, onProviders: props.onProviders, onRefreshProviders: enabledProviders > 0 ? props.onRefreshProviders : undefined,
@@ -424,7 +444,14 @@ export function AppShell(props: AppShellProps) {
     return <button key={s.id} type="button" aria-label={s.label} aria-description={showCount
         ? shown === "…" ? "Counting files" : shown + (library ? " matching files" : s.id === "rules" ? " hidden files" : " active or queued jobs") : undefined}
       aria-current={section === s.id ? "page" : undefined} title={tip(s.label, exact, s.shortcut && ["Shortcut", s.shortcut])}
-      aria-keyshortcuts={s.shortcut} onClick={() => navigate(s.id)}><s.icon /><span className="rail-label">{s.label}</span>
+      aria-keyshortcuts={s.shortcut}
+      onClick={e => {
+        if ((e.ctrlKey || e.metaKey) && props.onOpenSectionInNewTab) { e.preventDefault(); props.onOpenSectionInNewTab(s.id); }
+        else navigate(s.id);
+      }}
+      onAuxClick={e => {
+        if (e.button === 1 && props.onOpenSectionInNewTab) { e.preventDefault(); props.onOpenSectionInNewTab(s.id); }
+      }}><s.icon /><span className="rail-label">{s.label}</span>
       {showCount && <span className="rail-count" data-attention={!library || undefined}>{shown}</span>}</button>;
   }
   return <div className="app-shell" data-rail-collapsed={collapsed} data-rail-open={railOpen} data-inspector-open={inspector}
@@ -500,6 +527,7 @@ export function AppShell(props: AppShellProps) {
       <button type="button" className="rail-collapse" title="Toggle navigation [" aria-label={railOpen ? "Close navigation" : collapsed ? "Expand navigation" : "Collapse navigation"}
         aria-expanded={railOpen || !collapsed} onClick={toggleRail}><PanelLeftIcon /><span className="rail-label">{railOpen ? "Close" : "Collapse"}</span></button>
     </nav>
+    {props.workspaceTabs}
     <main id="main-results" ref={main} tabIndex={-1} inert={covered} data-section={section}>
       <div className="page-bar" ref={pageBar} data-fixed={props.toolbar ? "" : undefined}>
         <header className="page-header">

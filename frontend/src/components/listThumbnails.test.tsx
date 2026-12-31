@@ -10,6 +10,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 const nothing = () => {};
 const client = new ApiClient();
+Object.defineProperty(client, "streamThumbnails", { value: undefined });
 const result = (type: ContentType, extension: string): QueryResponse => ({ meta: { semantic_version: 1, catalog_revision: 1, policy_generation: 1 },
   total_distinct: 1, next_cursor: null, hierarchy: [], items: [{ file_id: "7", content_type: type, display_filename: "one." + extension, extension,
     normalized_sender: null, normalized_subject: null, post_date_utc: null, known_bytes: 5, completeness: "structurally_complete", availability: "available" }] });

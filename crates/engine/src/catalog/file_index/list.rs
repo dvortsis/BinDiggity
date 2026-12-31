@@ -450,6 +450,117 @@ pub(in crate::catalog) struct IndexedFiles {
     pub levels: Vec<Vec<GroupValue>>,
 }
 
+fn dict_rejects_first_with(plan: &Plan, part: &Part) -> bool {
+    plan.selector
+        .as_ref()
+        .is_some_and(|expr| dict_rejects_selector(plan, part, expr))
+}
+
+/// Soundly proves no row in `part` can satisfy `expr` using only `FIRST`-resident dictionaries.
+/// Returns `false` for any predicate it cannot prove impossible (e.g. `Not`, `Contains`, `Matches`, numeric).
+fn dict_rejects_selector(plan: &Plan, part: &Part, expr: &MemberExpr) -> bool {
+    use FieldPredicate::Eq;
+    match expr {
+        MemberExpr::And(all) => all
+            .iter()
+            .any(|child| dict_rejects_selector(plan, part, child)),
+        MemberExpr::Or(all) => {
+            !all.is_empty()
+                && all
+                    .iter()
+                    .all(|child| dict_rejects_selector(plan, part, child))
+        }
+        MemberExpr::Leaf(Eq {
+            field: AttributeKey::Sender,
+            value,
+        }) => {
+            let wanted = senders::key(value);
+            !part
+                .sender_keys()
+                .iter()
+                .any(|k| k.as_str() == wanted.as_str())
+        }
+        MemberExpr::Leaf(Eq {
+            field: AttributeKey::Extension,
+            value,
+        }) => !(0..part.extension.count()).any(|i| part.extension.text(i) == value),
+        MemberExpr::Leaf(Eq {
+            field: AttributeKey::GroupName,
+            value,
+        }) => !part.groups.all.iter().any(|list| {
+            list.iter()
+                .any(|gid| plan.names.get(gid).is_some_and(|n| n == value))
+        }),
+        _ => false,
+    }
+}
+
+fn filter_warm_part<'a, 't>(
+    plan: &'a Plan,
+    block: i64,
+    kind: usize,
+    part: &'a Part,
+    block_slice: Option<&[i64]>,
+    get_tags: impl Fn() -> Result<&'t HashMap<i64, String>, ContractError> + Copy,
+    no_patterns: impl Fn(&View<'a>, super::part::NamePattern) -> Result<Coded<'a>, ContractError> + Copy,
+) -> Result<Option<View<'a>>, ContractError> {
+    let test_text_pure = |v: &View<'a>, f: AttributeKey, test: &NameTest, t: bool| {
+        if is_name(f) {
+            return Err(persistence("name predicate unavailable in parallel worker"));
+        }
+        test_text_non_name(v, f, test, t, |vv, kk| {
+            coded_as_with(plan, vv, kk, true, get_tags, no_patterns)
+        })
+    };
+    let test_fn = |v: &View<'a>, e: &MemberExpr, t: bool| test_with(v, e, t, test_text_pure);
+    let parent_mask = plan.parent_masks.as_ref().map(|m| m.get(&(block, kind)));
+    if matches!(parent_mask, Some(None)) {
+        return Ok(None);
+    }
+    let mut initial_at = match block_slice {
+        Some(cands) => super::mask::intersect_sorted_candidates(
+            block * BLOCK,
+            part.len(),
+            |i| part.id(i),
+            cands,
+        ),
+        None => (0..part.len() as u32).collect(),
+    };
+    if let Some(Some(mask)) = parent_mask {
+        initial_at.retain(|&at| mask.contains(part.id(at as usize) as u16));
+    }
+    if initial_at.is_empty() {
+        return Ok(None);
+    }
+    let view = if matches!(parent_mask, Some(Some(_))) {
+        let mut view = View {
+            at: initial_at,
+            part,
+            block,
+            kind,
+        };
+        if let Some(last) = plan.path.last() {
+            select_path_segment_with(plan, &mut view, last, |v, k| {
+                coded_as_with(plan, v, k, plan.tagged, get_tags, no_patterns)
+            })?;
+        }
+        view
+    } else {
+        select_with(
+            plan,
+            View {
+                at: initial_at,
+                part,
+                block,
+                kind,
+            },
+            |v, k| coded_as_with(plan, v, k, plan.tagged, get_tags, no_patterns),
+            test_fn,
+        )?
+    };
+    Ok((!view.at.is_empty()).then_some(view))
+}
+
 /// Only required conjuncts constrain every matching row. In particular, never
 /// descend into a disjunction, a negation or a hide/block rule.
 pub(super) fn selector_bounds(selector: Option<&MemberExpr>) -> (Bounds, Bounds) {
@@ -1022,14 +1133,14 @@ impl IndexedList<'_> {
                                 | Grouping::Attribute(AttributeKey::GroupName)
                         )
                 });
-                if needs_optional && has_first_filter {
+                if (needs_optional && has_first_filter) || self.plan.selector.is_some() {
                     let Some(base) =
                         self.index
                             .part(self.db, &self.blocks, block, kind, Columns::FIRST)?
                     else {
                         continue;
                     };
-                    if self.dict_rejects_path(&base) {
+                    if self.dict_rejects_first(&base) {
                         self.index
                             .telemetry
                             .blocks_skipped_dict
@@ -1125,6 +1236,102 @@ impl IndexedList<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Sound dictionary-first rejection on `FIRST`-resident columns for both path segments
+    /// and boolean `selector` expressions (`And`, `Or`, `Eq(Sender|Extension|GroupName)`).
+    fn dict_rejects_first(&self, part: &Part) -> bool {
+        self.dict_rejects_path(part) || dict_rejects_first_with(&self.plan, part)
+    }
+
+    fn partition_warm_blocks(
+        &self,
+        view_cols: Columns,
+        want_posted: bool,
+    ) -> Result<(Vec<WarmBlock>, Vec<i64>, u64), ContractError> {
+        let needs_patterns = view_cols.has(Columns::PATTERNS);
+        let needs_set_number = view_cols.has(Columns::SET_NUMBER);
+        let mut warm: Vec<WarmBlock> = Vec::new();
+        let mut cold: Vec<i64> = Vec::new();
+        let mut zone_skipped = 0u64;
+        for block in 0..self.blocks.all.len() as i64 {
+            if block % CHECK_EVERY == 0 {
+                check_wanted(self.db)?;
+            }
+            if let Some(presence) = &self.plan.branch_presence
+                && !presence.may_contain(block as u32)
+            {
+                continue;
+            }
+            let block_slice = self
+                .plan
+                .found
+                .as_deref()
+                .map(|found| slice_of(found, block));
+            if block_slice.is_some_and(<[i64]>::is_empty) {
+                continue;
+            }
+            if let Some(Some(meta)) = self.blocks.metas.get(block as usize)
+                && meta.can_skip(
+                    &self.blocks.all[block as usize],
+                    &self.plan.kinds,
+                    &self.plan.scope,
+                    self.plan.date,
+                    self.plan.size,
+                )
+            {
+                zone_skipped += 1;
+                continue;
+            }
+            let mut block_parts = Vec::with_capacity(self.plan.kinds.len());
+            let mut is_warm = true;
+            let sign = &self.blocks.all[block as usize];
+            for &kind in &self.plan.kinds {
+                if self
+                    .plan
+                    .parent_masks
+                    .as_ref()
+                    .is_some_and(|m| !m.contains_key(&(block, kind)))
+                {
+                    continue;
+                }
+                let kind_cols = view_cols.without(Columns::POSTED);
+                let kind_cols = match stores_names(kind) {
+                    true => kind_cols,
+                    false => kind_cols
+                        .without(Columns::PATTERNS)
+                        .without(Columns::SET_NUMBER),
+                };
+                let Some(cached) = self.index.cached_part(&self.blocks, block, kind, kind_cols)
+                else {
+                    is_warm = false;
+                    break;
+                };
+                if let Some(part) = cached {
+                    if (!stores_names(kind) && (needs_patterns || needs_set_number))
+                        || (needs_patterns && part.patterns_col().is_none())
+                        || (needs_set_number && part.set_number_col().is_none())
+                        || (want_posted
+                            && (0..part.len()).any(|at| {
+                                part.bytes.get(at).is_none()
+                                    && (!sign.is_near()
+                                        || !Columns(sign.stored).has(Columns::POSTED)
+                                        || part.posted_col().and_then(|p| p.get(at)).is_none())
+                            }))
+                    {
+                        is_warm = false;
+                        break;
+                    }
+                    block_parts.push((kind, part));
+                }
+            }
+            if is_warm {
+                warm.push((block, block_parts));
+            } else {
+                cold.push(block);
+            }
+        }
+        Ok((warm, cold, zone_skipped))
     }
 
     /// Returns true when the block's `FIRST` dictionary proves NO row can satisfy
@@ -2032,6 +2239,150 @@ impl IndexedList<'_> {
         Ok(Some((total, buckets)))
     }
 
+    /// Quickly collects up to `limit` matching file IDs by scanning blocks newest-first
+    /// with early exit and without loading `POSTED` size blobs.
+    pub fn sample_files(&self, limit: usize, budget: Duration) -> Result<Vec<i64>, ContractError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let started = Instant::now();
+        let columns = (self.plan.path.iter()).fold(Columns::FIRST, |all, (key, ..)| {
+            all.with(needs(*key)).without(Columns::POSTED)
+        });
+        let mut found = Vec::with_capacity(limit);
+        for (at, block) in (0..self.blocks.all.len() as i64).rev().enumerate() {
+            if at % CHECK_EVERY as usize == 0 {
+                check_wanted(self.db)?;
+            }
+            if started.elapsed() >= budget {
+                break;
+            }
+            if let Some(presence) = &self.plan.branch_presence
+                && !presence.may_contain(block as u32)
+            {
+                continue;
+            }
+            let block_slice = self
+                .plan
+                .found
+                .as_deref()
+                .map(|found| slice_of(found, block));
+            if block_slice.is_some_and(<[i64]>::is_empty) {
+                continue;
+            }
+            if let Some(Some(meta)) = self.blocks.metas.get(block as usize)
+                && meta.can_skip(
+                    &self.blocks.all[block as usize],
+                    &self.plan.kinds,
+                    &self.plan.scope,
+                    self.plan.date,
+                    self.plan.size,
+                )
+            {
+                self.index
+                    .telemetry
+                    .blocks_skipped_zone_map
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            self.index
+                .telemetry
+                .blocks_loaded
+                .fetch_add(1, Ordering::Relaxed);
+            for &kind in &self.plan.kinds {
+                let parent_mask = self
+                    .plan
+                    .parent_masks
+                    .as_ref()
+                    .map(|m| m.get(&(block, kind)));
+                if matches!(parent_mask, Some(None)) {
+                    continue;
+                }
+                let kind_cols = match stores_names(kind) {
+                    true => columns,
+                    false => columns
+                        .without(Columns::PATTERNS)
+                        .without(Columns::SET_NUMBER),
+                };
+                if let Some(base) =
+                    self.index
+                        .part(self.db, &self.blocks, block, kind, Columns::FIRST)?
+                {
+                    if self.dict_rejects_first(&base) {
+                        self.index
+                            .telemetry
+                            .blocks_skipped_dict
+                            .fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+                let Some(part) = self
+                    .index
+                    .part(self.db, &self.blocks, block, kind, kind_cols)?
+                else {
+                    continue;
+                };
+                let mut initial_at = match block_slice {
+                    Some(cands) => super::mask::intersect_sorted_candidates(
+                        block * BLOCK,
+                        part.len(),
+                        |i| part.id(i),
+                        cands,
+                    ),
+                    None => (0..part.len() as u32).collect(),
+                };
+                if let Some(Some(mask)) = parent_mask {
+                    initial_at.retain(|&at| mask.contains(part.id(at as usize) as u16));
+                }
+                if initial_at.is_empty() {
+                    continue;
+                }
+                let view = if matches!(parent_mask, Some(Some(_))) {
+                    let mut view = View {
+                        at: initial_at,
+                        part: &part,
+                        block,
+                        kind,
+                    };
+                    if let Some(last) = self.plan.path.last() {
+                        self.select_path_segment(&mut view, last)?;
+                    }
+                    view
+                } else {
+                    self.select(View {
+                        at: initial_at,
+                        part: &part,
+                        block,
+                        kind,
+                    })?
+                };
+                // Reverse within the block so higher (newer) file IDs come first.
+                for &row_at in view.at.iter().rev() {
+                    found.push(view.file(row_at));
+                    if found.len() >= limit {
+                        return Ok(found);
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Streams matching file IDs in ascending order directly from the index.
+    pub fn all_ids(
+        &self,
+        mut each: impl FnMut(i64) -> Result<(), ContractError>,
+    ) -> Result<(), ContractError> {
+        self.views(Columns::FIRST, |view| {
+            for &at in &view.at {
+                each(view.file(at))?;
+            }
+            Ok(())
+        })
+    }
+
     /// All files, in no particular order, unless there are more than `most`.
     pub fn up_to(&self, most: usize) -> Result<Option<Vec<i64>>, ContractError> {
         let mut ids = Vec::new();
@@ -2099,7 +2450,131 @@ impl IndexedList<'_> {
         };
         let mut matched_total = 0;
         let mut next: BinaryHeap<(u8, i64, i64)> = BinaryHeap::new();
-        self.views(Columns::FIRST, |view| {
+        let uses_names = self
+            .plan
+            .selector
+            .as_ref()
+            .is_some_and(|e| uses(e, &is_name))
+            || self.plan.rules.iter().any(|r| uses(&r.test, &is_name));
+        let tag = Grouping::Attribute(AttributeKey::SetTag);
+        let needs_tags = self.plan.path.iter().any(|(k, ..)| *k == tag)
+            || self
+                .plan
+                .selector
+                .as_ref()
+                .is_some_and(|e| uses(e, &|f| f == AttributeKey::SetTag))
+            || self
+                .plan
+                .rules
+                .iter()
+                .any(|r| uses(&r.test, &|f| f == AttributeKey::SetTag));
+        let can_try_parallel = self
+            .index
+            .opt_flags
+            .parallel_reduction
+            .load(Ordering::Relaxed)
+            && !uses_names;
+        let mut remaining: Option<Vec<i64>> = None;
+        if can_try_parallel {
+            let view_cols = (self.plan.path.iter())
+                .fold(Columns::FIRST, |all, (key, ..)| all.with(needs(*key)));
+            let (warm, cold, zone_skipped) = self.partition_warm_blocks(view_cols, false)?;
+            if warm.len() >= PARALLEL_MIN_BLOCKS {
+                remaining = Some(cold);
+                check_wanted(self.db)?;
+                if zone_skipped > 0 {
+                    self.index
+                        .telemetry
+                        .blocks_skipped_zone_map
+                        .fetch_add(zone_skipped, Ordering::Relaxed);
+                }
+                let plan = &self.plan;
+                let preloaded_tags = if needs_tags { Some(self.tags()?) } else { None };
+                let telemetry = &self.index.telemetry;
+                let partials = reduce_parallel(self.db, &warm, |slice, cancelled| {
+                    let get_tags = || -> Result<&HashMap<i64, String>, ContractError> {
+                        preloaded_tags.ok_or_else(|| persistence("tags not preloaded"))
+                    };
+                    fn no_patterns<'v>(
+                        _v: &View<'v>,
+                        _p: super::part::NamePattern,
+                    ) -> Result<Coded<'v>, ContractError> {
+                        Err(persistence(
+                            "pattern fallback unavailable in parallel worker",
+                        ))
+                    }
+                    let mut w_total = 0u64;
+                    let mut w_next: BinaryHeap<(u8, i64, i64)> = BinaryHeap::new();
+                    for (block, parts) in slice {
+                        if cancelled.load(Ordering::Relaxed) {
+                            return Err(persistence("page scan cancelled"));
+                        }
+                        let block = *block;
+                        telemetry.blocks_loaded.fetch_add(1, Ordering::Relaxed);
+                        let block_slice = plan.found.as_deref().map(|found| slice_of(found, block));
+                        for (kind, part) in parts {
+                            if dict_rejects_first_with(plan, part) {
+                                telemetry
+                                    .blocks_skipped_dict
+                                    .fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            let Some(view) = filter_warm_part(
+                                plan,
+                                block,
+                                *kind,
+                                part,
+                                block_slice,
+                                get_tags,
+                                no_patterns,
+                            )?
+                            else {
+                                continue;
+                            };
+                            w_total += view.at.len() as u64;
+                            for &at in &view.at {
+                                let num = match key.map(|k| k.field) {
+                                    Some(AttributeKey::PostDateUtc) => {
+                                        view.part.date.get(at as usize)
+                                    }
+                                    Some(AttributeKey::SizeBytes) => {
+                                        view.part.bytes.get(at as usize)
+                                    }
+                                    _ => None,
+                                };
+                                let p = place(num, view.file(at));
+                                if after.is_some_and(|after| p <= after) {
+                                    continue;
+                                }
+                                if w_next.len() < most {
+                                    w_next.push(p);
+                                } else if let Some(mut last) = w_next.peek_mut()
+                                    && p < *last
+                                {
+                                    *last = p;
+                                }
+                            }
+                        }
+                    }
+                    Ok((w_total, w_next))
+                })?;
+                for (w_total, w_next) in partials {
+                    matched_total += w_total;
+                    for p in w_next {
+                        if next.len() < most {
+                            next.push(p);
+                        } else if let Some(mut last) = next.peek_mut()
+                            && p < *last
+                        {
+                            *last = p;
+                        }
+                    }
+                }
+                list_jobs::read(matched_total);
+            }
+        }
+        let initial_matched = matched_total;
+        let mut collect = |view: &View<'_>| {
             matched_total += view.at.len() as u64;
             for &at in &view.at {
                 let place = place(number(view, at), view.file(at));
@@ -2115,7 +2590,18 @@ impl IndexedList<'_> {
                 }
             }
             Ok(())
-        })?;
+        };
+        let mut no_masks = None;
+        match remaining {
+            Some(cold) => self.scan_views(
+                Columns::FIRST,
+                cold.into_iter(),
+                &mut no_masks,
+                initial_matched,
+                &mut collect,
+            )?,
+            None => self.views(Columns::FIRST, &mut collect)?,
+        }
         let mut page = next.into_sorted_vec();
         page.drain(..page.len().min(skip as usize));
         let more = page.len() > limit;
@@ -2151,6 +2637,161 @@ impl IndexedList<'_> {
     ) -> Result<bool, ContractError> {
         if levels.len() > 2 || !levels.iter().all(|&key| can_group(key)) {
             return Ok(false);
+        }
+        if levels.is_empty() {
+            let uses_names = self
+                .plan
+                .selector
+                .as_ref()
+                .is_some_and(|e| uses(e, &is_name))
+                || self.plan.rules.iter().any(|r| uses(&r.test, &is_name));
+            let tag = Grouping::Attribute(AttributeKey::SetTag);
+            let needs_tags = self.plan.path.iter().any(|(k, ..)| *k == tag)
+                || self
+                    .plan
+                    .selector
+                    .as_ref()
+                    .is_some_and(|e| uses(e, &|f| f == AttributeKey::SetTag))
+                || self
+                    .plan
+                    .rules
+                    .iter()
+                    .any(|r| uses(&r.test, &|f| f == AttributeKey::SetTag));
+            let can_try_parallel = self
+                .index
+                .opt_flags
+                .parallel_reduction
+                .load(Ordering::Relaxed)
+                && !uses_names;
+            if can_try_parallel {
+                let view_cols = (self.plan.path.iter())
+                    .fold(Columns::FIRST, |all, (key, ..)| all.with(needs(*key)));
+                let (warm, cold, zone_skipped) = self.partition_warm_blocks(view_cols, false)?;
+                if warm.len() >= PARALLEL_MIN_BLOCKS {
+                    check_wanted(self.db)?;
+                    if zone_skipped > 0 {
+                        self.index
+                            .telemetry
+                            .blocks_skipped_zone_map
+                            .fetch_add(zone_skipped, Ordering::Relaxed);
+                    }
+                    let plan = &self.plan;
+                    let preloaded_tags = if needs_tags { Some(self.tags()?) } else { None };
+                    let telemetry = &self.index.telemetry;
+                    let partials = reduce_parallel(self.db, &warm, |slice, cancelled| {
+                        let get_tags = || -> Result<&HashMap<i64, String>, ContractError> {
+                            preloaded_tags.ok_or_else(|| persistence("tags not preloaded"))
+                        };
+                        fn no_patterns<'v>(
+                            _v: &View<'v>,
+                            _p: super::part::NamePattern,
+                        ) -> Result<Coded<'v>, ContractError> {
+                            Err(persistence(
+                                "pattern fallback unavailable in parallel worker",
+                            ))
+                        }
+                        let mut out = Vec::new();
+                        for (block, parts) in slice {
+                            if cancelled.load(Ordering::Relaxed) {
+                                return Err(persistence("files scan cancelled"));
+                            }
+                            let block = *block;
+                            telemetry.blocks_loaded.fetch_add(1, Ordering::Relaxed);
+                            let block_slice =
+                                plan.found.as_deref().map(|found| slice_of(found, block));
+                            for (kind, part) in parts {
+                                if dict_rejects_first_with(plan, part) {
+                                    telemetry
+                                        .blocks_skipped_dict
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                let Some(view) = filter_warm_part(
+                                    plan,
+                                    block,
+                                    *kind,
+                                    part,
+                                    block_slice,
+                                    get_tags,
+                                    no_patterns,
+                                )?
+                                else {
+                                    continue;
+                                };
+                                for &at in &view.at {
+                                    out.push(IndexedFile {
+                                        id: view.file(at),
+                                        bytes: view.part.bytes.get(at as usize),
+                                        posted: None,
+                                        date: view.part.date.get(at as usize),
+                                        groups: [0; 2],
+                                        ordinal: None,
+                                    });
+                                }
+                            }
+                        }
+                        Ok(out)
+                    })?;
+                    let mut total_read = 0u64;
+                    for files in partials {
+                        if !files.is_empty() {
+                            total_read += files.len() as u64;
+                            each(IndexedFiles {
+                                files,
+                                levels: Vec::new(),
+                            })?;
+                        }
+                    }
+                    list_jobs::read(total_read);
+                    let mut no_masks = None;
+                    self.scan_views(
+                        Columns::FIRST,
+                        cold.into_iter(),
+                        &mut no_masks,
+                        total_read,
+                        |view| {
+                            let files = view
+                                .at
+                                .iter()
+                                .map(|&at| IndexedFile {
+                                    id: view.file(at),
+                                    bytes: view.part.bytes.get(at as usize),
+                                    posted: None,
+                                    date: view.part.date.get(at as usize),
+                                    groups: [0; 2],
+                                    ordinal: None,
+                                })
+                                .collect();
+                            each(IndexedFiles {
+                                files,
+                                levels: Vec::new(),
+                            })
+                        },
+                    )?;
+                    list_jobs::arrange();
+                    return Ok(true);
+                }
+            }
+            // No group headings: skip Columns::POSTED and Sizer entirely.
+            self.views(Columns::FIRST, |view| {
+                let files = view
+                    .at
+                    .iter()
+                    .map(|&at| IndexedFile {
+                        id: view.file(at),
+                        bytes: view.part.bytes.get(at as usize),
+                        posted: None,
+                        date: view.part.date.get(at as usize),
+                        groups: [0; 2],
+                        ordinal: None,
+                    })
+                    .collect();
+                each(IndexedFiles {
+                    files,
+                    levels: Vec::new(),
+                })
+            })?;
+            return Ok(true);
         }
         let columns = (levels.iter()).fold(Columns::POSTED, |all, &key| all.with(needs(key)));
         let titles = if levels.contains(&Grouping::ReleaseSet) {

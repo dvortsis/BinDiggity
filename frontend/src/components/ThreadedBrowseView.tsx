@@ -22,7 +22,8 @@ import { groupCopies, patternFact, useItemMenus } from "./itemMenus";
 import { fileSize, useFileStatuses } from "./FileEvidence";
 import { askAgain } from "../turns";
 import { filesInGroup, formatDay, plural, senderName, totalSize } from "./format";
-import { CheckCircleIcon, ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, DownloadIcon, FilterIcon, InfoIcon, LayersIcon, MoreIcon } from "./Icons";
+import { CheckCircleIcon, ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, DownloadIcon, FilterIcon, InfoIcon, LayersIcon, MoreIcon, PreviewIcon } from "./Icons";
+import { QuickPreviewDialog } from "./QuickPreviewDialog";
 import { SearchInstead } from "./SearchInstead";
 import { useBriefly } from "./Skeleton";
 import { isHeld, ListJobNote, useJobsOnPage, useListJobs, useMainJob } from "./listJobs";
@@ -167,7 +168,7 @@ const LIVE_ROWS = 2000;
 const MOST_ROWS = 5000;
 interface Tree { pages: TreePages; expanded: Set<string>; stamp?: string }
 /** Trees that are kept after the reader left them, such as the one from before a filter. */
-const KEPT_TREES = 6;
+const KEPT_TREES = 12;
 /** The trees of each client by their requests, the latest one last, and what the latest one was grouped by. */
 const keptTrees = new WeakMap<ApiClient, { trees: Map<string, Tree>; latest?: { shape: string; scope: string; tree: Tree } }>();
 function treesOf(client: ApiClient) {
@@ -242,6 +243,7 @@ function ThreadTree(props: ThreadProps & { thumbnails: boolean; request: Omit<Th
 
   /** The jobs of the levels that are being made, by path. Those that are complete have none any more. */
   const [jobs, setJobs] = useState<Record<string, DecimalId | undefined>>({});
+  const [previewRow, setPreviewRow] = useState<BranchRow | null>(null);
   const mounted = useRef(true);
   /** The levels that were not complete when the tree was left. The next request opens them again. */
   const reopened = useRef(new Set(Object.entries(start.known?.pages ?? {}).flatMap(([key, { data }]) => data?.pending ? [key] : [])));
@@ -706,11 +708,13 @@ function ThreadTree(props: ThreadProps & { thumbnails: boolean; request: Omit<Th
     return <div {...itemProps(row)} key={id} data-branch="" aria-label={label} aria-description={combination} aria-expanded={open} aria-selected={mark === "all"} data-selected={mark === "all" || undefined}
       aria-busy={props.selecting?.has(id) || undefined}
       onFocus={() => setFocused(id)} onContextMenu={e => openMenu(e, () => [
-        ...openEntries(menus.openPart, partOf(row), beside(row)), "separator",
+        node.file_count > 0 && typeof client.quickPreview === "function" && { label: "Quick preview", icon: PreviewIcon, run: () => setPreviewRow(row) },
+        ...openEntries(menus.openPart, partOf(row), beside(row), menus.openPartInNewTab), "separator",
         menus.filter && predicate && !byText && { label: "Show only these", icon: FilterIcon, run: () => menus.filter?.(predicate) },
         combinable && { label: isPicked ? "Remove from combine" : "Combine with…", icon: LayersIcon, run: togglePick },
         existingAlias && { label: "Uncombine group", icon: CloseIcon, run: () => void uncombineBranch(existingAlias) },
-        props.onDownloadBranch && { label: "Download branch…", icon: DownloadIcon, disabled: props.busy,
+        props.onDownloadBranch && { label: "Download branch…", icon: DownloadIcon,
+          disabled: props.busy && typeof client.enqueueQueryDownload !== "function",
           run: () => props.onDownloadBranch?.(row.path, row.node.file_count, origin(row)) },
         { label: mark === "all" ? `Deselect ${files}` : `Select ${files}`,
           icon: mark === "all" ? CloseIcon : CheckCircleIcon, disabled: props.busy, run: () => selectBranch(row, mark !== "all") }, "separator", // The box in the row does the same as the entry above.
@@ -801,5 +805,35 @@ function ThreadTree(props: ThreadProps & { thumbnails: boolean; request: Omit<Th
     <ListJobNote id={making?.id} onAgain={again} />
     <div ref={root} role="tree" aria-label="Threaded files" aria-multiselectable="true" inert={outgoing}>
       <LongList kind="threaded" items={rows} itemKey={row => row.id} render={renderRow} pinned={places.get(active ?? "") ?? -1} onNear={near} /></div>
-    {props.onQueryChange && data && !data.pending && !rowsOf(data) && <SearchInstead query={props.query} onQueryChange={props.onQueryChange} />}</div>;
+    {props.onQueryChange && data && !data.pending && !rowsOf(data) && <SearchInstead query={props.query} onQueryChange={props.onQueryChange} />}
+    {previewRow && <QuickPreviewDialog
+      client={client}
+      title={nameOf(previewRow)}
+      subtitle={filesInGroup(previewRow.node.file_count, previewRow.growing)}
+      totalCount={previewRow.node.file_count}
+      showFileTypeIcons={props.showFileTypeIcons ?? true}
+      load={async signal => {
+        const within = [...(request.within ?? []), ...previewRow.path];
+        const namedType = within.find(seg => seg.key === "content_type")?.value;
+        const baseAst = { ...props.query.ast, projection: "files" as const, set_gate: null, member_selector: request.member_selector ?? null,
+          hide_known_incomplete: !!request.hide_known_incomplete, evaluated_at_utc_secs: request.evaluated_at_utc_secs, timezone_offset_secs: request.timezone_offset_secs };
+        const options = { levels: [] as ThreadLevelSpec[], within, evaluated_at_utc_secs: request.evaluated_at_utc_secs, timezone_offset_secs: request.timezone_offset_secs };
+        const types = namedType ? [namedType as typeof baseAst.content_type] : !request.content_type ? ["photos", "videos", "archives", "nzb", "unidentified"] as const : [request.content_type];
+        for (const content_type of types) {
+          const answer = await client.quickPreview({
+            query: { ast: { ...baseAst, content_type }, search_phrase: request.search_phrase ?? null, max_crosspost_groups: request.max_crosspost_groups,
+              ...(props.collapseArchives ? { collapse_archives: true } : {}) },
+            options, limit: 6,
+          }, signal);
+          if (answer.files.length > 0 || content_type === types[types.length - 1]) return answer;
+        }
+        return { meta: data?.meta ?? { semantic_version: 1, catalog_revision: 0, policy_generation: 0 }, files: [], has_more: false };
+      }}
+      onOpenFile={(file, seq) => props.onPreview(file, seq)}
+      onOpenGrid={menus.openPart ? () => menus.openPart!(partOf(previewRow), "grid", beside(previewRow)) : undefined}
+      onOpenGallery={menus.openPart ? () => menus.openPart!(partOf(previewRow), "gallery", beside(previewRow)) : undefined}
+      onOpenNewTab={menus.openPartInNewTab ? () => menus.openPartInNewTab!(partOf(previewRow), "grid", beside(previewRow)) : undefined}
+      onDownload={props.onDownloadBranch ? () => props.onDownloadBranch!(previewRow.path, previewRow.node.file_count, origin(previewRow)) : undefined}
+      onClose={() => setPreviewRow(null)}
+    />}</div>;
 }

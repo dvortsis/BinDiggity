@@ -8,6 +8,8 @@ import {
 } from "./contracts";
 import { compactResult } from "./components/CompactPanel";
 import { type AppearancePreferences, applyAppearanceToDocument, loadAppearancePreferences, saveAppearancePreferences } from "./skins";
+import { WorkspaceTabs } from "./components/WorkspaceTabs";
+import { createDefaultTab, duplicateTab, MAX_TABS, type WorkspaceTab } from "./components/workspaceTabModel";
 import { AppShell, type OpenedHead, isBrowseSection, LIBRARY_SECTIONS, WORKSPACE_SECTIONS, type WorkspaceSection } from "./components/AppShell";
 import { AboutView, readAbout } from "./components/AboutView";
 import { HomeView } from "./components/HomeView";
@@ -394,24 +396,46 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     },
   }), [source, onExpired]);
 
-  const [section, setSection] = useState<WorkspaceSection>(() => /^#(queue|downloads)$/.test(window.location.hash) ? "downloads" : "discover");
-  const [groupDraft, setGroupDraft] = useState("");
-  const [groupProvider, setGroupProvider] = useState<DecimalId>();
-  const [providerSetup, setProviderSetup] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>("Appearance");
-  const [transferTab, setTransferTab] = useState<TransferTab>("Downloads");
-  const [focusJob, setFocusJob] = useState<DecimalId | null>(null);
+  const [tabs, setTabs] = useState<WorkspaceTab[]>(() => [
+    createDefaultTab(loadPageSize(), savedView().collapseArchives, /^#(queue|downloads)$/.test(window.location.hash) ? "downloads" : "discover"),
+  ]);
+  const [activeTabId, setActiveTabId] = useState<string>(() => tabs[0].id);
+  const activeTab = tabs.find(t => t.id === activeTabId) ?? tabs[0];
+  const updateTab = useCallback((id: string, updater: (tab: WorkspaceTab) => WorkspaceTab) => {
+    setTabs(prev => prev.map(t => t.id === id ? updater(t) : t));
+  }, []);
+  const updateActiveTab = useCallback((updater: (tab: WorkspaceTab) => WorkspaceTab) => {
+    setTabs(prev => prev.map(t => t.id === activeTab.id ? updater(t) : t));
+  }, [activeTab.id]);
+  const setSection = useCallback((next: WorkspaceSection) => updateActiveTab(t => ({ ...t, section: next })), [updateActiveTab]);
+  const setGroupDraft = useCallback((next: string) => updateActiveTab(t => ({ ...t, groupDraft: next })), [updateActiveTab]);
+  const setGroupProvider = useCallback((next: DecimalId | undefined) => updateActiveTab(t => ({ ...t, groupProvider: next })), [updateActiveTab]);
+  const setProviderSetup = useCallback((next: boolean) => updateActiveTab(t => ({ ...t, providerSetup: next })), [updateActiveTab]);
+  const setSettingsTab = useCallback((next: SettingsTab) => updateActiveTab(t => ({ ...t, settingsTab: next })), [updateActiveTab]);
+  const setTransferTab = useCallback((next: TransferTab) => updateActiveTab(t => ({ ...t, transferTab: next })), [updateActiveTab]);
+  const setFocusJob = useCallback((next: DecimalId | null) => updateActiveTab(t => ({ ...t, focusJob: next })), [updateActiveTab]);
+  const setSkipClutter = useCallback((next: boolean) => updateActiveTab(t => ({ ...t, skipClutter: next })), [updateActiveTab]);
+  const setJobClutter = useCallback((next: BrowseQuery["clutter"] | null) => updateActiveTab(t => ({ ...t, jobClutter: next })), [updateActiveTab]);
+  const setQuery = useCallback((updater: BrowseQuery | ((prev: BrowseQuery) => BrowseQuery)) => {
+    updateActiveTab(t => ({ ...t, query: typeof updater === "function" ? updater(t.query) : updater }));
+  }, [updateActiveTab]);
+  const setListStart = useCallback((updater: ListStart | undefined | ((prev: ListStart | undefined) => ListStart | undefined)) => {
+    updateActiveTab(t => ({ ...t, listStart: typeof updater === "function" ? updater(t.listStart) : updater }));
+  }, [updateActiveTab]);
+  const setSelection = useCallback((next: WorkspaceTab["selection"]) => updateActiveTab(t => ({ ...t, selection: next })), [updateActiveTab]);
+  const setInspectorOpen = useCallback((next: boolean) => updateActiveTab(t => ({ ...t, inspectorOpen: next })), [updateActiveTab]);
+  const setItem = useCallback((updater: InspectorItem | null | ((prev: InspectorItem | null) => InspectorItem | null)) => {
+    updateActiveTab(t => ({ ...t, item: typeof updater === "function" ? updater(t.item) : updater }));
+  }, [updateActiveTab]);
+
+  const { section, groupDraft, groupProvider, providerSetup, settingsTab, transferTab, focusJob, skipClutter, jobClutter, query: baseQuery, listStart, selection, inspectorOpen, item } = activeTab;
   const qol = useUsenetSettings(client, autoLoad);
   const waitingForSettings = qol.supported && !qol.data && !qol.error;
   const readyToBrowse = autoLoad && !waitingForSettings;
   const hygiene = qol.data?.clutter_hygiene;
-  const [skipClutter, setSkipClutter] = useState(false);
-  useEffect(() => { if (!hygiene?.enabled) setSkipClutter(false); }, [hygiene?.enabled]);
+  useEffect(() => { if (!hygiene?.enabled) setSkipClutter(false); }, [hygiene?.enabled, setSkipClutter]);
   // null follows browse preferences, undefined replays a job with no filter.
-  const [jobClutter, setJobClutter] = useState<BrowseQuery["clutter"] | null>(null);
   const clutter = useMemo(() => jobClutter !== null ? jobClutter : skipClutter ? undefined : clutterFilter(hygiene), [hygiene, skipClutter, jobClutter]);
-  const [baseQuery, setQuery] = useState<BrowseQuery>(() => ({ ast: { ...buildDefaultQueryAst(), page_size: loadPageSize() }, phrase: "", branch: null,
-    ...(savedView().collapseArchives && { collapse_archives: true }) }));
   const query = useMemo(() => ({ ...baseQuery, clutter }), [baseQuery, clutter]);
   const [status, setStatus] = useState("");
   useEffect(() => {
@@ -426,14 +450,72 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     const timer = window.setTimeout(() => setRefreshNote(""), REFRESH_NOTE_MS);
     return () => window.clearTimeout(timer);
   }, [refreshNote]);
-  const { views, saveViews, presentation, choose: choosePresentation, borrow: borrowPresentation } = useViews(client, autoLoad, query.ast.content_type, setStatus);
+  const { views, saveViews, choose: chooseDefaultView } = useViews(client, autoLoad, query.ast.content_type, setStatus);
+  const presentation = activeTab.borrowedViews[query.ast.content_type] ?? views[query.ast.content_type];
+  const borrowPresentation = useCallback((contentType: ContentType, view?: Presentation) => {
+    updateActiveTab(t => {
+      const next = { ...t.borrowedViews };
+      if (view) next[contentType] = view;
+      else delete next[contentType];
+      return { ...t, borrowedViews: next };
+    });
+  }, [updateActiveTab]);
+  const choosePresentation = useCallback((view: Presentation) => {
+    borrowPresentation(query.ast.content_type);
+    chooseDefaultView(view);
+  }, [borrowPresentation, chooseDefaultView, query.ast.content_type]);
+  const openInNewTab = useCallback((patch: Partial<WorkspaceTab>, activate = true) => {
+    let created: WorkspaceTab | null = null;
+    setTabs(prev => {
+      if (prev.length >= MAX_TABS) {
+        setStatus(`At most ${MAX_TABS} tabs can be open at once.`);
+        return prev;
+      }
+      created = duplicateTab(activeTab, patch);
+      return [...prev, created];
+    });
+    if (activate && created) setActiveTabId((created as WorkspaceTab).id);
+  }, [activeTab]);
+  const closeTab = useCallback((id: string) => {
+    setTabs(prev => {
+      if (prev.length <= 1) return prev;
+      const idx = prev.findIndex(t => t.id === id);
+      if (idx < 0) return prev;
+      const next = prev.filter(t => t.id !== id);
+      if (id === activeTab.id) {
+        setActiveTabId(next[Math.min(idx, next.length - 1)].id);
+      }
+      return next;
+    });
+  }, [activeTab.id]);
+  const closeOtherTabs = useCallback((id: string) => {
+    setTabs(prev => prev.filter(t => t.id === id));
+    setActiveTabId(id);
+  }, []);
+  const duplicateTabById = useCallback((id: string) => {
+    const sourceTab = tabs.find(t => t.id === id);
+    if (!sourceTab) return;
+    if (tabs.length >= MAX_TABS) {
+      setStatus(`At most ${MAX_TABS} tabs can be open at once.`);
+      return;
+    }
+    const copy = duplicateTab(sourceTab);
+    setTabs(prev => [...prev, copy]);
+    setActiveTabId(copy.id);
+  }, [tabs]);
+  const cycleTab = useCallback((delta: 1 | -1) => {
+    if (tabs.length <= 1) return;
+    const idx = tabs.findIndex(t => t.id === activeTab.id);
+    const next = (idx + delta + tabs.length) % tabs.length;
+    setActiveTabId(tabs[next].id);
+  }, [tabs, activeTab.id]);
   const [resultStatus, setResultStatus] = useState("");
   const [viewControlsSlot, setViewControlsSlot] = useState<HTMLElement | null>(null);
   const [toolbarBar, setToolbarBar] = useState<HTMLElement | null>(null);
   const [toolbarTop, setToolbarTop] = useState<HTMLElement | null>(null);
   const [toolbarCollapsed, setToolbarCollapsed] = useStored("bindiggity.menuBarCollapsed", stored => stored === "true");
   const threadPreferences = useThreadLevels(client, autoLoad, setStatus);
-  const setPageSize = useCallback((page_size: number) => setQuery(previous => ({ ...previous, ast: { ...previous.ast, page_size } })), []);
+  const setPageSize = useCallback((page_size: number) => setQuery(previous => ({ ...previous, ast: { ...previous.ast, page_size } })), [setQuery]);
   const { pageSize, savePageSize } = usePageSizePreference(client, autoLoad, setPageSize, setStatus);
   const { clicks, saveClicks } = useClickActions(client, autoLoad, setStatus);
   const [facetRevision, setFacetRevision] = useState(0);
@@ -454,10 +536,7 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     setFacetRevision(revision => revision + 1);
   }, [refreshPage]);
   const snapshot = selectionQueryKey(query) + "/" + policyKey(page.result?.meta);
-  const [selection, setSelection] = useState<{ snapshot: string; ids: readonly DecimalId[] } | null>(null);
   const selected = selection?.snapshot === snapshot ? selection.ids : [];
-  const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [item, setItem] = useState<InspectorItem | null>(null);
   const [setStart, setSetStart] = useState<{ set: DecimalId; file: DecimalId } | null>(null);
   const [viewer, setViewer] = useState<{file: FileRowDto; sequence?: readonly FileRowDto[]; setId?: DecimalId; resume?: ViewerState} | null>(null);
   const [viewerDocked, setViewerDocked] = useState(false);
@@ -689,6 +768,58 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     applyQuery(next); borrowPresentation(next.ast.content_type, view);
     if (!browsing) navigate("discover");
   };
+  const openPartInNewTab = (part: Part, view: "grid" | "gallery" = "grid", siblings: readonly Part[] = []) => {
+    uncover();
+    const next = openedQuery(query, part, { query, view: presentation, section });
+    beside.current.set(next.opened!, { siblings, item: null, inspectorOpen: false, row: part.row });
+    openInNewTab({
+      section: browsing ? section : "discover",
+      query: { ...next, clutter: undefined },
+      borrowedViews: { [next.ast.content_type]: view },
+      inspectorOpen: false,
+      item: null,
+      selection: null,
+      listStart: undefined,
+      customTitle: undefined,
+    });
+  };
+  const openSectionInNewTab = (target: WorkspaceSection) => {
+    const library = LIBRARY_SECTIONS[target];
+    if (library) {
+      openInNewTab({
+        section: target,
+        query: { ...baseQuery, branch: null, opened: undefined, ast: { ...baseQuery.ast, content_type: library } },
+        borrowedViews: {},
+        inspectorOpen: false,
+        item: null,
+        selection: null,
+        listStart: undefined,
+        customTitle: undefined,
+      });
+      return;
+    }
+    openInNewTab({
+      section: target,
+      focusJob: null,
+      inspectorOpen: false,
+      item: null,
+      selection: null,
+      customTitle: undefined,
+    });
+  };
+  const browseScopeInNewTab = (scope: QueryScope, type = query.ast.content_type) => {
+    openInNewTab({
+      section: isBrowseSection(section) ? section : "discover",
+      query: { ast: { ...buildDefaultQueryAst(type), scope, page_size: pageSize }, phrase: "", branch: null, levels: query.levels, ...(baseQuery.collapse_archives && { collapse_archives: true }) },
+      borrowedViews: {},
+      jobClutter: null,
+      inspectorOpen: false,
+      item: null,
+      selection: null,
+      listStart: undefined,
+      customTitle: undefined,
+    });
+  };
   /** Leaves the pages of parts until this many are open. */
   function backTo(depth: number) {
     const part = opened[depth];
@@ -733,10 +864,8 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
     const target = isBrowseSection(section) ? section : "discover";
     leave(target); setSection(target);
   }
-  /** How the page of a list begins, when a job opens it. */
-  const [listStart, setListStart] = useState<ListStart>();
   /** Shows the list of a job on its page, as it was when the job began. */
-  async function openListJob(job: ListJobDto) {
+  async function openListJob(job: ListJobDto, inNewTab = false) {
     const version = ++jumpRequest.current;
     const { request } = await client.getListRequest(job.id);
     if (version !== jumpRequest.current || !mounted.current) return;
@@ -750,13 +879,29 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       : { ast: { ...buildDefaultQueryAst(type), scope: request.scope, member_selector: stripped.selector, hide_known_incomplete: !!request.hide_known_incomplete, evaluated_at_utc_secs: request.evaluated_at_utc_secs,
         timezone_offset_secs: request.timezone_offset_secs, page_size: pageSize, ...("leaf_sort_keys" in request && { sort_keys: request.leaf_sort_keys }) },
         phrase: request.search_phrase ?? "", branch: null, collapse_archives, levels: query.levels, within, clutter: stripped.clutter };
-    setJobClutter(stripped.clutter);
-    if (view === "threaded" && "levels" in request) threadPreferences.onThreadLevelsChange(request.levels!);
-    applyQuery(next);
-    borrowPresentation(type, view === "files" ? "details" : view === "threaded" ? "threaded" : view !== "counts" && views[type] === "threaded" ? "details" : undefined);
+    const borrowedView: Presentation | undefined = view === "files" ? "details" : view === "threaded" ? "threaded" : view !== "counts" && views[type] === "threaded" ? "details" : undefined;
     const library = (Object.keys(LIBRARY_SECTIONS) as WorkspaceSection[]).find(id => LIBRARY_SECTIONS[id] === content_type) ?? "discover";
+    const start: ListStart = { allTypes: view === "threaded" && !content_type, counts: view === "counts" ? job.about.dimensions?.[0] : undefined, path: job.about.path };
+    if (view === "threaded" && "levels" in request) threadPreferences.onThreadLevelsChange(request.levels!);
+    if (inNewTab) {
+      openInNewTab({
+        section: library,
+        query: { ...next, clutter: undefined },
+        jobClutter: stripped.clutter,
+        borrowedViews: borrowedView ? { [type]: borrowedView } : {},
+        listStart: start,
+        inspectorOpen: false,
+        item: null,
+        selection: null,
+        customTitle: undefined,
+      });
+      return;
+    }
+    setJobClutter(stripped.clutter);
+    applyQuery(next);
+    borrowPresentation(type, borrowedView);
     leave(library); setSection(library);
-    setListStart({ allTypes: view === "threaded" && !content_type, counts: view === "counts" ? job.about.dimensions?.[0] : undefined, path: job.about.path });
+    setListStart(start);
   }
   function catalogChanged() {
     setFacetRevision(revision => revision + 1);
@@ -877,12 +1022,18 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
   const jobServices = useMemo(() => ({ ...listJobs, groupName: (id: DecimalId) => groups.data?.groups.find(group => group.group_id === id)?.group_name,
     onShowAll: () => navigateTo.current("jobs") }), [listJobs, groups.data]);
   const jobsError = "jobsError" in transfers && typeof transfers.jobsError === "string" ? transfers.jobsError : transfers.errors;
-  const menuServices = { ...actions, clicks, onOpenPart: openPart, onExportNzb: exportNzb, onBuildRule: buildRule, contentType: query.ast.content_type, onOpenFile: openFileAs, onOpenSet: openSetAs, onFilter: (expr: MemberExpr) => {
+  const menuServices = { ...actions, clicks, onOpenPart: openPart, onOpenPartInNewTab: openPartInNewTab, onExportNzb: exportNzb, onBuildRule: buildRule, contentType: query.ast.content_type, onOpenFile: openFileAs, onOpenSet: openSetAs, onFilter: (expr: MemberExpr) => {
     uncover();
     changeQuery({ ...query, ast: { ...query.ast, member_selector: withFilter(query.ast.member_selector, expr) } });
     if (!browsing) navigate("discover");
   } };
-  return <GroupNamesContext value={groupNames}><ListJobsProvider value={jobServices}><DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><RuleStartProvider value={buildRule}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><QueueSettingsContext value={qol}><AppShell section={section} onSectionChange={visit} opened={browsing ? openedHead() : undefined} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={listCounts.counts} countsState={listCounts.state}
+  return <GroupNamesContext value={groupNames}><ListJobsProvider value={jobServices}><DownloadLocationProvider client={client} enabled={autoLoad}><BackgroundWorkProvider value={services}><RuleStartProvider value={buildRule}><CategoryQuestionProvider value={questions.ask}><ItemMenusProvider services={menuServices}><QueueSettingsContext value={qol}><AppShell section={section} onSectionChange={visit}
+    workspaceTabs={<WorkspaceTabs tabs={tabs} activeId={activeTab.id} groups={groups.data?.groups ?? []} onSelect={setActiveTabId} onClose={closeTab} onCloseOthers={closeOtherTabs} onDuplicate={duplicateTabById} onNew={() => openSectionInNewTab(isBrowseSection(section) ? section : "discover")} canAdd={tabs.length < MAX_TABS} />}
+    onOpenSectionInNewTab={openSectionInNewTab}
+    onNewTab={() => openSectionInNewTab(isBrowseSection(section) ? section : "discover")}
+    onCloseActiveTab={tabs.length > 1 ? () => closeTab(activeTab.id) : undefined}
+    onCycleTab={tabs.length > 1 ? cycleTab : undefined}
+    opened={browsing ? openedHead() : undefined} appearance={appearance} onAppearanceChange={onAppearanceChange} contentTypeCounts={listCounts.counts} countsState={listCounts.state}
     providers={providers.data?.providers ?? null} providersError={providers.error} jobsError={jobsError} jobs={jobs} jobsAtUtc={transfers.jobsAtUtc} downloadPace={downloadPace} writingSecs={transfers.writingSecs} listJobs={listJobs.active} hiddenCount={hidden.data?.files.length ?? null} reviewCount={reviewCount}
     offlineMode={offline?.enabled} pauseAll={paused?.enabled}
     switchPending={pendingSwitch !== null} onSwitch={toggleSwitch} onAppearance={() => settings("Appearance")} onClickSettings={() => settings("Browsing")}
@@ -938,19 +1089,36 @@ function Workspace({ source, autoLoad, onExpired, signOut, signingOut, appearanc
       initialSelection={selected} onSelectionChange={(_, ids) => setSelection({ snapshot, ids })} />}
     {section === "groups" && <NewsgroupsView {...{ onGroupRemoved: refreshGroups }} client={client} groups={groups.data?.groups ?? null} providers={providers.data?.providers ?? null} jobs={jobs} onSettings={settings}
       error={[groups.error, providers.error].filter(Boolean).join(" ")} refresh={() => { void groups.refresh(); void providers.refresh(); }}
-      initialGroup={groupDraft} initialProvider={groupProvider} onStatus={setStatus} onUndoNotice={onUndoNotice} onJobChanged={transfers.refresh} onBrowse={id => browseScope({ scope: "group", value: id })} onProviders={beginProviderSetup}
+      initialGroup={groupDraft} initialProvider={groupProvider} onStatus={setStatus} onUndoNotice={onUndoNotice} onJobChanged={transfers.refresh} onBrowse={id => browseScope({ scope: "group", value: id })} onBrowseNewTab={id => browseScopeInNewTab({ scope: "group", value: id })} onProviders={beginProviderSetup}
       jobsError={transfers.jobsError} jobsStale={transfers.jobsStale} jobsBusy={transfers.busy} reconcileJob={transfers.reconcileJob} focusJob={focusJob} />}
     {section === "saved" && <SavedViewsPanel {...threadPreferences} {...{client, query, presentation, contentTypeCounts}} onLoad={(ast, layout, threadConfig?: string | ThreadLevelSpec[] | null, phrase = "") => {
       const levels = readThreadLevels(threadConfig);
       if (levels) threadPreferences.onThreadLevelsChange(levels);
       changeQuery({ ast: { ...ast, page_size: savedViewPageSize(ast.page_size, pageSize) }, phrase, branch: null }); borrowPresentation(ast.content_type, layout); navigate("discover");
-    }} onJump={jump} watchRevision={watchRevision} onWatchesChanged={() => void refreshWatches()} onStatus={setStatus}
+    }} onLoadNewTab={(ast, layout, threadConfig?: string | ThreadLevelSpec[] | null, phrase = "") => {
+      const levels = readThreadLevels(threadConfig);
+      if (levels) threadPreferences.onThreadLevelsChange(levels);
+      openInNewTab({
+        section: "discover",
+        query: { ast: { ...ast, page_size: savedViewPageSize(ast.page_size, pageSize) }, phrase, branch: null, ...(baseQuery.collapse_archives && { collapse_archives: true }) },
+        borrowedViews: layout ? { [ast.content_type]: layout } : {},
+        jobClutter: null,
+        inspectorOpen: false,
+        item: null,
+        selection: null,
+        listStart: undefined,
+        customTitle: undefined,
+      });
+    }} onJump={jump} onJumpNewTab={bookmark => {
+      if (bookmark.target_kind === "set") browseScopeInNewTab({ scope: "set", value: bookmark.target_id });
+      else void jump(bookmark);
+    }} watchRevision={watchRevision} onWatchesChanged={() => void refreshWatches()} onStatus={setStatus}
       onOpenFile={id => void openFile(id)} />}
     {section === "downloads" && <TransfersView client={client} tab={transferTab}
       setTab={tab => { setFocusJob(null); setTransferTab(tab); }} inventory={transfers} figures={downloadFigures} nzbIntake={nzbIntake} focusJob={focusJob}
       selectedFileIds={query.ast.projection === "files" ? [...selected] : []}
       onCatalogChanged={catalogChanged} onStatus={setStatus} onBrowseGroup={(id, type) => browseScope({ scope: "group", value: id }, type)} />}
-    {section === "jobs" && <JobsView work={background} client={client} onOpen={openListJob} onStatus={setStatus} onOpenFile={id => void openFile(id)}
+    {section === "jobs" && <JobsView work={background} client={client} onOpen={job => openListJob(job, false)} onOpenNewTab={job => openListJob(job, true)} onStatus={setStatus} onOpenFile={id => void openFile(id)}
       onSettings={() => { setSettingsTab("Automation"); navigate("settings"); }} />}
     {section === "rules" && <RulesReviewView key={ruleStart?.key} client={client} start={ruleStart?.start} desk={ruleDesk} onReturn={() => navigate("rules")} onChanged={catalogChanged} {...{hidden, onUndoNotice}} groups={groups.data?.groups} />}
     {section === "about" && <AboutView client={client} />}

@@ -3,7 +3,7 @@ import type { WorkspaceSection } from "./AppShell";
 import type { BrowseQuery } from "./BrowseQueryControls";
 import type { MenuAction, Submenu } from "./contextMenu";
 import { headingLabel, samePath, type WithinGroup } from "./grouping";
-import { GalleryIcon, GridIcon } from "./Icons";
+import { ExternalIcon, GalleryIcon, GridIcon } from "./Icons";
 
 /** One value that all files of a part share. Without a filter that names it, the server limits the list to it. */
 export interface PartStep extends ThreadPathSegment { label: string; predicate: MemberExpr | null }
@@ -31,6 +31,7 @@ export interface OpenedPart extends Pick<Part, "title" | "row" | "mixed"> {
   from: { query: BrowseQuery; view: Presentation; section: WorkspaceSection };
 }
 export type OpenPart = (part: Part, view: "grid" | "gallery", siblings?: readonly Part[]) => void;
+export type OpenPartInNewTab = (part: Part, view?: "grid" | "gallery", siblings?: readonly Part[]) => void;
 
 export const partsOf = (expr: MemberExpr | null | undefined): readonly MemberExpr[] => expr?.node === "and" ? expr.value : expr ? [expr] : [];
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -94,10 +95,17 @@ export function partsAround(at: number, headings: readonly GroupHeadingDto[]): P
 
 const VIEWS = [{ view: "grid", label: "Open in grid view", icon: GridIcon }, { view: "gallery", label: "Open in gallery view", icon: GalleryIcon }] as const;
 /** The menu entries that show a part on a page of its own. */
-export function openEntries(open: OpenPart | undefined, part: Part, siblings?: readonly Part[]): MenuAction[] {
-  return open ? VIEWS.map(({ view, label, icon }) => ({ label, icon, run: () => open(part, view, siblings) })) : [];
+export function openEntries(open: OpenPart | undefined, part: Part, siblings?: readonly Part[], openInNewTab?: OpenPartInNewTab): MenuAction[] {
+  return [
+    ...(openInNewTab ? [{ label: "Open in new tab", icon: ExternalIcon, run: () => openInNewTab(part, "grid", siblings) }] : []),
+    ...(open ? VIEWS.map(({ view, label, icon }) => ({ label, icon, run: () => open(part, view, siblings) })) : []),
+  ];
 }
 /** The same for a file, which is part of several. Each choice says what it opens. */
-export function openChoices(open: OpenPart | undefined, choices: readonly { label: string; part: Part }[]): Submenu[] {
-  return open && choices.length ? VIEWS.map(({ view, label, icon }) => ({ label, icon, entries: choices.map(({ label, part }) => ({ label, run: () => open(part, view) })) })) : [];
+export function openChoices(open: OpenPart | undefined, choices: readonly { label: string; part: Part }[], openInNewTab?: OpenPartInNewTab): Submenu[] {
+  if (!choices.length) return [];
+  return [
+    ...(openInNewTab ? [{ label: "Open in new tab", icon: ExternalIcon, entries: choices.map(({ label, part }) => ({ label, run: () => openInNewTab(part, "grid") })) }] : []),
+    ...(open ? VIEWS.map(({ view, label, icon }) => ({ label, icon, entries: choices.map(({ label, part }) => ({ label, run: () => open(part, view) })) })) : []),
+  ];
 }

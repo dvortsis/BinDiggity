@@ -126,7 +126,7 @@ function readPage(client: ApiClient, query: BrowseQuery, cursor: string | null, 
 type PageState = { identity: string; history: (string | null)[]; index: number };
 type ReadState = { identity: string; cursor: string | null; result: QueryResponse | null; loading: boolean; error: string | null };
 /** Lists that are kept after the reader left them, such as the one from before a filter. */
-const KEPT_LISTS = 6;
+const KEPT_LISTS = 12;
 const KEPT_ROWS = 200_000;
 /** What decides whether the rows of one list can stand in for another while that one is read. */
 const sameShape = (a: BrowseQuery, b: BrowseQuery) => a.ast.content_type === b.ast.content_type && a.ast.projection === b.ast.projection &&
@@ -256,7 +256,8 @@ export function useBrowsePage(client: ApiClient, query: BrowseQuery, onStatus: (
         if (ast.semantic_version !== CURRENT_SEMANTIC_VERSION) throw new Error("Unsupported saved query version.");
         let result = await firstPageRetries(() => request(cursor, cursor === null), cursor === null, () => active);
         // A selective filter over a huge newsgroup can examine many files before the first match.
-        for (let turn = 0; active && isEmpty(result) && (result.next_cursor || (grouped && result.pending)); turn++) {
+        // Narrowed flat searches also run as background list jobs returning pending: true with job_id.
+        for (let turn = 0; active && isEmpty(result) && (result.next_cursor || (grouped && result.pending) || (!grouped && result.pending && result.job_id !== undefined)); turn++) {
           if (result.pending && (grouped || !result.next_cursor)) await askAgain(turn);
           if (!active) return;
           latest.current.onStatus(grouped ? "Still grouping the files…" : "Still searching…");

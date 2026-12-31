@@ -1683,3 +1683,123 @@ fn tier_b_round_trip_preserves_alias_rows_and_partial_set_number_index() {
     drop(root);
     let _ = std::fs::remove_dir_all(base);
 }
+
+#[test]
+fn quick_preview_files_bounds_orders_newest_and_respects_policy() {
+    let (fx, _, _) = catalog(6);
+    let cat = &fx.catalog;
+    let query = ast(QueryScope::FollowedGroups, vec![], 50);
+    let (meta, rows, has_more) = cat
+        .quick_preview_files(request(&query), None, &[], 3)
+        .unwrap();
+    assert!(meta.catalog_revision >= 1);
+    assert_eq!(rows.len(), 3);
+    assert!(has_more);
+    // Newest-first ordering across returned preview rows.
+    for pair in rows.windows(2) {
+        assert!(pair[0].post_date_utc >= pair[1].post_date_utc);
+    }
+    // Hiding the top file removes it from quick preview cleanly.
+    let hidden_id = rows[0].file_id;
+    PolicyEngine(cat)
+        .create_rule("hide", "logical_file", Some(hidden_id.get()), None)
+        .unwrap();
+    let (_, after, _) = cat
+        .quick_preview_files(request(&query), None, &[], 3)
+        .unwrap();
+    assert!(!after.iter().any(|r| r.file_id == hidden_id));
+    // Clamp limit to at most 12 even if a caller passes 999.
+    let (_, clamped, has_more_clamped) = cat
+        .quick_preview_files(request(&query), None, &[], 999)
+        .unwrap();
+    assert_eq!(clamped.len(), 5);
+    assert!(!has_more_clamped);
+    fx.cleanup();
+}
+
+#[test]
+fn dict_rejects_selector_prunes_and_matches_sql_for_boolean_exprs() {
+    let (fx, _, _) = catalog(60);
+    let cat = &fx.catalog;
+    // Build index blocks so dictionary rejection runs over real packed blocks.
+    cat.file_index
+        .opt_flags
+        .parallel_reduction
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut query = ast(QueryScope::FollowedGroups, vec![], 100);
+    // Guaranteed non-matching sender inside And -> rejected cleanly with zero rows.
+    query.member_selector = Some(MemberExpr::And(vec![MemberExpr::Leaf(
+        FieldPredicate::Eq {
+            field: AttributeKey::Sender,
+            value: "nobody@nowhere.invalid".into(),
+        },
+    )]));
+    let page_miss = cat
+        .browse_files(
+            request(&query),
+            super::super::browse::AggregateWait::default(),
+        )
+        .unwrap();
+    assert!(page_miss.items.is_empty());
+
+    // Or with one impossible branch and one matching branch must NOT false-reject.
+    query.member_selector = Some(MemberExpr::Or(vec![
+        MemberExpr::Leaf(FieldPredicate::Eq {
+            field: AttributeKey::Sender,
+            value: "nobody@nowhere.invalid".into(),
+        }),
+        MemberExpr::Leaf(FieldPredicate::Eq {
+            field: AttributeKey::Extension,
+            value: "jpg".into(),
+        }),
+    ]));
+    let page_or = cat
+        .browse_files(
+            request(&query),
+            super::super::browse::AggregateWait::default(),
+        )
+        .unwrap();
+    assert!(!page_or.items.is_empty());
+
+    // Not(impossible) must NOT false-reject.
+    query.member_selector = Some(MemberExpr::Not(Box::new(MemberExpr::Leaf(
+        FieldPredicate::Eq {
+            field: AttributeKey::Sender,
+            value: "nobody@nowhere.invalid".into(),
+        },
+    ))));
+    let page_not = cat
+        .browse_files(
+            request(&query),
+            super::super::browse::AggregateWait::default(),
+        )
+        .unwrap();
+    assert_eq!(page_not.items.len(), 60);
+    fx.cleanup();
+}
+
+#[test]
+fn thread_download_wildcard_start_assigns_origin_to_all_files() {
+    use super::super::threaded::{DownloadStart, ThreadDownload};
+
+    let (fx, _, _) = catalog(4);
+    let cat = &fx.catalog;
+    let thread = ThreadDownload {
+        scope: QueryScope::FollowedGroups,
+        evaluated_at_utc_secs: 0,
+        timezone_offset_secs: 0,
+        levels: vec![ThreadGroupKey::Sender, ThreadGroupKey::Extension],
+        starts: vec![DownloadStart {
+            files: vec![],
+            at: 0,
+            label: Some("alice".into()),
+        }],
+    };
+    let ids = vec![FileId(1), FileId(2), FileId(3), FileId(4)];
+    let folders = thread.folders(cat, &ids).unwrap();
+    assert_eq!(folders.len(), 4);
+    for folder in folders {
+        assert_eq!(folder.first().map(String::as_str), Some("alice"));
+    }
+    fx.cleanup();
+}

@@ -25,7 +25,7 @@ function newText({ new_since_reviewed_count: count }: VirtualScopeDto): string {
     : count ? count.toLocaleString() + " new since you last looked" : "Nothing new";
 }
 
-export function SavedViewsPanel({ client, query, presentation, threadLevels, onLoad, onJump, watchRevision = 0, onWatchesChanged = () => {}, onOpenFile, onStatus = () => {} }: {
+export function SavedViewsPanel({ client, query, presentation, threadLevels, onLoad, onLoadNewTab, onJump, onJumpNewTab, watchRevision = 0, onWatchesChanged = () => {}, onOpenFile, onStatus = () => {} }: {
   watchRevision?: number;
   onWatchesChanged?: () => void;
   onOpenFile?: (id: DecimalId) => void;
@@ -36,7 +36,9 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
   contentTypeCounts?: Partial<Record<ContentType, number>>;
   /** A collection keeps no view of its own. */
   onLoad: (ast: QueryAst, presentation: Presentation | undefined, threadConfig?: string | ThreadLevelSpec[] | null, phrase?: string) => void;
+  onLoadNewTab?: (ast: QueryAst, presentation: Presentation | undefined, threadConfig?: string | ThreadLevelSpec[] | null, phrase?: string) => void;
   onJump: (bookmark: BookmarkDto) => void;
+  onJumpNewTab?: (bookmark: BookmarkDto) => void;
 }) {
   const searches = useResource(() => inventoryResponse(client.listSavedSearches(), "searches"));
   const bookmarks = useResource(() => inventoryResponse(client.listBookmarks(), "bookmarks"));
@@ -59,8 +61,9 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
   const saveDisabled = op.busy || !title || !!blocked || (kind === "search" ? !searches.data : kind === "collection" && !scopes.data);
   const saveWhy = blocked || !title && "Enter a name first";
 
-  function load(json: string, phrase?: string | null, layout?: string, threadConfig?: string | null) {
-    void op.run(async () => onLoad(readSavedQuery(json), layout === undefined || Object.hasOwn(VIEW_LABELS, layout) ? layout as Presentation | undefined : "grid", threadConfig ?? null, phrase ?? ""));
+  function load(json: string, phrase?: string | null, layout?: string, threadConfig?: string | null, inNewTab = false) {
+    const handler = inNewTab && onLoadNewTab ? onLoadNewTab : onLoad;
+    void op.run(async () => handler(readSavedQuery(json), layout === undefined || Object.hasOwn(VIEW_LABELS, layout) ? layout as Presentation | undefined : "grid", threadConfig ?? null, phrase ?? ""));
   }
   function save() {
     return op.run(async () => {
@@ -97,6 +100,7 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
       <ul className="member-list">{searches.data?.searches.map(s => <li key={s.search_id} className="inventory-row">
         <div className="grow"><strong>{s.name}</strong><small>{humanizeKey(s.presentation)} view</small></div>
         <div className="row-actions"><button type="button" disabled={op.busy} aria-label={`Open saved search ${s.name}`} onClick={() => load(s.query_ast_json, s.search_phrase, s.presentation, s.thread_config_json)}>Open</button>
+        {onLoadNewTab && <button type="button" className="quiet-btn" disabled={op.busy} aria-label={`Open saved search ${s.name} in new tab`} onClick={() => load(s.query_ast_json, s.search_phrase, s.presentation, s.thread_config_json, true)}>New tab</button>}
         <ConfirmButton variant="quiet" ariaLabel={`Delete saved search ${s.name}`} label="Delete" target={String(s.search_id)}
           disabled={op.busy} description={`Delete the saved search “${s.name}”?`}
           onConfirm={() => op.run(async () => { await client.deleteSavedSearch(s.search_id); await searches.refresh(); })} /></div>
@@ -107,6 +111,7 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
       <ul className="member-list">{scopes.data?.scopes.map(s => <li key={s.scope_id} className="inventory-row">
         <div className="grow"><strong>{s.name}</strong><small>{newText(s)}</small></div>
         <div className="row-actions"><button type="button" disabled={op.busy} aria-label={`Open collection ${s.name}`} onClick={() => load(s.query_ast_json, s.search_phrase)}>Open</button>
+        {onLoadNewTab && <button type="button" className="quiet-btn" disabled={op.busy} aria-label={`Open collection ${s.name} in new tab`} onClick={() => load(s.query_ast_json, s.search_phrase, undefined, null, true)}>New tab</button>}
         {!!s.new_since_reviewed_count && <button type="button" className="quiet-btn" aria-label={`Mark ${s.name} reviewed`} disabled={op.busy} onClick={() => op.run(async () => {
           await client.markVirtualScopeReviewed(s.scope_id, s.counted_revision); await scopes.refresh();
         })}>Mark reviewed</button>}
@@ -124,6 +129,7 @@ export function SavedViewsPanel({ client, query, presentation, threadLevels, onL
       <ul className="member-list">{bookmarks.data?.bookmarks.map(b => <li key={b.bookmark_id} className="inventory-row">
         <div className="grow"><strong>{b.label}</strong><small>{b.target_kind === "set" ? "Set" : "File"}{b.note && " · " + b.note}</small></div>
         {editing?.bookmark_id !== b.bookmark_id && <div className="row-actions"><button type="button" disabled={op.busy} aria-label={`Open bookmark ${b.label}`} onClick={() => onJump(b)}>Open</button>
+        {onJumpNewTab && b.target_kind === "set" && <button type="button" className="quiet-btn" disabled={op.busy} aria-label={`Open bookmark ${b.label} in new tab`} onClick={() => onJumpNewTab(b)}>New tab</button>}
         <button type="button" className="quiet-btn" disabled={op.busy} aria-label={`Edit bookmark ${b.label}`} onClick={() => setEditing(b)}>Edit</button>
         <ConfirmButton variant="quiet" ariaLabel={`Delete bookmark ${b.label}`} label="Delete" target={String(b.bookmark_id)}
           disabled={op.busy} description={`Delete the bookmark “${b.label}”${b.note ? " and its note" : ""}? The ${b.target_kind} stays.`}

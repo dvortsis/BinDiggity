@@ -47,30 +47,38 @@ impl ThreadDownload {
             return Err(invalid());
         }
         let mut starts = HashMap::new();
-        for start in &self.starts {
+        let wildcard =
+            (self.starts.len() == 1 && self.starts[0].files.is_empty()).then_some(&self.starts[0]);
+        if let Some(start) = wildcard {
             if start.at >= self.levels.len() {
                 return Err(invalid());
             }
-            for &id in &start.files {
-                if starts.insert(id, start).is_some() {
+        } else {
+            for start in &self.starts {
+                if start.at >= self.levels.len() {
                     return Err(invalid());
                 }
+                for &id in &start.files {
+                    if starts.insert(id, start).is_some() {
+                        return Err(invalid());
+                    }
+                }
+            }
+            // Manifest creation can exclude hidden or blocked IDs. Only its members are queried.
+            if files.iter().any(|id| !starts.contains_key(id)) {
+                return Err(invalid());
             }
         }
-        // Manifest creation can exclude hidden or blocked IDs. Only its members are queried.
-        if files.iter().any(|id| !starts.contains_key(id)) {
-            return Err(invalid());
-        }
+        let start_of = |id: &FileId| wildcard.unwrap_or_else(|| starts[id]);
         let first = files
             .iter()
-            .map(|id| starts[id])
-            .map(|s| s.at + 1)
+            .map(|id| start_of(id).at + 1)
             .min()
             .ok_or_else(invalid)?;
         let keys = &self.levels[first..];
         let mut paths = HashMap::new();
         for &id in files {
-            paths.insert(id, starts[&id].label.iter().cloned().collect::<Vec<_>>());
+            paths.insert(id, start_of(&id).label.iter().cloned().collect::<Vec<_>>());
         }
         if !keys.is_empty() {
             catalog.with_reader(|db| {
@@ -110,7 +118,7 @@ impl ThreadDownload {
                 let mut collected = Vec::new();
                 while let Some(row) = rows.next().map_err(persistence)? {
                     let id = FileId(row.get(0).map_err(persistence)?);
-                    let first_used = starts[&id].at + 1 - first;
+                    let first_used = start_of(&id).at + 1 - first;
                     let mut values = Vec::with_capacity(keys.len());
                     for (i, key) in keys.iter().enumerate() {
                         let val = row.get::<_, Option<String>>(i + 1).map_err(persistence)?;
@@ -126,7 +134,7 @@ impl ThreadDownload {
                 }
                 for (id, values) in collected {
                     let path = paths.get_mut(&id).ok_or_else(invalid)?;
-                    let first_used = starts[&id].at + 1 - first;
+                    let first_used = start_of(&id).at + 1 - first;
                     for (i, (key, value)) in keys.iter().zip(values).enumerate().skip(first_used) {
                         let Some(value) = value else {
                             continue;

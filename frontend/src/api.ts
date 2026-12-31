@@ -437,6 +437,22 @@ export class ApiClient {
     }
   }
 
+  /** Fast bounded preview of a few newest files in a query or group. */
+  quickPreview(body: {
+    query: CatalogQuery & { collapse_archives?: boolean };
+    options?: GroupedListOptions;
+    group?: string[];
+    limit?: number;
+  }, signal?: AbortSignal): Promise<{ meta: QueryPublicationMeta; files: FileRowDto[]; has_more: boolean }> {
+    return this.request("POST", "/api/v1/query/quick-preview", {
+      ...body.query,
+      search_phrase: body.query.search_phrase || null,
+      options: body.options,
+      group: body.group ?? [],
+      limit: body.limit ?? 6,
+    }, signal);
+  }
+
   /** Which of up to 1,000 files the query matches. */
   matchFiles(payload: CatalogQuery, file_ids: readonly DecimalId[]):
     Promise<{ meta: QueryPublicationMeta; file_ids: DecimalId[] }> {
@@ -901,6 +917,22 @@ export class ApiClient {
 
   enqueueManifestDownload(manifestId: DecimalId, thread?: ThreadDownload): Promise<DownloadReceiptDto | HandedOver> {
     return this.request("POST", "/api/v1/downloads", { manifest_id: manifestId, thread });
+  }
+
+  enqueueQueryDownload(body: {
+    query: CatalogQuery;
+    options?: GroupedListOptions;
+    group?: string[];
+    thread?: ThreadDownload;
+    label?: string;
+    expected_catalog_revision?: number;
+    expected_policy_generation?: number;
+    expected_alias_generation?: number;
+  }): Promise<DownloadReceiptDto | HandedOver> {
+    return this.request("POST", "/api/v1/downloads", {
+      ...body,
+      query: { ...body.query, search_phrase: body.query.search_phrase || null },
+    });
   }
 
   getCacheStats(): Promise<CacheStatsDto> {

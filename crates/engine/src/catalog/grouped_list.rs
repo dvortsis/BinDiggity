@@ -1002,7 +1002,11 @@ impl SqliteCatalog {
             })?;
         let found = match found {
             Some(found) => Some(Found {
-                sizes_pending: self.sizes_pending(&spec, &meta, &key, &found.value.sizes)?,
+                sizes_pending: if options.levels.is_empty() {
+                    false
+                } else {
+                    self.sizes_pending(&spec, &meta, &key, &found.value.sizes)?
+                },
                 exact: found.meta.catalog_revision == meta.catalog_revision,
                 partial: false,
                 files: 0,
@@ -1010,7 +1014,18 @@ impl SqliteCatalog {
             }),
             None if look => {
                 let look = self.first_look(&key, |db| {
-                    let (files, complete) = spec.newest(db)?;
+                    let (files, complete) = if self.file_index.is_ready()
+                        && let Some(list) = spec.indexed(db, &self.file_index, false)?
+                    {
+                        let ids = list.sample_files(
+                            if cfg!(test) { 100 } else { 10_000 },
+                            Duration::from_millis(400),
+                        )?;
+                        let done = ids.len() < if cfg!(test) { 100 } else { 10_000 };
+                        (ids, done)
+                    } else {
+                        spec.newest(db)?
+                    };
                     let files = spec.among_with_aliases(db, &files)?;
                     let sizer = Sizer::brief(db, &self.posted_sizes);
                     let list = build(db, files, &options.levels, &req.ast.sort_keys, sizer)?;
@@ -1025,12 +1040,11 @@ impl SqliteCatalog {
                     .snapshot::<GroupedList>(&key, meta.catalog_revision)
                 {
                     Some(found) => Some(Found {
-                        sizes_pending: self.sizes_pending(
-                            &spec,
-                            &meta,
-                            &key,
-                            &found.value.sizes,
-                        )?,
+                        sizes_pending: if options.levels.is_empty() {
+                            false
+                        } else {
+                            self.sizes_pending(&spec, &meta, &key, &found.value.sizes)?
+                        },
                         exact: true,
                         partial: false,
                         files: 0,
@@ -1041,7 +1055,9 @@ impl SqliteCatalog {
                         exact: false,
                         partial: !look.complete,
                         files: size.files,
-                        sizes_pending: look.complete && !look.list.sizes.is_complete(),
+                        sizes_pending: !options.levels.is_empty()
+                            && look.complete
+                            && !look.list.sizes.is_complete(),
                     }),
                 }
             }
@@ -1200,6 +1216,108 @@ impl SqliteCatalog {
         Ok(ids.into_iter().map(FileId).collect())
     }
 
+    /// Fast, bounded preview of up to `limit` newest files in a query or group without
+    /// queueing behind slow full-grouping jobs.
+    pub fn quick_preview_files(
+        &self,
+        req: FileBrowseRequest<'_>,
+        options: Option<&GroupedOptions>,
+        group: &[String],
+        limit: usize,
+    ) -> Result<(QueryPublicationMeta, Vec<CatalogFileRow>, bool), ContractError> {
+        if let Some(opts) = options {
+            check(opts)?;
+        }
+        let limit = limit.clamp(1, 12);
+        let want = limit + 1;
+        let reader = self.checkout_reader()?;
+        let tx = reader.unchecked_transaction().map_err(persistence)?;
+        let (mut spec, size, meta) = self.browse_spec(&tx, &req)?;
+        let alias_gen = super::aliases::read_alias_generation(&tx)?;
+        if let Some(opts) = options {
+            self::limit(&mut spec, opts);
+        }
+
+        // Path A: reuse an already-cached grouped list for a specific heading path.
+        if let Some(opts) = options
+            && !group.is_empty()
+            && !opts.levels.is_empty()
+        {
+            let detail = format!("{:?}|{:?}|a={alias_gen}", opts.levels, req.ast.sort_keys);
+            let key = spec.key("grouped-list", &detail, meta.policy_generation);
+            if let Some(found) = self
+                .aggregates
+                .snapshot::<GroupedList>(&key, meta.catalog_revision)
+            {
+                let mut candidates = Vec::with_capacity(want * 2);
+                for section in &found.value.sections {
+                    if found.value.path(section, group.len() - 1) == group {
+                        for &id in &found.value.ids[section.start..section.end] {
+                            candidates.push(id);
+                            if candidates.len() >= want * 2 {
+                                break;
+                            }
+                        }
+                    }
+                    if candidates.len() >= want * 2 {
+                        break;
+                    }
+                }
+                let kept = spec.keep(&tx, &candidates)?;
+                let mut ids: Vec<i64> = candidates
+                    .into_iter()
+                    .filter(|id| kept.contains(id))
+                    .collect();
+                let has_more = ids.len() > limit;
+                ids.truncate(limit);
+                let items = file_rows(&tx, &ids)?;
+                return Ok((meta, items, has_more));
+            }
+        }
+
+        // Path B: FileIndex reverse early-exit scan (skips POSTED blobs, stops at `want`).
+        let budget = Duration::from_millis(1500);
+        if self.file_index.is_ready()
+            && let Some(list) = spec.indexed(&tx, &self.file_index, false)?
+        {
+            let mut ids = list.sample_files(want, budget)?;
+            let has_more = ids.len() > limit;
+            ids.truncate(limit);
+            let items = file_rows(&tx, &ids)?;
+            return Ok((meta, items, has_more));
+        }
+
+        // Path C: SQL fast fallback (few-senders index or newest-first walk).
+        let mut ids = if let Some(files) =
+            spec.few_with_dict(&tx, Some(&self.file_index.sender_dict))?
+        {
+            let (pop, source) = spec.among_with_aliases(&tx, &files)?;
+            let sql = format!(
+                "{} SELECT f.file_id FROM {source} f ORDER BY f.post_date_utc DESC, f.file_id DESC LIMIT {}",
+                pop.sql, want
+            );
+            tx.prepare(&sql)
+                .and_then(|mut q| {
+                    q.query_map(params_from_iter(&pop.args), |r| r.get(0))?
+                        .collect::<rusqlite::Result<Vec<i64>>>()
+                })
+                .map_err(persistence)?
+        } else {
+            let candidates = spec.candidates(&tx, true, Some(&self.file_index.sender_dict))?;
+            let walk = super::browse::Walk {
+                index: super::browse::WalkIndex::GroupDate,
+                descending: true,
+                nulls_first: false,
+            };
+            spec.walk(&tx, &size, &walk, candidates.as_ref(), None, want, budget)?
+                .ids
+        };
+        let has_more = ids.len() > limit;
+        ids.truncate(limit);
+        let items = file_rows(&tx, &ids)?;
+        Ok((meta, items, has_more))
+    }
+
     /// The files of one group in display order, for actions on the whole group. `None` while
     /// the list is still being made.
     pub fn grouped_files(
@@ -1288,19 +1406,24 @@ impl SqliteCatalog {
             let mut known_bytes = 0u64;
             let mut unknown_size_count = 0u64;
 
-            // If targeting a specific grouped-list heading path, resolve from the cached/built
-            // grouped list sections without the MAX_SET_FILES cap.
+            // If targeting a specific grouped-list heading path, wait cleanly while the grouped list
+            // is still building and then stream matching sections without the MAX_SET_FILES cap.
             if let Some(opts) = options
                 && !group.is_empty()
                 && !opts.levels.is_empty()
             {
-                let (spec_g, _, found) = self.grouped_list(&req, opts, false)?;
-                let Some(Found { list, .. }) = found else {
-                    return Err(ContractError::InvalidQuery(
-                        "grouped list is still being built; wait for it to finish and try again"
-                            .into(),
-                    ));
+                let list = loop {
+                    if should_stop() {
+                        return Err(ContractError::Persistence("selection cancelled".into()));
+                    }
+                    let (spec_g, _, found) = self.grouped_list(&req, opts, false)?;
+                    if let Some(Found { list, .. }) = found {
+                        break (spec_g, list);
+                    }
+                    on_progress(0, None);
+                    std::thread::sleep(Duration::from_millis(250));
                 };
+                let (spec_g, list) = list;
                 // grouped_files returns a capped Vec. Walk the cached sections directly
                 // and keep only one staging chunk, even when a heading spans sections.
                 let reader = self.checkout_reader()?;
@@ -1356,39 +1479,85 @@ impl SqliteCatalog {
             } else {
                 let reader = self.checkout_reader()?;
                 let tx = reader.unchecked_transaction().map_err(persistence)?;
-                let (pop, source) = spec.cheapest(&tx)?;
-                let sql = format!(
-                    "{} SELECT f.file_id, f.known_bytes FROM {source} f ORDER BY f.file_id",
-                    pop.sql
-                );
-                let mut stmt = tx.prepare(&sql).map_err(persistence)?;
-                let mut rows = stmt
-                    .query(params_from_iter(&pop.args))
-                    .map_err(persistence)?;
+                let mut streamed_from_index = false;
                 let mut batch: Vec<i64> = Vec::with_capacity(CHUNK);
-                while let Some(row) = rows.next().map_err(persistence)? {
-                    if should_stop() {
-                        return Err(ContractError::Persistence("selection cancelled".into()));
-                    }
-                    let id: i64 = row.get(0).map_err(persistence)?;
-                    let bytes: Option<i64> = row.get(1).map_err(persistence)?;
-                    hasher.update(&id.to_le_bytes());
-                    match bytes {
-                        Some(b) if b >= 0 => known_bytes = known_bytes.saturating_add(b as u64),
-                        _ => unknown_size_count += 1,
-                    }
-                    batch.push(id);
-                    if batch.len() >= CHUNK {
-                        let inserted = self.append_manifest_batch(manifest_id, &batch)?;
+                if self.file_index.is_ready()
+                    && let Some(list) = spec.indexed(&tx, &self.file_index, false)?
+                {
+                    streamed_from_index = true;
+                    let mut size_stmt = tx
+                        .prepare_cached("SELECT known_bytes FROM files WHERE file_id=?1")
+                        .map_err(persistence)?;
+                    let mut flush = |batch: &mut Vec<i64>| -> Result<(), ContractError> {
+                        if batch.is_empty() {
+                            return Ok(());
+                        }
+                        if should_stop() {
+                            return Err(ContractError::Persistence("selection cancelled".into()));
+                        }
+                        let inserted = self.append_manifest_batch(manifest_id, batch)?;
+                        for &id in batch.iter() {
+                            hasher.update(&id.to_le_bytes());
+                            let bytes: Option<i64> =
+                                size_stmt.query_row([id], |r| r.get(0)).ok().flatten();
+                            match bytes {
+                                Some(b) if b >= 0 => {
+                                    known_bytes = known_bytes.saturating_add(b as u64)
+                                }
+                                _ => unknown_size_count += 1,
+                            }
+                        }
                         total_files += inserted as u64;
                         batch.clear();
                         on_progress(total_files, None);
-                    }
+                        Ok(())
+                    };
+                    list.all_ids(|id| {
+                        if should_stop() {
+                            return Err(ContractError::Persistence("selection cancelled".into()));
+                        }
+                        batch.push(id);
+                        if batch.len() >= CHUNK {
+                            flush(&mut batch)?;
+                        }
+                        Ok(())
+                    })?;
+                    flush(&mut batch)?;
                 }
-                if !batch.is_empty() {
-                    let inserted = self.append_manifest_batch(manifest_id, &batch)?;
-                    total_files += inserted as u64;
-                    on_progress(total_files, None);
+                if !streamed_from_index {
+                    let (pop, source) = spec.cheapest(&tx)?;
+                    let sql = format!(
+                        "{} SELECT f.file_id, f.known_bytes FROM {source} f ORDER BY f.file_id",
+                        pop.sql
+                    );
+                    let mut stmt = tx.prepare(&sql).map_err(persistence)?;
+                    let mut rows = stmt
+                        .query(params_from_iter(&pop.args))
+                        .map_err(persistence)?;
+                    while let Some(row) = rows.next().map_err(persistence)? {
+                        if should_stop() {
+                            return Err(ContractError::Persistence("selection cancelled".into()));
+                        }
+                        let id: i64 = row.get(0).map_err(persistence)?;
+                        let bytes: Option<i64> = row.get(1).map_err(persistence)?;
+                        hasher.update(&id.to_le_bytes());
+                        match bytes {
+                            Some(b) if b >= 0 => known_bytes = known_bytes.saturating_add(b as u64),
+                            _ => unknown_size_count += 1,
+                        }
+                        batch.push(id);
+                        if batch.len() >= CHUNK {
+                            let inserted = self.append_manifest_batch(manifest_id, &batch)?;
+                            total_files += inserted as u64;
+                            batch.clear();
+                            on_progress(total_files, None);
+                        }
+                    }
+                    if !batch.is_empty() {
+                        let inserted = self.append_manifest_batch(manifest_id, &batch)?;
+                        total_files += inserted as u64;
+                        on_progress(total_files, None);
+                    }
                 }
             }
 

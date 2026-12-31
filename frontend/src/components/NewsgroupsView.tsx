@@ -7,7 +7,7 @@ import { GroupDirectory } from "./GroupDirectory";
 import { GroupPanel, type GroupTab } from "./GroupPanel";
 import { GROUP_DETAIL, GroupRow, type GroupDetail } from "./GroupRow";
 import { GroupRemoval, type RemovalChoice } from "./GroupRemoval";
-import { ArrowDownIcon, ArrowUpIcon, CalendarIcon, ChevronUpIcon, ClockIcon, CloseIcon, CompassIcon, PlayIcon, RefreshIcon, SlidersIcon, SortIcon, StopIcon, TrashIcon } from "./Icons";
+import { ArrowDownIcon, ArrowUpIcon, CalendarIcon, ChevronUpIcon, ClockIcon, CloseIcon, CompassIcon, ExternalIcon, PlayIcon, RefreshIcon, SlidersIcon, SortIcon, StopIcon, TrashIcon } from "./Icons";
 import { isDownloadJob, JobList } from "./JobList";
 import { PillSelect } from "./PillSelect";
 import { useStored } from "./stored";
@@ -40,6 +40,7 @@ interface Props {
   /** A provider that was just added, to find newsgroups on. */
   initialProvider?: DecimalId;
   onBrowse: (id: DecimalId) => void;
+  onBrowseNewTab?: (id: DecimalId) => void;
   onProviders: () => void;
   onSettings: (tab: "Automation" | "Storage") => void;
 }
@@ -56,7 +57,7 @@ const SORTS = { order: "Crawl order", name: "Name", files: "Most files" } as con
 type Sort = keyof typeof SORTS;
 const noop = () => {};
 
-export function NewsgroupsView({ client, providers, groups: listed, jobs, error, refresh, onJobChanged, jobsError = "", jobsStale = false, jobsBusy = false, reconcileJob = noop, focusJob = null, initialGroup = "", initialProvider, onBrowse, onProviders, onSettings, onGroupRemoved, onStatus, onUndoNotice }: Props) {
+export function NewsgroupsView({ client, providers, groups: listed, jobs, error, refresh, onJobChanged, jobsError = "", jobsStale = false, jobsBusy = false, reconcileJob = noop, focusJob = null, initialGroup = "", initialProvider, onBrowse, onBrowseNewTab, onProviders, onSettings, onGroupRemoved, onStatus, onUndoNotice }: Props) {
   const [tab, setTab] = useState<Tab>(initialProvider ? "directory" : focusJob ? "crawls" : "catalog");
   useEffect(() => { if (focusJob) setTab("crawls"); }, [focusJob]);
   const id = useId();
@@ -254,6 +255,7 @@ export function NewsgroupsView({ client, providers, groups: listed, jobs, error,
           const settings = () => setOpen(shown ? null : { name: g.group_name, tab: "Settings" });
           return <li key={g.group_id} className="group-item" data-open={!!shown || undefined} onContextMenu={event => openMenu(event, () => [
             { label: "Browse", icon: CompassIcon, run: () => onBrowse(g.group_id) },
+            onBrowseNewTab && { label: "Browse in new tab", icon: ExternalIcon, run: () => onBrowseNewTab(g.group_id) },
             (state.active || active.length > 0) && { label: state.active ? "Stop" : "Start", icon: state.active ? StopIcon : PlayIcon, disabled: toggling.has(g.group_id), run: () => toggle(g, state.active) },
             state.failed.length > 0 && { label: "Try the failed crawl again", icon: RefreshIcon, run: () => retry(g) },
             { label: "Settings", icon: SlidersIcon, checked: shown?.tab === "Settings", run: () => setOpen({ name: g.group_name, tab: "Settings" }) },

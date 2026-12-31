@@ -172,6 +172,7 @@ it("mounts photo loaders only with threaded thumbnails enabled and remembers the
   const pref = "bindiggity.threadedThumbnails";
   localStorage.removeItem(pref);
   const url = vi.spyOn(client, "thumbnailUrl");
+  Object.defineProperty(client, "streamThumbnails", { value: undefined });
   const props = threadProps();
   const photos: ThreadNodesResponse = { ...leaves, files: [{ ...leaves.files[0], content_type: "photos", display_filename: "trip.jpg" }] };
   vi.spyOn(client, "queryThreadNodes").mockImplementation(async req => req.path.length ? photos : branches("sender", "alice"));

@@ -471,6 +471,7 @@ fn phase_five_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/v1/query/grouped", post(query_grouped))
         .route("/api/v1/senders", get(senders))
         .route("/api/v1/query/grouped/files", post(query_grouped_files))
+        .route("/api/v1/query/quick-preview", post(query_quick_preview))
         .route("/api/v1/query/thread-nodes", post(thread_nodes))
         .route("/api/v1/sets", post(create_set))
         .route("/api/v1/sets/{id}/add-members", post(add_set_members))
@@ -1986,6 +1987,81 @@ enum DownloadsRequest {
         #[serde(default)]
         repair: bool,
     },
+    FromQuery {
+        query: Box<QueryPayload>,
+        #[serde(default)]
+        options: Box<Option<GroupedOptions>>,
+        #[serde(default)]
+        group: Vec<String>,
+        #[serde(default)]
+        thread: Option<ThreadDownload>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        expected_catalog_revision: Option<i64>,
+        #[serde(default)]
+        expected_policy_generation: Option<i64>,
+        #[serde(default)]
+        expected_alias_generation: Option<i64>,
+    },
+}
+
+fn stream_manifest_downloads(
+    s: &Arc<AppState>,
+    work: &Work,
+    manifest_id: i64,
+    expected_total: Option<u64>,
+    thread: Option<&ThreadDownload>,
+    runtime: Option<&tokio::runtime::Handle>,
+) -> Result<Value, ApiError> {
+    const BATCH: usize = 5_000;
+    let mut after = 0i64;
+    let mut summary = DownloadSummary::new(expected_total, MAX_RETURNED_ITEMS);
+    let mut stopped = false;
+    work.report(s, 0, expected_total);
+    loop {
+        if work.is_stopped() {
+            stopped = true;
+            break;
+        }
+        let files = s
+            .catalog
+            .list_selection_manifest_items_after(manifest_id, after, BATCH)?;
+        if files.is_empty() {
+            if summary.done == 0 {
+                return Err(ApiError::Missing("empty or unknown manifest"));
+            }
+            if expected_total.is_none() {
+                work.report(s, summary.done, Some(summary.done));
+            }
+            break;
+        }
+        after = files.last().unwrap().get();
+        let requests: Vec<DownloadRequest> = files
+            .into_iter()
+            .map(|file_id| DownloadRequest {
+                file_id,
+                dest_rel_path: None,
+                repair: false,
+            })
+            .collect();
+        let prepared = with_destinations(s, requests, thread, || !work.is_stopped())?;
+        if let Some(runtime) = runtime {
+            let root = root(s)?;
+            for request in prepared {
+                if work.is_stopped() {
+                    break;
+                }
+                if let Some(path) = runtime.block_on(publish_offline_file(s, &root, &request))? {
+                    summary.existing(request.file_id, path);
+                }
+                summary.advance(1, |done, total| work.report(s, done, total));
+            }
+        } else {
+            enqueue_download_batch(s, &prepared, 0, work, &mut summary)?;
+        }
+    }
+    Ok(summary.manifest_result(stopped))
 }
 
 async fn downloads_enqueue_handler(
@@ -2026,6 +2102,8 @@ async fn downloads_enqueue_handler(
         } => {
             // Stream large manifests in keyset batches inside the queued worker so >100k
             // manifests never allocate a giant Vec synchronously on the HTTP thread.
+            // Online manifests still in 'building' wait in the background worker;
+            // offline mode keeps upfront readiness validation before queueing.
             let status = match state.catalog.manifest_status(manifest_id.get()) {
                 Ok(Some(status)) => status,
                 Ok(None) => {
@@ -2037,14 +2115,14 @@ async fn downloads_enqueue_handler(
                 }
                 Err(err) => return contract_err_response(err),
             };
-            if status.state != "ready" {
+            if status.state != "ready" && (offline || status.state != "building") {
                 return json_error(
                     StatusCode::CONFLICT,
                     "manifest_not_ready",
                     "selection manifest is not ready yet",
                 );
             }
-            if status.total_files == Some(0) {
+            if status.state == "ready" && status.total_files == Some(0) {
                 return json_error(
                     StatusCode::NOT_FOUND,
                     "manifest_not_found",
@@ -2062,63 +2140,44 @@ async fn downloads_enqueue_handler(
                     },
                 );
             }
-            let expected_total = status.total_files.map(|n| n.max(0) as u64);
             // The dedicated work thread has no current Tokio runtime of its own.
             let runtime = offline.then(tokio::runtime::Handle::current);
             let queue = move |s: &Arc<AppState>, work: &Work| -> Result<Value, ApiError> {
-                const BATCH: usize = 5_000;
-                let mut after = 0i64;
-                let mut summary = DownloadSummary::new(expected_total, MAX_RETURNED_ITEMS);
-                let mut stopped = false;
-                work.report(s, 0, expected_total);
-                loop {
+                let expected_total = loop {
                     if work.is_stopped() {
-                        stopped = true;
-                        break;
+                        return Ok(json!({ "stopped": true }));
                     }
-                    let files = s.catalog.list_selection_manifest_items_after(
-                        manifest_id.get(),
-                        after,
-                        BATCH,
-                    )?;
-                    if files.is_empty() {
-                        if summary.done == 0 {
-                            return Err(ApiError::Missing("empty or unknown manifest"));
-                        }
-                        if expected_total.is_none() {
-                            work.report(s, summary.done, Some(summary.done));
-                        }
-                        break;
-                    }
-                    after = files.last().unwrap().get();
-                    let requests: Vec<DownloadRequest> = files
-                        .into_iter()
-                        .map(|file_id| DownloadRequest {
-                            file_id,
-                            dest_rel_path: None,
-                            repair: false,
-                        })
-                        .collect();
-                    let prepared =
-                        with_destinations(s, requests, thread.as_ref(), || !work.is_stopped())?;
-                    if let Some(runtime) = &runtime {
-                        let root = root(s)?;
-                        for request in prepared {
-                            if work.is_stopped() {
-                                break;
+                    let current = s
+                        .catalog
+                        .manifest_status(manifest_id.get())?
+                        .ok_or(ApiError::Missing("empty or unknown manifest"))?;
+                    match current.state.as_str() {
+                        "ready" => {
+                            if current.total_files == Some(0) {
+                                return Err(ApiError::Missing("empty or unknown manifest"));
                             }
-                            if let Some(path) =
-                                runtime.block_on(publish_offline_file(s, &root, &request))?
-                            {
-                                summary.existing(request.file_id, path);
-                            }
-                            summary.advance(1, |done, total| work.report(s, done, total));
+                            break current.total_files.map(|n| n.max(0) as u64);
                         }
-                    } else {
-                        enqueue_download_batch(s, &prepared, 0, work, &mut summary)?;
+                        "building" => {
+                            work.report(s, current.progress_done.max(0) as u64, None);
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                        }
+                        _ => {
+                            return Err(ApiError::Contract(ContractError::InvalidQuery(format!(
+                                "selection manifest ended in state {}",
+                                current.state
+                            ))));
+                        }
                     }
-                }
-                Ok(summary.manifest_result(stopped))
+                };
+                stream_manifest_downloads(
+                    s,
+                    work,
+                    manifest_id.get(),
+                    expected_total,
+                    thread.as_ref(),
+                    runtime.as_ref(),
+                )
             };
             return work::run(
                 &state,
@@ -2129,6 +2188,65 @@ async fn downloads_enqueue_handler(
                 },
                 Kind::QueueDownloads,
                 None,
+                queue,
+            )
+            .await
+            .unwrap_or_else(IntoResponse::into_response);
+        }
+        DownloadsRequest::FromQuery {
+            query,
+            options,
+            group,
+            thread,
+            label,
+            expected_catalog_revision,
+            expected_policy_generation,
+            expected_alias_generation,
+        } => {
+            let runtime = offline.then(tokio::runtime::Handle::current);
+            let work_label = label.clone();
+            let queue = move |s: &Arc<AppState>, work: &Work| -> Result<Value, ApiError> {
+                let req = FileBrowseRequest {
+                    cursor: None,
+                    ..query.request()
+                };
+                let built = s.catalog.build_selection_manifest_from_query(
+                    "download_matching",
+                    req,
+                    options.as_ref().as_ref(),
+                    &group,
+                    expected_catalog_revision,
+                    expected_policy_generation,
+                    expected_alias_generation,
+                    || work.is_stopped(),
+                    |done, total| work.report(s, done, total),
+                )?;
+                if built.total_files == 0 {
+                    return Ok(json!({
+                        "jobs": [],
+                        "total_files": 0,
+                        "already_downloaded": 0,
+                        "missing_files": 0,
+                    }));
+                }
+                stream_manifest_downloads(
+                    s,
+                    work,
+                    built.manifest_id,
+                    Some(built.total_files),
+                    thread.as_ref(),
+                    runtime.as_ref(),
+                )
+            };
+            return work::run(
+                &state,
+                if offline {
+                    StatusCode::OK
+                } else {
+                    StatusCode::CREATED
+                },
+                Kind::QueueDownloads,
+                work_label,
                 queue,
             )
             .await
@@ -3753,6 +3871,48 @@ async fn query_grouped(
             "hierarchy": [],
         }))
     })?))
+}
+
+#[derive(Deserialize)]
+struct QuickPreviewRequest {
+    #[serde(flatten)]
+    query: QueryPayload,
+    #[serde(default)]
+    options: Option<GroupedOptions>,
+    #[serde(default)]
+    group: Vec<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Fast, bounded preview of a few newest files in a query or group.
+async fn query_quick_preview(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<QuickPreviewRequest>,
+) -> ApiResult {
+    off_the_runtime(move || {
+        let collapse_archives = req.query.collapse_archives();
+        let request = FileBrowseRequest {
+            cursor: None,
+            ..req.query.request()
+        };
+        let (meta, rows, has_more) = s.catalog.quick_preview_files(
+            request,
+            req.options.as_ref(),
+            &req.group,
+            req.limit.unwrap_or(6),
+        )?;
+        let mut items: Vec<Value> = rows.iter().map(serialize_file_row).collect();
+        if collapse_archives {
+            items = collapse_archive_json_rows(items);
+        }
+        Ok(json_ok(json!({
+            "meta": meta,
+            "files": items,
+            "has_more": has_more,
+        })))
+    })
+    .await
 }
 
 /// The files of one group, for actions on all of them.

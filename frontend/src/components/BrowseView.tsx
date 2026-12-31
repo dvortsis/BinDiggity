@@ -9,19 +9,20 @@ import { countLabel, policyKey, totalLabel, rowKey, resolveSelectionFiles, useBr
 import { downloadStatus, QUEUING, ArchiveToggle, FileProblems, FileTypeIcon, fileName, PhotoThumbnail, relativeAge, useOperation } from "./FileDetails";
 import { VideoStill } from "./VideoStill";
 import { loadInView } from "./inView";
-import { askAgain, takeTurns } from "../turns";
+import { takeTurns } from "../turns";
 import { hasPictures, isListThumbnails, LIST_THUMBNAILS, type ListThumbnails } from "./listThumbnails";
 import { checkResult } from "./ContentChecks";
 import { ConfirmButton } from "./ConfirmButton";
 import { DEFAULT_CLICKS, type ClickActions, type FileClick, type SetClick } from "./clickActions";
 import { openMenu, openMenuBelow, usePageMenu } from "./contextMenu";
-import { filesOfGroup, headingLabel, isGrouped, segments } from "./grouping";
+import { filesOfGroup, groupedOptions, headingLabel, isGrouped, segments } from "./grouping";
 import { threadDownload, type ThreadOrigin } from "./threadRows";
 import { filesOfBranch, headingKey, headingMarks, knownGroups, MarkBox, shownFiles } from "./groupSelection";
 import { groupCopies, headingFacts, onlyGroup, useItemMenus } from "./itemMenus";
 import { selectionEntries } from "./selectionMenu";
 import { FolderIcon, FileIcon, LayersIcon, PlayIcon, InfoIcon, ImageIcon, VideoIcon, ArchiveIcon, CloseIcon,
-  ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, CheckCircleIcon, FilterIcon, DownloadIcon, MoreIcon, BookmarkIcon, NzbIcon } from "./Icons";
+  ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, CheckCircleIcon, FilterIcon, DownloadIcon, MoreIcon, BookmarkIcon, NzbIcon, PreviewIcon } from "./Icons";
+import { QuickPreviewDialog } from "./QuickPreviewDialog";
 import { refreshEntry, type ViewRefresh } from "./viewRefresh";
 import { collapseDuplicates, fileSize, StatusBadges, useFileStatuses } from "./FileEvidence";
 import { PresetDownloadDialog } from "./PresetDownloads";
@@ -126,25 +127,9 @@ type FrozenManifest = Omit<SelectionResponse, "digest_hex" | "meta"> & {
 };
 export type BranchManifest = FrozenManifest & { branchSelection: BranchSelection };
 
-/** The manifest response gives totals only. Thread destinations need the physical IDs,
- * so read the same branch in pages on confirmation (the group IDs endpoint caps at 100k). */
+/** The manifest response gives totals only. Server wildcard ThreadDownload preserves folder destinations without re-paging. */
 async function enqueueFrozen(client: ApiClient, manifest: FrozenManifest) {
-  let { thread } = manifest;
-  if (manifest.branchSelection) {
-    const { query, options, thread: destination } = manifest.branchSelection;
-    const ids = new Set<DecimalId>();
-    let cursor: string | null = null;
-    for (let turn = 0; ; turn++) {
-      const page = await client.queryGrouped({ ...query, ast: { ...query.ast, page_size: 5000 }, cursor }, options);
-      if (page.pending) { await askAgain(turn); continue; }
-      for (const row of page.items) if ("file_id" in row) ids.add(row.file_id);
-      if (!page.next_cursor) break;
-      if (cursor === page.next_cursor) throw new Error("The branch did not advance. Try again.");
-      cursor = page.next_cursor;
-    }
-    if (ids.size !== manifest.count) throw new Error("The branch changed. Prepare the download again.");
-    thread = { ...destination, starts: [{ ...destination.starts[0], files: [...ids] }] };
-  }
+  const { thread } = manifest;
   const receipt = await (thread ? client.enqueueManifestDownload(manifest.manifest_id, thread) : client.enqueueManifestDownload(manifest.manifest_id));
   return isHandedOver(receipt) ? QUEUING : downloadStatus(receipt, `Queued ${plural(receipt.jobs.length, "download")}.`);
 }
@@ -392,6 +377,8 @@ function Results(props: BrowseViewProps & {
   const selectionProjection = presentation === "threaded" ? "files" : query.ast.projection;
   /** Groups whose files are being read for the selection, and whether they will be selected. */
   const [selecting, setSelecting] = useState<ReadonlyMap<string, boolean>>(new Map());
+  const pendingGroupQueries = useRef(new Map<string, { label: string; query: Parameters<ApiClient["queryGrouped"]>[0]; options: Parameters<ApiClient["queryGrouped"]>[1]; group: string[] }>());
+  const [previewHeading, setPreviewHeading] = useState<GroupHeadingDto | null>(null);
   const [selectError, setSelectError] = useState<string | null>(null);
   const latestTurn = useRef(new Map<string, number>());
   /** The selection may still change without the user, so nothing may act on it. */
@@ -557,9 +544,11 @@ function Results(props: BrowseViewProps & {
       return;
     }
     setSelecting(old => { const next = new Map(old); next.delete(key); if (!shown) next.set(key, on); return next; });
+    if (!on) pendingGroupQueries.current.delete(key);
     const turn = latestTurn.current.get(key) ?? 0;
     latestTurn.current.set(key, turn + 1);
     const apply = (ids: readonly DecimalId[]) => {
+      pendingGroupQueries.current.delete(key);
       if (on && origin) for (const id of ids) origins.set(id, origin);
       known.set(key, ids); setSelectError(null);
       setSelected(old => merge(old, ids, on)); setNotice(null); props.onManifest(null);
@@ -573,16 +562,41 @@ function Results(props: BrowseViewProps & {
       setSelectError(message);
       // The message above the list can be far away from the group.
       props.onStatus(message);
-    }).finally(() => { if (current()) setSelecting(old => { const next = new Map(old); next.delete(key); return next; }); });
+    }).finally(() => { if (current()) { pendingGroupQueries.current.delete(key); setSelecting(old => { const next = new Map(old); next.delete(key); return next; }); } });
   }
   function selectHeading(heading: GroupHeadingDto, on: boolean) {
+    const key = headingKey(heading);
+    if (on) {
+      pendingGroupQueries.current.set(key, { label: headingLabel(heading), query: catalogQuery(query), options: groupedOptions(query), group: heading.path });
+    } else {
+      pendingGroupQueries.current.delete(key);
+    }
     const representatives = shownFiles(result!, result!.headings!.indexOf(heading));
     const archives = new Map(result!.items.flatMap(row => "file_id" in row && row.collapsed_archive
       ? [[row.file_id, memberIdsOf(row)] as const] : []));
     const shown = [...new Set(representatives.flatMap(id => archives.get(id) ?? [id]))];
     // While the groups are still being counted, a group has more files than its heading says.
     const complete = !result!.pending && shown.length >= heading.file_count;
-    selectGroup(headingKey(heading), heading.file_count, complete ? shown : null, () => filesOfGroup(client, query, heading.path, result!.headings), on);
+    selectGroup(key, heading.file_count, complete ? shown : null, () => filesOfGroup(client, query, heading.path, result!.headings), on);
+  }
+  async function queueGroupDownload(heading: GroupHeadingDto) {
+    const label = headingLabel(heading);
+    const req = catalogQuery(query);
+    if (typeof client.enqueueQueryDownload === "function") {
+      const receipt = await client.enqueueQueryDownload({
+        query: req, options: groupedOptions(query), group: heading.path, label,
+        expected_policy_generation: result?.meta.policy_generation,
+      });
+      props.onStatus(isHandedOver(receipt) ? `Queued download for “${label}” in Jobs.` : downloadStatus(receipt, `Queued ${plural(receipt.jobs.length, "download")} for ${label}.`));
+      props.onRefresh();
+      return;
+    }
+    const ids = await filesOfGroup(client, query, heading.path, result?.headings);
+    if (!ids.length) throw new Error("No files match the group.");
+    const { manifest_id } = await client.createSelection("download_matching", ids);
+    const receipt = await client.enqueueManifestDownload(manifest_id);
+    props.onStatus(isHandedOver(receipt) ? QUEUING : downloadStatus(receipt, `Queued ${plural(receipt.jobs.length, "download")} for ${label}.`));
+    props.onRefresh();
   }
   useEffect(() => {
     function escape(event: globalThis.KeyboardEvent) {
@@ -705,9 +719,11 @@ function Results(props: BrowseViewProps & {
     const all = marks?.get(headingKey(heading)) === "all";
     const found = headingPart(heading, result?.headings ?? []);
     menus.facts(event, headingFacts(heading, sample), label, [
-      ...(found ? openEntries(menus.openPart, found.part, found.siblings) : []), "separator",
+      heading.file_count > 0 && typeof client.quickPreview === "function" && { label: "Quick preview", icon: PreviewIcon, run: () => setPreviewHeading(heading) },
+      ...(found ? openEntries(menus.openPart, found.part, found.siblings, menus.openPartInNewTab) : []), "separator",
       heading.set_id !== null && { label: "Show the set in the preview pane", icon: InfoIcon, run: () => props.onInspectSet(heading.set_id!) },
       !heading.single && { label: "Show only this group", icon: FilterIcon, run: () => props.onQueryChange(onlyGroup(query, heading, result?.headings ?? [])) },
+      heading.file_count > 0 && { label: "Download group", icon: DownloadIcon, run: () => void aside(() => queueGroupDownload(heading)) },
       { label: all ? `Deselect ${files}` : `Select ${files}`, icon: all ? CloseIcon : CheckCircleIcon, disabled: busy, run: () => selectHeading(heading, !all) },
       heading.set_id === null && menus.collect && { label: "Make a set of these files…", icon: LayersIcon,
         run: () => menus.collect!({ files: read, count: heading.file_count, title: heading.single || heading.value === null ? "" : heading.key === "subject_pattern" ? suggestedName(heading.value) : label }) },
@@ -884,7 +900,29 @@ function Results(props: BrowseViewProps & {
     {presentation === "threaded" ? <ThreadedBrowseView {...props} busy={busy || checking} selecting={selecting} selected={selectedIds} onToggle={toggle} known={known}
       collapseArchives={props.collapseArchives}
       onDownloadBranch={(path, count, origin) => {
-        if (count > MOST_FILES && typeof client.createSelectionFromQuery === "function") {
+        if (typeof client.enqueueQueryDownload === "function") {
+          void aside(async () => {
+            const request = catalogQuery(query), { ast } = request;
+            const within = [...segments(query.within), ...path];
+            const named = within.find(part => part.key === "content_type")?.value;
+            const types = props.allTypes ? contentTypes.filter(type => !named || type === named) : [ast.content_type];
+            const thread = threadDownload(ast, props.threadLevels ?? DEFAULT_THREAD_LEVELS, [], new Map());
+            thread.starts.push({ ...origin, files: [] });
+            const options = { levels: [], within, evaluated_at_utc_secs: ast.evaluated_at_utc_secs, timezone_offset_secs: ast.timezone_offset_secs };
+            await Promise.all(types.map(async content_type => {
+              const label = (origin.label ?? "Branch") + (types.length > 1 ? ` · ${TYPE_NAMES[content_type]}` : "");
+              const receipt = await client.enqueueQueryDownload({
+                query: { ...request, ast: { ...ast, content_type, projection: "files", set_gate: null } },
+                options, thread, label,
+                expected_policy_generation: result?.meta.policy_generation,
+              });
+              props.onStatus(isHandedOver(receipt)
+                ? `Queued download for “${label}” in Jobs.`
+                : downloadStatus(receipt, `Queued ${plural(receipt.jobs.length, "download")} for ${label}.`));
+            }));
+            props.onRefresh();
+          });
+        } else if (count > MOST_FILES && typeof client.createSelectionFromQuery === "function") {
           void aside(async () => {
             const request = catalogQuery(query), { ast } = request;
             const within = [...segments(query.within), ...path];
@@ -913,7 +951,22 @@ function Results(props: BrowseViewProps & {
         }
       }}
       onLeafOrigin={(id, origin) => origins.set(id, origin)}
-      onSelectBranch={(path, count, shown, on, origin) => selectGroup(JSON.stringify(path), count, shown, () => filesOfBranch(client, query, props.allTypes ? null : query.ast.content_type, path), on, origin)}
+      onSelectBranch={(path, count, shown, on, origin) => {
+        const key = JSON.stringify(path);
+        if (on && !shown) {
+          const request = catalogQuery(query);
+          const within = [...segments(query.within), ...path];
+          pendingGroupQueries.current.set(key, {
+            label: origin.label ?? "Branch",
+            query: request,
+            options: { levels: [], within, evaluated_at_utc_secs: request.ast.evaluated_at_utc_secs, timezone_offset_secs: request.ast.timezone_offset_secs },
+            group: [],
+          });
+        } else {
+          pendingGroupQueries.current.delete(key);
+        }
+        selectGroup(key, count, shown, () => filesOfBranch(client, query, props.allTypes ? null : query.ast.content_type, path), on, origin);
+      }}
       snapshot={policyKey(result?.meta)} /> : page.cancelled && !entries.length ? note : searching ? <>{doing && <div className="result-count"><Working since={since}>{doing}</Working></div>}{note}{job?.state !== "cancelled" && <WaitingRows rows={presentation === "details"} label="" />}</> : page.error ? <div className="browse-state">
       <img src="/branding/illustrations/08-connection-problem.webp" alt="" width="720" height="470" />
       <p role="alert">{page.error}</p><button type="button" className="primary-btn" onClick={page.retry}>Retry</button></div> :
@@ -966,6 +1019,21 @@ function Results(props: BrowseViewProps & {
         disabled={busy} onClick={clearSelection}><CloseIcon size={16} /></button>
       <strong className="bulk-count">{totalSelected.toLocaleString()} selected</strong>
       {selecting.size > 0 && <span className="muted" role="status">Selecting…</span>}
+      {selecting.size > 0 && pendingGroupQueries.current.size > 0 && typeof client.enqueueQueryDownload === "function" && <button type="button" className="primary-btn" onClick={() => void aside(async () => {
+        const pending = [...pendingGroupQueries.current.values()];
+        const resolved = [...selected, ...singletons];
+        clearSelection();
+        await Promise.all(pending.map(p => client.enqueueQueryDownload({
+          query: p.query, options: p.options, group: p.group, label: p.label,
+          expected_policy_generation: result?.meta.policy_generation,
+        })));
+        if (resolved.length) {
+          const { manifest_id } = await client.createSelection("download_matching", [...new Set(resolved)]);
+          await client.enqueueManifestDownload(manifest_id);
+        }
+        props.onStatus(`Queued download for ${plural(pending.length + (resolved.length ? 1 : 0), "selection")} in Jobs.`);
+        props.onRefresh();
+      })}>Queue in Jobs</button>}
       {checking && <><span className="muted" role="status">Checking the files…</span><button type="button" className="quiet-btn" onClick={dropQuestion}>Cancel</button></>}
       <button type="button" className="primary-btn" disabled={busy || unready || checking} {...off(unreadyWhy)} onClick={() => void aside(() => freeze("download_matching"))}><DownloadIcon size={16} />Download…</button>
       {selectionProjection === "files" && selected.length > 0 && typeof client.previewPreset === "function" && <button type="button" disabled={busy || unready} {...off(unreadyWhy)}
@@ -994,6 +1062,28 @@ function Results(props: BrowseViewProps & {
     {notice && <UndoToast {...notice} onDismiss={() => setNotice(null)} />}
     {presetFiles && <PresetDownloadDialog client={client} fileIds={presetFiles} onClose={() => setPresetFiles(null)}
       onManage={props.onManagePresets} onQueued={jobs => { props.onStatus(jobs ? `Queued ${jobs.length} download jobs.` : QUEUING); props.onRefresh(); }} />}
+    {previewHeading && (() => {
+      const found = headingPart(previewHeading, result?.headings ?? []);
+      return <QuickPreviewDialog
+        client={client}
+        title={headingLabel(previewHeading)}
+        subtitle={filesInGroup(previewHeading.file_count, result?.pending)}
+        totalCount={previewHeading.file_count}
+        showFileTypeIcons={props.showFileTypeIcons}
+        load={signal => client.quickPreview({
+          query: { ...catalogQuery(query), ...(props.collapseArchives ? { collapse_archives: true } : {}) },
+          options: groupedOptions(query),
+          group: previewHeading.path,
+          limit: 6,
+        }, signal)}
+        onOpenFile={(file, seq) => props.onPreview(file, seq)}
+        onOpenGrid={found && menus.openPart ? () => menus.openPart!(found.part, "grid", found.siblings) : undefined}
+        onOpenGallery={found && menus.openPart ? () => menus.openPart!(found.part, "gallery", found.siblings) : undefined}
+        onOpenNewTab={found && menus.openPartInNewTab ? () => menus.openPartInNewTab!(found.part, "grid", found.siblings) : undefined}
+        onDownload={previewHeading.file_count > 0 ? () => void aside(() => queueGroupDownload(previewHeading)) : undefined}
+        onClose={() => setPreviewHeading(null)}
+      />;
+    })()}
   </div>;
 }
 
